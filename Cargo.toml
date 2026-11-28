@@ -28,6 +28,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 # Lints are part of the contract: see CODING_STANDARDS.md. Silence one only with `#[expect(lint, reason = "...")]`
 # at the narrowest scope; `allow` without a reason is itself an error.
 [lints.rust]

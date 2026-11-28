@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,6 +20,7 @@ use rmcp::{RoleServer, ServiceExt};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::server::Server;
@@ -402,16 +403,6 @@ impl<S: KeySource> Auth<S> {
     #[cfg(test)]
     pub(crate) fn source(&self) -> &S {
         &self.source
-    }
-
-    #[cfg(test)]
-    pub(crate) fn age_keys(&self, age: Duration) {
-        crate::lock(&self.cache).loaded_at = Instant::now().checked_sub(age).unwrap();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn age_refresh(&self) {
-        crate::lock(&self.cache).last_refresh = Instant::now().checked_sub(REFRESH_INTERVAL);
     }
 
     async fn key(self: &Arc<Self>, kid: &str) -> Option<Key> {

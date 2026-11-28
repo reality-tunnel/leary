@@ -415,7 +415,7 @@ async fn unknown_kids_share_one_refresh_per_minute() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_callers_share_key_refresh_after_expiry() {
     let key = SigningKey::ed25519();
     let (config, _) = Config::load(|name| Ok(env(name))).unwrap();
@@ -428,7 +428,7 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
     let barrier = auth.source().gate.as_ref().unwrap();
     let token = format!("Bearer {}", key.token(&claims("demo", "ada")));
 
-    auth.age_keys(Duration::from_mins(6));
+    tokio::time::advance(Duration::from_mins(6)).await;
     *crate::lock(&barrier.next) = RefreshOutcome::Panic;
     let mut known_key = std::pin::pin!(auth.authenticate(&token));
     std::future::poll_fn(|cx| {
@@ -438,11 +438,10 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
     .await;
     barrier.started.notified().await;
 
-    auth.age_keys(Duration::from_hours(1));
+    tokio::time::advance(Duration::from_mins(54)).await;
     barrier.release.notify_one();
     assert_eq!(auth.authenticate(&token).await.unwrap_err(), AuthError::Invalid);
     assert_eq!(auth.source().fetches.load(Ordering::Relaxed), 2);
-    auth.age_refresh();
 
     let mut first = Box::pin(auth.authenticate(&token));
     let mut second = std::pin::pin!(auth.authenticate(&token));
@@ -466,12 +465,12 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
         .with_writer(Arc::clone(&logs))
         .finish();
     let _subscriber = tracing::subscriber::set_default(subscriber);
-    auth.age_keys(Duration::from_hours(1));
+    tokio::time::advance(Duration::from_hours(1)).await;
     for failure in [RefreshOutcome::FetchFailure, RefreshOutcome::ParseFailure] {
-        auth.age_refresh();
         *crate::lock(&barrier.next) = failure;
         barrier.release.notify_one();
         assert_eq!(auth.authenticate(&token).await.unwrap_err(), AuthError::Invalid);
+        tokio::time::advance(Duration::from_mins(1)).await;
     }
     let logs = crate::lock(&logs.0);
     let logs = std::str::from_utf8(&logs).unwrap();

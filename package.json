@@ -1,0 +1,13 @@
+{
+  "name": "leary-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.ts",
+    "check": "node scripts/build.ts && cargo run --quiet -- check dist/tools"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3"
+  }
+}

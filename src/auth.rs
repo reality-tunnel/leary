@@ -190,7 +190,7 @@ impl Key {
             }
             Algorithm::P256 => {
                 ensure!(signature.len() == 64, "invalid ES256 signature");
-                let (r, s) = signature.split_at(32);
+                let (r, s) = signature.split_at_checked(32).context("invalid ES256 signature")?;
                 // JWS encodes the two coordinates directly, while OpenSSL expects DER.
                 let der =
                     EcdsaSig::from_private_components(BigNum::from_slice(r)?, BigNum::from_slice(s)?)?.to_der()?;
@@ -240,7 +240,7 @@ impl Jwk {
                 ensure!(
                     (2048..=8192).contains(&n.num_bits())
                         && n.is_odd()
-                        && (2..=32).contains(&e.num_bits())
+                        && (17..=32).contains(&e.num_bits())
                         && e.is_odd(),
                     "invalid RSA key"
                 );

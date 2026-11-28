@@ -28,7 +28,7 @@ const ENV: [(&str, &str); 8] = [
     ("LEARY_TENANT_CLAIM", "tenant"),
     ("LEARY_REQUIRED_SCOPES", "mcp:read mcp:tools"),
     ("LEARY_HTTP_BIND", "127.0.0.1:8080"),
-    ("LEARY_ALLOWED_ORIGINS", "https://client.example"),
+    ("LEARY_ALLOWED_ORIGINS", "https://client.example,https://[::1]"),
 ];
 
 fn env(name: &str) -> Option<String> {
@@ -415,6 +415,7 @@ async fn metadata_and_http_limits() {
     let token = key.token(&claims("demo", "ada"));
     for (name, value) in [
         (HOST, "evil.example"),
+        (HOST, "leary.example:444"),
         (ORIGIN, "https://evil.example"),
         (ORIGIN, "https://client.example:444"),
     ] {
@@ -422,6 +423,11 @@ async fn metadata_and_http_limits() {
         request.headers_mut().insert(name, HeaderValue::from_static(value));
         drop(checked(&http, request, StatusCode::FORBIDDEN).await);
     }
+    let mut ipv6_origin = post(Some(&token), &list_message());
+    ipv6_origin
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static("https://[::1]"));
+    drop(checked(&http, ipv6_origin, StatusCode::OK).await);
     let (parts, _) = post(Some(&token), &list_message()).into_parts();
     let oversized = Request::from_parts(parts, Full::new(Bytes::from(vec![b' '; BODY_LIMIT + 1])));
     drop(checked(&http, oversized, StatusCode::PAYLOAD_TOO_LARGE).await);

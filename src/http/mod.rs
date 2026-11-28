@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
+use http::uri::Authority;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -161,7 +162,7 @@ fn exact_origin(value: &str) -> Result<String> {
             && url.fragment().is_none(),
         "LEARY_ALLOWED_ORIGINS must contain HTTP(S) origins"
     );
-    let host = url.host_str().context("origin requires a host")?;
+    let host = &url[Position::BeforeHost..Position::AfterHost];
     let port = url.port_or_known_default().context("origin requires a port")?;
     Ok(format!("{}://{host}:{port}", url.scheme()))
 }
@@ -170,6 +171,7 @@ pub(crate) struct Http<S> {
     auth: Arc<Auth<S>>,
     mcp: StreamableHttpService<Server, NeverSessionManager>,
     resource_path: String,
+    resource_port: u16,
     metadata_path: String,
     metadata: Bytes,
     challenge: HeaderValue,
@@ -187,6 +189,7 @@ impl<S: KeySource> Http<S> {
         let resource = &config.policy.resource;
         let authority = &resource[Position::BeforeHost..Position::AfterPort];
         let resource_path = resource.path().to_owned();
+        let resource_port = resource.port().unwrap_or(443);
         let metadata_path = if resource_path == "/" {
             METADATA_ROOT.to_owned()
         } else {
@@ -222,6 +225,7 @@ impl<S: KeySource> Http<S> {
             auth: Arc::new(auth),
             mcp,
             resource_path,
+            resource_port,
             metadata_path,
             metadata: metadata.into(),
             challenge: challenge.parse()?,
@@ -267,6 +271,21 @@ impl<S: KeySource> Http<S> {
         }
         if path != self.resource_path {
             return response(StatusCode::NOT_FOUND, "Not found");
+        }
+        // rmcp pins the hostname but treats a portless allowlist entry as any port.
+        let authority = request.headers().get(HOST).map_or_else(
+            || request.uri().authority().cloned(),
+            |host| Authority::try_from(host.as_bytes()).ok(),
+        );
+        if authority.is_some_and(|host| {
+            let port = if host.as_str() == host.host() {
+                Some(443)
+            } else {
+                host.port_u16()
+            };
+            port != Some(self.resource_port)
+        }) {
+            return response(StatusCode::FORBIDDEN, "Forbidden");
         }
         let headers = request.headers_mut();
         if [HOST, ORIGIN]

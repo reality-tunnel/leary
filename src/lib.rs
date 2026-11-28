@@ -14,20 +14,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::Result;
 
 /// A server over the bundles in `tools_dir`, with keys from the environment and the in-memory replay guard.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "server configuration is read here and in Codec::from_env only"
-)]
 pub fn build_server(tools_dir: &Path) -> Result<server::Server> {
     let registry = tools::Registry::load(tools_dir, tools::exe_digest()?)?;
+    #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
+    let audience = std::env::var("LEARY_AUDIENCE").unwrap_or_else(|_| "leary".into());
     Ok(server::Server {
         registry: Arc::new(registry),
         codec: Arc::new(state::Codec::from_env()?),
         guard: Arc::new(guard::InMemoryGuard::default()),
         caps: Arc::new(caps::Caps::demo()),
-        audience: std::env::var("LEARY_AUDIENCE")
-            .unwrap_or_else(|_| "leary".into())
-            .into(),
+        audience: audience.into(),
     })
 }
 

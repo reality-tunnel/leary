@@ -1,5 +1,5 @@
 /**
- * @leary/sdk — an Effect-flavoured authoring API for tools that run inside psychoscript.
+ * @learyhq/sdk — an Effect-flavoured authoring API for tools that run inside psychoscript.
  *
  * It borrows Effect's shapes (generator-based `Effect.gen`, `yield*`, typed failures with `Data.TaggedError`,
  * `Schema.Struct`) so code reads like Effect and stays easy to verify, but it is built only from what the

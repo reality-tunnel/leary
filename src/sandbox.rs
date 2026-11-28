@@ -5,6 +5,10 @@
 //! When `__leary_elicit` has no answer yet it parks forever and asks the driver here to suspend the run; the
 //! snapshot becomes the MRTR `requestState`. On resume the same call (same `call.key`) finds its answer and returns.
 //! Completed host calls are never run again: their results are in the snapshot's heap.
+#![expect(
+    clippy::disallowed_types,
+    reason = "this module owns the VM: every Runtime is built here with limits"
+)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

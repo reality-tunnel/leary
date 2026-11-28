@@ -13,6 +13,13 @@ disallowed-methods = [
   { path = "chacha20poly1305::aead::Aead::decrypt", reason = "open continuations only through state::Codec::open" },
   { path = "psychoscript::Runtime::make", reason = "build VMs only in sandbox.rs, where limits are set" },
   { path = "psychoscript::Runtime::resume_bytes", reason = "resume snapshots only in sandbox::resume, after Codec::open" },
+  { path = "psychoscript::Runtime::resume", reason = "resume snapshots only in sandbox::resume, after Codec::open" },
+  { path = "psychoscript::from_bytes", reason = "snapshots are decoded only by sandbox::resume, after Codec::open" },
+  { path = "chacha20poly1305::aead::AeadInOut::encrypt_in_place", reason = "seal continuations only through state::Codec" },
+  { path = "chacha20poly1305::aead::AeadInOut::decrypt_in_place", reason = "open continuations only through state::Codec" },
+  { path = "chacha20poly1305::aead::AeadInOut::encrypt_inout_detached", reason = "seal continuations only through state::Codec" },
+  { path = "chacha20poly1305::aead::AeadInOut::decrypt_inout_detached", reason = "open continuations only through state::Codec" },
+  { path = "std::sync::Mutex::try_lock", reason = "use crate::lock, which handles poisoning in one place" },
   { path = "std::time::SystemTime::now", reason = "use state::now_ms so time has one source" },
   { path = "std::thread::sleep", reason = "blocks a runtime thread; tests synchronize on events, not sleeps" },
   { path = "std::process::exit", reason = "return an error from main so destructors and logging run" },
@@ -21,6 +28,9 @@ disallowed-methods = [
   { path = "serde_json::from_str", reason = "untrusted JSON enters through rmcp or the codec, never ad hoc" },
 ]
 disallowed-types = [
+  # Type bans catch every construction route (Default, new, clone), not just the methods listed above.
+  { path = "psychoscript::Runtime", reason = "VMs live only in sandbox.rs, where limits are set" },
+  { path = "chacha20poly1305::XChaCha20Poly1305", reason = "continuation crypto lives only in state.rs" },
   { path = "std::sync::RwLock", reason = "use Mutex; nothing here needs reader parallelism" },
   { path = "std::collections::hash_map::RandomState", reason = "don't construct hashers by hand" },
 ]

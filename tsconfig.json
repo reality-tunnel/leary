@@ -18,7 +18,7 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "skipLibCheck": false,
-    "paths": { "@leary/sdk": ["./sdk/index.ts"] }
+    "paths": { "@learyhq/sdk": ["./sdk/index.ts"] }
   },
   "include": ["sdk", "tools"]
 }

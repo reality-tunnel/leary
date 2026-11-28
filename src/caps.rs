@@ -81,9 +81,10 @@ impl Caps {
             .iter()
             .position(|p| *p == name)
             .ok_or_else(|| fail("NotFound", format!("{owner} has no project {name:?}")))?;
-        list.remove(i);
         let result = json!({ "deleted": name, "owner": owner });
+        // Record first: if anything after this unwinds, a retry returns the result instead of re-running (A2).
         crate::lock(&self.effects).insert(idempotency_key.to_owned(), result.clone());
+        list.remove(i);
         Ok(result)
     }
 

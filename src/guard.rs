@@ -17,7 +17,6 @@ use rmcp::model::CallToolResponse;
 
 use crate::state::now_ms;
 
-#[derive(Debug)]
 pub enum Claim {
     Fresh,
     Finished(Box<CallToolResponse>),
@@ -25,12 +24,23 @@ pub enum Claim {
     Conflict,
 }
 
+/// Names the variant only: a finished response carries the next `requestState` (S5).
+impl std::fmt::Debug for Claim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Fresh => "Fresh",
+            Self::Finished(_) => "Finished",
+            Self::InProgress => "InProgress",
+            Self::Conflict => "Conflict",
+        })
+    }
+}
+
 pub trait ReplayGuard: Send + Sync + std::fmt::Debug {
     fn claim(&self, run_id: &str, round: u32, answer_digest: &str, expires_at_ms: u64) -> Claim;
     fn finish(&self, run_id: &str, round: u32, response: &CallToolResponse);
 }
 
-#[derive(Debug)]
 enum Entry {
     Running {
         answer: String,
@@ -43,7 +53,7 @@ enum Entry {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InMemoryGuard {
     rounds: Mutex<HashMap<(String, u32), Entry>>,
 }
@@ -79,11 +89,22 @@ impl ReplayGuard for InMemoryGuard {
         if let Some(e) = rounds.get_mut(&(run_id.to_owned(), round))
             && let Entry::Running { answer, expires_at_ms } = e
         {
-            *e = Entry::Done {
-                answer: std::mem::take(answer),
+            // Built in full before the single assignment, so a panic part-way leaves the entry as it was (A2).
+            let done = Entry::Done {
+                answer: answer.clone(),
                 expires_at_ms: *expires_at_ms,
                 response: Box::new(response.clone()),
             };
+            *e = done;
         }
+    }
+}
+
+/// Counts entries only: they hold responses that carry `requestState` (S5).
+impl std::fmt::Debug for InMemoryGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryGuard")
+            .field("rounds", &crate::lock(&self.rounds).len())
+            .finish()
     }
 }

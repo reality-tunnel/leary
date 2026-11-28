@@ -25,9 +25,9 @@ Design priorities are "whatever is most secure" and "make it hard to do the wron
 `just check` is the gate (format, strict clippy, `cargo deny`, TS lint and typecheck, tests, VM load), and CI runs
 exactly that. The repo is `vibdev/leary` (private), dual-licensed MIT OR Apache-2.0.
 
-The name `leary` was free on crates.io and npm on 2026-11-28, and so was `@leary/sdk`. Nothing is published or
-reserved. npm can still refuse a name that is too similar to an existing one, so publish a placeholder early if the
-name matters.
+Registry names (handled by the user, 2026-11-28): crates.io `leary` 0.0.0 is published as a placeholder (owner
+vibdev). npm refused unscoped `leary` and the `@leary` scope isn't ours, so npm packages go under the `learyhq` org:
+the SDK is `@learyhq/sdk`. Agents don't publish.
 
 ## Layout
 
@@ -39,7 +39,7 @@ name matters.
 | `src/guard.rs` | Replay guard: each `(run_id, round)` can be claimed once. In-memory only. |
 | `src/caps.rs` | Host capabilities (an in-memory `projects.*` demo). Side effects use `call.key()` as an idempotency key. |
 | `src/tools.rs` | Loads `dist/tools/*.js` and asks each bundle to describe itself in the VM. Execution digest = sha256(exe + bundle). |
-| `sdk/index.ts` | `@leary/sdk`: `defineTool`, `Effect.gen`, `Data.TaggedError`, `Schema`, `Elicit`, `Host.call`, and the one-effect-at-a-time driver |
+| `sdk/index.ts` | `@learyhq/sdk`: `defineTool`, `Effect.gen`, `Data.TaggedError`, `Schema`, `Elicit`, `Host.call`, and the one-effect-at-a-time driver |
 | `scripts/build.ts` | AST lint, then `tsc` strict, then esbuild IIFE bundles (`globalName: __leary_tool`) |
 | `tools/` | The example tool `delete_project.ts` and the typed service wrapper `services/projects.ts` |
 | `tests/mrtr.rs` | rmcp client over an in-memory pipe: happy path, replay and fork attempts, a tampered token, an off-schema answer, changed args, and a resume on a new build |
@@ -78,7 +78,7 @@ name matters.
 
 ## Next steps (suggested order)
 
-1. Workspace layout: should the SDK become a publishable `@leary/sdk` package? (Done: repo, license, lint gate.)
+1. Workspace layout: should the SDK become a publishable `@learyhq/sdk` package? (Done: repo, license, lint gate.)
 2. A shared replay guard (Redis `SET NX PX` or a SQL unique key) for multiple replicas.
 3. Streamable HTTP transport with auth. `server.rs::principal()` then returns the verified tenant and subject, which
    is bound into every token.

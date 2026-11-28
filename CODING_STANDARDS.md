@@ -17,7 +17,7 @@ reviewer who finds a mistake that a lint could have caught should propose the li
 | `Debug` on every type; types holding secrets or snapshots implement it by hand without them (`Codec`) or opt out with a reason (`Sealed`) | `missing_debug_implementations` |
 | Supply chain: RustSec advisories, licenses, crates.io only, no wildcard versions | `deny.toml` |
 | Toolchain pinned so lints can't shift under us | `rust-toolchain.toml` |
-| Tools: no `async`/`await`/`Promise`, `yield*` only, no `#private`/`Symbol`/`globalThis`/timers/`console`, no `throw` or `try/catch`, no `as` (except `as const`) or `!`, imports only `@leary/sdk` and `tools/` | `scripts/build.ts` lint |
+| Tools: no `async`/`await`/`Promise`, `yield*` only, no `#private`/`Symbol`/`globalThis`/timers/`console`, no `throw` or `try/catch`, no `as` (except `as const`) or `!`, imports only `@learyhq/sdk` and `tools/` | `scripts/build.ts` lint |
 | Everywhere in TS: no `any`, no `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`; `tsc` strict for tools, SDK and scripts | `scripts/build.ts`, `tsconfig.json`, `scripts/tsconfig.json` |
 | Actions pinned by SHA, read-only token | `.github/workflows/check.yml` |
 
@@ -55,7 +55,8 @@ reviewer who finds a mistake that a lint could have caught should propose the li
 - **S3** A continuation is opened only through `Codec::open`, and nothing reads the snapshot before it succeeds. New
   token fields go in the AEAD-authenticated header or associated data, never beside them.
 - **S4** Fail closed. A missing principal, store, key, or config is an error, never a default. A "dev mode" can't be
-  reachable from a production entry point.
+  reachable from a production entry point. The one exception is local stdio (`leary serve`), which may fall back to a
+  process-local random key and the default audience; network entry points must refuse to start without them.
 - **S5** Errors returned to clients are fixed, bounded text. Error chains, VM diagnostics, answers, and tokens go to
   `tracing`, and only after removing secrets. Never log `requestState`, keys, bearer tokens, or elicitation answers.
 - **S6** Bound every input: request and token size, header size, snapshot size, VM CPU and heap, guard and cache

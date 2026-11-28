@@ -1,4 +1,4 @@
-import { Host } from "@leary/sdk"
+import { Host } from "@learyhq/sdk"
 
 /** Typed wrappers over the `projects.*` capabilities the Rust server provides (src/caps.rs). */
 export const Projects = {

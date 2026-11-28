@@ -9,7 +9,7 @@
 
 import { execFileSync } from "node:child_process"
 import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs"
-import { basename, join, relative, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import * as esbuild from "esbuild"
 import ts from "typescript"
 
@@ -48,8 +48,12 @@ type Report = (at: ts.Node | number, message: string) => void
 
 /** Escape hatches that hide type errors. Banned everywhere: in tools, the SDK and the build scripts. */
 function lintEscapeHatches(sf: ts.SourceFile, report: Report): void {
-  for (const m of sf.getFullText().matchAll(/@ts-(ignore|nocheck|expect-error)\b/g)) {
-    report(m.index, `@ts-${m[1] ?? ""} hides type errors: fix the types instead`)
+  // Only comments can be directives, and TypeScript matches them case-insensitively.
+  const scanner = ts.createScanner(ts.ScriptTarget.ES2022, false, ts.LanguageVariant.Standard, sf.getFullText())
+  for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
+    if (kind !== ts.SyntaxKind.SingleLineCommentTrivia && kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue
+    const m = /@ts-(ignore|nocheck|expect-error)\b/i.exec(scanner.getTokenText())
+    if (m) report(scanner.getTokenStart() + m.index, `${m[0]} hides type errors: fix the types instead`)
   }
   const visit = (node: ts.Node): void => {
     if (node.kind === ts.SyntaxKind.AnyKeyword) report(node, "`any` turns off checking: use `unknown` and narrow it")
@@ -116,10 +120,17 @@ function lintTool(sf: ts.SourceFile, report: Report): void {
     }
 
     // Imports: only the SDK and other files under tools/.
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+    // Re-exports count: `export ... from "x"` pulls code in just like an import.
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
       const spec = node.moduleSpecifier.text
-      if (spec !== "@leary/sdk" && !spec.startsWith("./") && !spec.startsWith("../")) {
-        report(node, `import "${spec}": tools may import only @leary/sdk and files under tools/`)
+      const target = resolve(dirname(sf.fileName), spec)
+      const insideTools = (spec.startsWith("./") || spec.startsWith("../")) && target.startsWith(toolsDir + sep)
+      if (spec !== "@learyhq/sdk" && !insideTools) {
+        report(node, `"${spec}": tools may import only @learyhq/sdk and files under tools/ (which the tool lint covers)`)
       }
     }
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
@@ -198,7 +209,7 @@ for (const entry of entries) {
     globalName: "__leary_tool",
     platform: "neutral",
     target: "es2022",
-    alias: { "@leary/sdk": join(root, "sdk", "index.ts") },
+    alias: { "@learyhq/sdk": join(root, "sdk", "index.ts") },
     legalComments: "none",
     logLevel: "warning",
   })

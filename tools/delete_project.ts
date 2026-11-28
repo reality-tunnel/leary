@@ -1,4 +1,4 @@
-import { Data, Elicit, Schema, defineTool } from "@leary/sdk"
+import { Data, Elicit, Schema, defineTool } from "@learyhq/sdk"
 import { Projects } from "./services/projects.ts"
 
 class NoProjects extends Data.TaggedError("NoProjects")<{ owner: string }> {}

@@ -9,6 +9,7 @@
 //! Opening checks, in order, before any VM code sees a byte: size cap, format, key id, execution digest (a token from
 //! another build is refused outright: no draining, no replay), AEAD with the caller's binding, expiry, policy epoch.
 //! Single use across replicas is the replay guard's job (`guard.rs`), not this module's.
+#![expect(clippy::disallowed_types, reason = "this module owns continuation crypto")]
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -121,16 +122,16 @@ pub fn now_ms() -> u64 {
 impl Codec {
     /// Keys from `LEARY_STATE_KEYS` (`kid:hex32bytes,kid:hex32bytes`, sealing key first), or a random key that
     /// dies with the process. Epoch from `LEARY_POLICY_EPOCH`.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "key and epoch configuration is read here and nowhere else"
-    )]
     pub fn from_env() -> Result<Self> {
-        let policy_epoch = match std::env::var("LEARY_POLICY_EPOCH") {
+        #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
+        let epoch_var = std::env::var("LEARY_POLICY_EPOCH");
+        #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
+        let keys_var = std::env::var("LEARY_STATE_KEYS");
+        let policy_epoch = match epoch_var {
             Ok(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
             Err(_) => 0,
         };
-        let keys = if let Ok(spec) = std::env::var("LEARY_STATE_KEYS") {
+        let keys = if let Ok(spec) = keys_var {
             spec.split(',')
                 .map(|entry| {
                     let (kid, hex_key) = entry.trim().split_once(':').context("key entries are kid:hex")?;
@@ -167,6 +168,22 @@ impl Codec {
         header: &Header,
         snapshot: &[u8],
     ) -> Result<String> {
+        let header_json = serde_json::to_vec(header)?;
+        let header_len = u32::try_from(header_json.len()).context("continuation header too large")?;
+        let mut plaintext = Vec::with_capacity(4 + header_json.len() + snapshot.len());
+        plaintext.extend_from_slice(&header_len.to_be_bytes());
+        plaintext.extend_from_slice(&header_json);
+        plaintext.extend_from_slice(snapshot);
+        self.seal_plaintext(exec_digest, binding, &plaintext)
+    }
+
+    /// Encrypts an already-framed plaintext. Separate from `seal` so tests can seal malformed frames.
+    fn seal_plaintext(
+        &self,
+        exec_digest: &[u8; DIGEST_LEN],
+        binding: &Binding<'_>,
+        plaintext: &[u8],
+    ) -> Result<String> {
         let (kid, cipher) = self.keys.first().context("no sealing key")?;
         let nonce = chacha20poly1305::XNonce::generate();
 
@@ -175,20 +192,13 @@ impl Codec {
         prefix.extend_from_slice(exec_digest);
         prefix.extend_from_slice(&nonce);
 
-        let header_json = serde_json::to_vec(header)?;
-        let mut plaintext = Vec::with_capacity(4 + header_json.len() + snapshot.len());
-        let header_len = u32::try_from(header_json.len()).context("continuation header too large")?;
-        plaintext.extend_from_slice(&header_len.to_be_bytes());
-        plaintext.extend_from_slice(&header_json);
-        plaintext.extend_from_slice(snapshot);
-
         let aad = aad(&prefix, binding);
         #[expect(clippy::disallowed_methods, reason = "this is the one sealing point")]
         let ciphertext = cipher
             .encrypt(
                 &nonce,
                 Payload {
-                    msg: &plaintext,
+                    msg: plaintext,
                     aad: &aad,
                 },
             )
@@ -315,6 +325,17 @@ mod tests {
         assert!(matches!(c2.open(&t, &d, &B), Err(OpenError::Revoked)));
         c2.policy_epoch = 0;
         assert!(c2.open(&t, &d, &B).is_ok());
+    }
+
+    #[test]
+    fn rejects_authenticated_but_malformed_frames() {
+        let c = Codec::for_tests();
+        let d = [1u8; 32];
+        let header_says_100_bytes = [&100u32.to_be_bytes()[..], b"{}"].concat();
+        for frame in [&b""[..], b"\0\0", &header_says_100_bytes, b"\0\0\0\x02{x"] {
+            let t = c.seal_plaintext(&d, &B, frame).unwrap();
+            assert!(matches!(c.open(&t, &d, &B), Err(OpenError::Malformed)), "{frame:?}");
+        }
     }
 
     #[test]

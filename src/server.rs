@@ -13,9 +13,9 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use crate::caps::Caps;
-use crate::guard::{Claim, ReplayGuard};
+use crate::guard::{Claim, GuardError, ReplayGuard, RoundKey};
 use crate::sandbox::{self, Step};
-use crate::state::{Binding, CONTINUATION_TTL, Codec, Header, OpenError, now_ms};
+use crate::state::{Binding, CONTINUATION_TTL, Codec, Header, OpenError, Sealed, now_ms};
 use crate::tools::{Registry, ToolEntry};
 
 #[derive(Clone, Debug)]
@@ -208,11 +208,57 @@ impl Server {
         }
         let answer = Self::answer(h, responses)?;
 
-        match self.guard.claim(&h.run_id, h.round, &digest(&answer), h.expires_at_ms) {
-            Claim::Fresh => {}
+        // Dropping the request must not cancel the round after it claims the ticket (A3).
+        let server = self.clone();
+        let name = tool.name.clone();
+        let principal = principal.to_owned();
+        tokio::spawn(async move {
+            let tool = server
+                .registry
+                .tools
+                .get(&name)
+                .ok_or_else(|| ErrorData::internal_error("Tool unavailable", None))?;
+            server.resume_round(tool, &principal, sealed, answer).await
+        })
+        .await
+        .map_err(|_| ErrorData::internal_error("Tool step interrupted", None))?
+    }
+
+    async fn resume_round(
+        &self,
+        tool: &ToolEntry,
+        principal: &str,
+        sealed: Sealed,
+        answer: Json,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let h = &sealed.header;
+        let key = RoundKey {
+            audience: self.audience.as_ref().to_owned(),
+            run_id: h.run_id.clone(),
+            round: h.round,
+        };
+        let answer_digest = sealed.answer_digest(&key, canonical(&answer).to_string().as_bytes());
+        let claim = match self.guard.claim(key, &answer_digest, h.expires_at_ms).await {
+            Ok(claim) => claim,
+            Err(GuardError::Response) => {
+                tracing::warn!("replay response failed verification");
+                return Ok(restart("this step has no readable saved result"));
+            }
+            Err(e) => {
+                tracing::warn!("replay claim failed: {e}");
+                return Err(ErrorData::internal_error(
+                    "Tool step temporarily unavailable. Retry this call.",
+                    None,
+                ));
+            }
+        };
+        let ticket = match claim {
+            Claim::Fresh(ticket) => ticket,
             Claim::Finished(response) => return Ok(*response),
             Claim::InProgress => {
-                return Ok(restart("this step is already running, or was interrupted part-way"));
+                return Ok(restart(
+                    "this step is already running, was interrupted, or has no saved result",
+                ));
             }
             Claim::Conflict => {
                 return Err(ErrorData::invalid_params(
@@ -220,20 +266,24 @@ impl Server {
                     None,
                 ));
             }
-        }
+        };
 
+        let Sealed {
+            header: h, snapshot, ..
+        } = sealed;
         let next = Continuation {
-            run_id: h.run_id.clone(),
+            run_id: h.run_id,
             round: h.round + 1,
-            args_digest: h.args_digest.clone(),
+            args_digest: h.args_digest,
             expires_at_ms: h.expires_at_ms,
         };
-        let response =
-            match sandbox::resume(sealed.snapshot, h.pending_key.clone(), answer, Arc::clone(&self.caps)).await {
-                Ok(step) => self.respond(tool, principal, step, next),
-                Err(e) => text_error(format!("The tool failed: {e:#}")),
-            };
-        self.guard.finish(&sealed.header.run_id, sealed.header.round, &response);
+        let response = match sandbox::resume(snapshot, h.pending_key, answer, Arc::clone(&self.caps)).await {
+            Ok(step) => self.respond(tool, principal, step, next),
+            Err(e) => text_error(format!("The tool failed: {e:#}")),
+        };
+        if let Err(e) = self.guard.finish(ticket, &response).await {
+            tracing::warn!("replay finish failed: {e}");
+        }
         Ok(response)
     }
 }
@@ -279,5 +329,143 @@ impl ServerHandler for Server {
                     .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::guard::tests::TestDatabase;
+    use crate::guard::{BoxFuture, InMemoryGuard, Ticket};
+
+    fn server() -> Server {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"));
+        Server {
+            registry: Arc::new(Registry::load(dir, [0; 32]).unwrap()),
+            codec: Arc::new(Codec::for_tests()),
+            guard: Arc::new(InMemoryGuard::default()),
+            caps: Arc::new(Caps::demo()),
+            audience: "leary-test".into(),
+        }
+    }
+
+    async fn paused_before_delete(server: &Server, tool: &ToolEntry, args: &Json) -> (String, InputResponses) {
+        let (key, token) = pending(server.start(tool, "local", args.clone()).await);
+        let answers = [(key, json!({ "action": "accept", "content": { "project": "gemini" } }))].into();
+        let step = server
+            .resume(tool, "local", args.clone(), &token, Some(&answers))
+            .await
+            .unwrap();
+        let (key, token) = pending(step);
+        (
+            token,
+            [(key, json!({ "action": "accept", "content": { "confirm": true } }))].into(),
+        )
+    }
+
+    fn pending(response: CallToolResponse) -> (String, String) {
+        let CallToolResponse::InputRequired(step) = response else {
+            panic!("expected input request")
+        };
+        (
+            step.input_requests.unwrap().into_keys().next().unwrap(),
+            step.request_state.unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn unavailable_postgres_blocks_the_capability() {
+        let Some(db) = TestDatabase::new().await else { return };
+        let mut server = server();
+        let args = json!({ "owner": "ada" });
+        let (token, answers) = paused_before_delete(&server, &server.registry.tools["delete_project"], &args).await;
+        let guard = db.guard(Arc::clone(&server.codec)).await;
+        guard.close_pool();
+        server.guard = Arc::new(guard);
+
+        let error = server
+            .resume(
+                &server.registry.tools["delete_project"],
+                "local",
+                args,
+                &token,
+                Some(&answers),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(server.caps.projects_of("ada"), ["apollo", "gemini", "mercury"]);
+        db.cleanup().await;
+    }
+
+    #[derive(Debug, Default)]
+    struct GatedGuard {
+        inner: InMemoryGuard,
+        entered: Notify,
+        proceed: Notify,
+        finished: Notify,
+    }
+
+    impl ReplayGuard for GatedGuard {
+        fn claim<'a>(
+            &'a self,
+            key: RoundKey,
+            answer_digest: &'a str,
+            expires_at_ms: u64,
+        ) -> BoxFuture<'a, Result<Claim, GuardError>> {
+            Box::pin(async move {
+                let claim = self.inner.claim(key, answer_digest, expires_at_ms).await?;
+                self.entered.notify_one();
+                self.proceed.notified().await;
+                Ok(claim)
+            })
+        }
+
+        fn finish<'a>(
+            &'a self,
+            ticket: Ticket,
+            response: &'a CallToolResponse,
+        ) -> BoxFuture<'a, Result<(), GuardError>> {
+            Box::pin(async move {
+                self.inner.finish(ticket, response).await?;
+                self.finished.notify_one();
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_resume_finishes_its_claim() {
+        let mut server = server();
+        let args = json!({ "owner": "ada" });
+        let (token, answers) = paused_before_delete(&server, &server.registry.tools["delete_project"], &args).await;
+        let guard = Arc::new(GatedGuard::default());
+        server.guard = Arc::<GatedGuard>::clone(&guard);
+        let caps = Arc::clone(&server.caps);
+        let request = tokio::spawn(async move {
+            server
+                .resume(
+                    &server.registry.tools["delete_project"],
+                    "local",
+                    args,
+                    &token,
+                    Some(&answers),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), guard.entered.notified())
+            .await
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        guard.proceed.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), guard.finished.notified())
+            .await
+            .unwrap();
+        assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
     }
 }

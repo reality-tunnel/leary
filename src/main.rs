@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
 
     match command.as_str() {
         "serve" => {
-            let server = leary::build_server(&dir)?;
+            let server = leary::build_server(&dir).await?;
             tracing::info!(tools = server.registry.tools.len(), "serving over stdio");
             server.serve(rmcp::transport::stdio()).await?.waiting().await?;
         }

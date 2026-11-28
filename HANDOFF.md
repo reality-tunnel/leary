@@ -36,7 +36,7 @@ the SDK is `@learyhq/sdk`. Agents don't publish.
 | `src/server.rs` | rmcp 3.12 `ServerHandler`: `tools/list`, and `tools/call` with the MRTR start/resume flow |
 | `src/sandbox.rs` | Runs or resumes a bundle in psychoscript. Host globals `__leary_call` and `__leary_elicit`. Suspends when `elicit` parks. |
 | `src/state.rs` | `requestState` envelope: XChaCha20-Poly1305 encryption with associated data (key id, execution digest, audience, principal, tool). The header holds the run id, round, pending key and request, an args digest, the expiry and the policy epoch. |
-| `src/guard.rs` | Replay guard: each `(run_id, round)` can be claimed once. In-memory only. |
+| `src/guard/` | Replay guard: each `(audience, run_id, round)` can be claimed once. Postgres for replicas, in-memory for local stdio. |
 | `src/caps.rs` | Host capabilities (an in-memory `projects.*` demo). Side effects use `call.key()` as an idempotency key. |
 | `src/tools.rs` | Loads `dist/tools/*.js` and asks each bundle to describe itself in the VM. Execution digest = sha256(exe + bundle). |
 | `sdk/index.ts` | `@learyhq/sdk`: `defineTool`, `Effect.gen`, `Data.TaggedError`, `Schema`, `Elicit`, `Host.call`, and the one-effect-at-a-time driver |
@@ -79,7 +79,7 @@ the SDK is `@learyhq/sdk`. Agents don't publish.
 ## Next steps (suggested order)
 
 1. Workspace layout: should the SDK become a publishable `@learyhq/sdk` package? (Done: repo, license, lint gate.)
-2. A shared replay guard (Redis `SET NX PX` or a SQL unique key) for multiple replicas.
+2. A shared replay guard for multiple replicas (implemented with Postgres).
 3. Streamable HTTP transport with auth. `server.rs::principal()` then returns the verified tenant and subject, which
    is bound into every token.
 4. Generate `tools/services/*.ts` types from the Rust capability registry, so the two can't drift apart.

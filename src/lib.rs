@@ -11,20 +11,38 @@ pub mod tools;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-/// A server over the bundles in `tools_dir`, with keys from the environment and the in-memory replay guard.
-pub fn build_server(tools_dir: &Path) -> Result<server::Server> {
-    let registry = tools::Registry::load(tools_dir, tools::exe_digest()?)?;
+/// A stdio server over the bundles in `tools_dir`, with keys and replay storage configured at startup.
+pub async fn build_server(tools_dir: &Path) -> Result<server::Server> {
+    let tools_dir = tools_dir.to_owned();
+    let registry =
+        tokio::task::spawn_blocking(move || tools::Registry::load(&tools_dir, tools::exe_digest()?)).await??;
     #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
     let audience = std::env::var("LEARY_AUDIENCE").unwrap_or_else(|_| "leary".into());
+    let codec = Arc::new(state::Codec::from_env()?);
+    let guard = stdio_replay_guard(&codec).await?;
     Ok(server::Server {
         registry: Arc::new(registry),
-        codec: Arc::new(state::Codec::from_env()?),
-        guard: Arc::new(guard::InMemoryGuard::default()),
+        codec,
+        guard,
         caps: Arc::new(caps::Caps::demo()),
         audience: audience.into(),
     })
+}
+
+async fn stdio_replay_guard(codec: &Arc<state::Codec>) -> Result<Arc<dyn guard::ReplayGuard>> {
+    #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
+    let url = std::env::var("LEARY_DATABASE_URL");
+    match url {
+        Ok(url) => Ok(Arc::new(
+            guard::PgGuard::connect(&url, Arc::clone(codec))
+                .await
+                .context("connecting the replay guard using LEARY_DATABASE_URL")?,
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(Arc::new(guard::InMemoryGuard::default())),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("LEARY_DATABASE_URL must be valid Unicode"),
+    }
 }
 
 /// Locks a mutex. The only place `Mutex::lock` is called (see `clippy.toml`).

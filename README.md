@@ -45,7 +45,7 @@ has no `Symbol.for`, timers or `DataView`.
 | Reading an answer the user declined | `ElicitResult` is a union: strict TS won't let a tool read `.content` before it checks `action === "accept"`. |
 | Code the VM can't run | The lint (`scripts/build.ts`) rejects it at build time, and `leary check` loads every bundle in the real VM. |
 | Tampered or forged `requestState` | XChaCha20-Poly1305 is checked before the snapshot is decoded. The associated data binds the key id, the execution digest, the audience, the principal and the tool. |
-| Replayed or forked rounds | `guard.rs` lets each `(run, round)` be claimed once. Retrying with the same answer returns the stored result. A different answer is refused. |
+| Replayed or forked rounds | `guard` lets each `(audience, run, round)` be claimed once. Retrying with the same answer returns the stored result. A different answer is refused. |
 | Changed arguments or an answer outside the schema | The arguments' digest is sealed in the token. Answers are validated against the `requestedSchema` the tool asked with. |
 | Old code resumed after a deploy | The execution digest is SHA-256 of the server binary plus the tool bundle. A token from any other build is refused with a "restart the tool" error. Nothing is drained or replayed. |
 | Revocation | Bump `LEARY_POLICY_EPOCH` to revoke every continuation, or rotate `LEARY_STATE_KEYS`. Continuations expire 15 minutes after the first pause. |
@@ -55,11 +55,18 @@ has no `Symbol.for`, timers or `DataView`.
 - `LEARY_STATE_KEYS=kid:hex32,kid:hex32`: the first key seals and every listed key can open. Without it, a random
   key is used and continuations die with the process.
 - `LEARY_POLICY_EPOCH`: an integer. Tokens sealed under an older epoch are refused.
-- `LEARY_AUDIENCE`: this deployment's identity. It is bound into every token.
+- `LEARY_AUDIENCE`: this deployment's identity. It is bound into every token and namespaces Postgres replay claims.
+- `LEARY_DATABASE_URL`: Postgres connection string for shared replay protection. The database role needs permission
+  to create the replay table and index on startup. TCP connections require verified TLS by default. Local stdio
+  uses an in-memory guard when this variable is unset.
+
+Replicas must share the database schema, state keys, policy epoch, audience, and build. Use an application-controlled
+schema and a Postgres primary whose failover preserves acknowledged commits. To run the Postgres tests locally, set `LEARY_TEST_DATABASE_URL` to
+a test database where the role can create schemas. For a local test container without TLS, add `?sslmode=disable`
+to the connection URL.
 
 ## Not done yet
 
-- A shared replay-guard store (Redis or SQL) for running more than one replica. Today's guard is in-memory.
 - The principal comes from HTTP auth. stdio is always `"local"` (`server.rs::principal`).
 - Generating the TS capability types (`tools/services/`) from the Rust registry (`caps.rs`).
 - Typed errors from capabilities. Today a failed host call is thrown into the generator.

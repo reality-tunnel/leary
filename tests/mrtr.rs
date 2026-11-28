@@ -11,7 +11,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use leary::caps::Caps;
+use leary::guard::InMemoryGuard;
 use leary::server::Server;
+use leary::state::Codec;
+use leary::tools::Registry;
 use rmcp::model::*;
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RunningService};
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
@@ -47,7 +51,14 @@ async fn connect(server: Server) -> RunningService<RoleClient, TestClient> {
 }
 
 fn server() -> Server {
-    leary::build_server(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"))).expect("bundles built")
+    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"));
+    Server {
+        registry: Arc::new(Registry::load(dir, [0; 32]).expect("bundles built")),
+        codec: Arc::new(Codec::from_env().expect("test codec")),
+        guard: Arc::new(InMemoryGuard::default()),
+        caps: Arc::new(Caps::demo()),
+        audience: "leary-test".into(),
+    }
 }
 
 fn call(owner: &str) -> CallToolRequestParams {
@@ -199,8 +210,7 @@ async fn a_new_build_refuses_old_continuations() {
     let (k, _, s) = pending(client.call_tool_once(call("ada")).await.unwrap());
 
     // The same keys, but a different execution digest, as after any deploy.
-    let mut registry =
-        leary::tools::Registry::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools")), [9; 32]).unwrap();
+    let mut registry = Registry::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools")), [9; 32]).unwrap();
     for t in registry.tools.values_mut() {
         t.exec_digest[0] ^= 1;
     }

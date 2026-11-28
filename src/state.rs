@@ -8,24 +8,38 @@
 //!
 //! Opening checks, in order, before any VM code sees a byte: size cap, format, key id, execution digest (a token from
 //! another build is refused outright: no draining, no replay), AEAD with the caller's binding, expiry, policy epoch.
-//! Single use across replicas is the replay guard's job (`guard.rs`), not this module's.
+//! Single use across replicas is the replay guard's job (`guard`), not this module's.
 
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, Generate, Key, KeyInit, Payload};
+use hmac::{Hmac, Mac};
+use rmcp::model::{CallToolResponse, CallToolResult, CreateTaskResult, InputRequiredResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use sha2::Sha256;
 
-/// The continuation cipher. The type is banned everywhere else (clippy.toml); this alias is its one use. It must stay
-/// private: clippy doesn't see through aliases, so a wider alias would bypass the ban (`just lint` checks).
-#[expect(clippy::disallowed_types, reason = "this module owns continuation crypto")]
+use crate::guard::{GuardError, RoundKey};
+
+/// The cipher for continuations and cached replay responses. This alias must stay private to preserve the Clippy
+/// type ban (`just lint` checks).
+#[expect(
+    clippy::disallowed_types,
+    reason = "this module owns continuation and replay response crypto"
+)]
 type Cipher = chacha20poly1305::XChaCha20Poly1305;
 
 const PREFIX: &str = "lry1.";
 const DOMAIN: &[u8] = b"leary/request-state/v1\0";
+const REPLAY_DOMAIN: &[u8] = b"leary/replay-guard/v1\0";
+// A response may include another requestState plus the next question.
+const MAX_RESPONSE: usize = 512 * 1024;
+const REPLAY_PREFIX_LEN: usize = 1 + NONCE_LEN;
+pub(crate) const MAX_SEALED_RESPONSE: usize = MAX_RESPONSE + REPLAY_PREFIX_LEN + 16;
 const NONCE_LEN: usize = 24;
 const DIGEST_LEN: usize = 32;
 /// A sealed 256 KiB snapshot is about 342 KiB of base64; anything larger is refused before decoding.
@@ -78,6 +92,17 @@ pub struct Header {
 pub struct Sealed {
     pub header: Header,
     pub snapshot: OpenedSnapshot,
+    replay_mac: Hmac<Sha256>,
+}
+
+impl Sealed {
+    // Use the key that opened this continuation so a retry still matches after the active key rotates.
+    pub(crate) fn answer_digest(&self, key: &RoundKey, canonical_answer: &[u8]) -> String {
+        let mut mac = self.replay_mac.clone();
+        mac.update(&round_binding(key));
+        mac.update(canonical_answer);
+        hex::encode(mac.finalize().into_bytes())
+    }
 }
 
 /// A VM snapshot that came out of `Codec::open`. The field is private, so nothing else can make one, and
@@ -110,16 +135,36 @@ pub enum OpenError {
     Revoked,
 }
 
+struct StateKey {
+    id: u8,
+    cipher: Cipher,
+    replay_mac: Hmac<Sha256>,
+}
+
+impl StateKey {
+    fn new(id: u8, key: &Key<Cipher>) -> Result<Self> {
+        let mut derivation = Hmac::<Sha256>::new_from_slice(key.as_slice()).context("invalid state key")?;
+        derivation.update(b"leary/replay-answer-key/v1");
+        let replay_mac =
+            Hmac::<Sha256>::new_from_slice(&derivation.finalize().into_bytes()).context("invalid replay key")?;
+        Ok(Self {
+            id,
+            cipher: Cipher::new(key),
+            replay_mac,
+        })
+    }
+}
+
 pub struct Codec {
     /// The first key seals; all open. Keep a retired key until its tokens have expired (15 minutes).
-    keys: Vec<(u8, Cipher)>,
+    keys: Vec<StateKey>,
     /// Tokens sealed under an older epoch are refused: bump it to revoke every continuation at once.
     pub policy_epoch: u64,
 }
 
 impl std::fmt::Debug for Codec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kids: Vec<u8> = self.keys.iter().map(|(kid, _)| *kid).collect();
+        let kids: Vec<u8> = self.keys.iter().map(|key| key.id).collect();
         f.debug_struct("Codec")
             .field("key_ids", &kids)
             .field("policy_epoch", &self.policy_epoch)
@@ -156,12 +201,12 @@ impl Codec {
                     let bytes = hex::decode(hex_key).context("key must be hex")?;
                     let key =
                         Key::<Cipher>::try_from(bytes.as_slice()).map_err(|_| anyhow!("key {kid} must be 32 bytes"))?;
-                    Ok((kid, Cipher::new(&key)))
+                    StateKey::new(kid, &key)
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
             tracing::warn!("LEARY_STATE_KEYS unset: using a random key, so continuations die with this process");
-            vec![(0, Cipher::new(&Key::<Cipher>::generate()))]
+            vec![StateKey::new(0, &Key::<Cipher>::generate())?]
         };
         if keys.is_empty() {
             bail!("LEARY_STATE_KEYS is empty");
@@ -173,9 +218,62 @@ impl Codec {
     #[must_use]
     pub fn for_tests() -> Self {
         Self {
-            keys: vec![(7, Cipher::new(&Key::<Cipher>::generate()))],
+            keys: vec![StateKey::new(7, &Key::<Cipher>::generate()).unwrap()],
             policy_epoch: 0,
         }
+    }
+
+    pub(crate) fn seal_response(
+        &self,
+        key: &RoundKey,
+        answer_digest: &str,
+        response: &CallToolResponse,
+    ) -> Result<Option<Vec<u8>>, GuardError> {
+        let Some(plaintext) = encode_response(response)? else {
+            return Ok(None);
+        };
+        let StateKey { id, cipher, .. } = self.keys.first().ok_or(GuardError::Response)?;
+        let nonce = chacha20poly1305::XNonce::generate();
+        let mut sealed = vec![*id];
+        sealed.extend_from_slice(&nonce);
+        #[expect(clippy::disallowed_methods, reason = "replay responses are sealed only by the codec")]
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &plaintext,
+                    aad: &replay_aad(&sealed, key, answer_digest),
+                },
+            )
+            .map_err(|_| GuardError::Response)?;
+        sealed.extend_from_slice(&ciphertext);
+        Ok(Some(sealed))
+    }
+
+    pub(crate) fn open_response(
+        &self,
+        key: &RoundKey,
+        answer_digest: &str,
+        sealed: &[u8],
+    ) -> Result<CallToolResponse, GuardError> {
+        if sealed.len() > MAX_SEALED_RESPONSE {
+            return Err(GuardError::Response);
+        }
+        let (prefix, ciphertext) = sealed.split_at_checked(REPLAY_PREFIX_LEN).ok_or(GuardError::Response)?;
+        let (&kid, nonce) = prefix.split_first().ok_or(GuardError::Response)?;
+        let nonce = chacha20poly1305::XNonce::try_from(nonce).map_err(|_| GuardError::Response)?;
+        let StateKey { cipher, .. } = self.keys.iter().find(|key| key.id == kid).ok_or(GuardError::Response)?;
+        #[expect(clippy::disallowed_methods, reason = "replay responses are opened only by the codec")]
+        let plaintext = cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: &replay_aad(prefix, key, answer_digest),
+                },
+            )
+            .map_err(|_| GuardError::Response)?;
+        decode_response(&plaintext)
     }
 
     pub fn seal(
@@ -201,16 +299,16 @@ impl Codec {
         binding: &Binding<'_>,
         plaintext: &[u8],
     ) -> Result<String> {
-        let (kid, cipher) = self.keys.first().context("no sealing key")?;
+        let StateKey { id, cipher, .. } = self.keys.first().context("no sealing key")?;
         let nonce = chacha20poly1305::XNonce::generate();
 
         let mut prefix = Vec::with_capacity(1 + DIGEST_LEN + NONCE_LEN);
-        prefix.push(*kid);
+        prefix.push(*id);
         prefix.extend_from_slice(exec_digest);
         prefix.extend_from_slice(&nonce);
 
         let aad = aad(&prefix, binding);
-        #[expect(clippy::disallowed_methods, reason = "this is the one sealing point")]
+        #[expect(clippy::disallowed_methods, reason = "the codec seals continuation frames here")]
         let ciphertext = cipher
             .encrypt(
                 &nonce,
@@ -246,18 +344,17 @@ impl Codec {
         let (prefix, ciphertext) = raw.split_at(1 + DIGEST_LEN + NONCE_LEN);
         let (&kid, rest) = prefix.split_first().ok_or(OpenError::Malformed)?;
         let (digest, nonce) = rest.split_at(DIGEST_LEN);
-        let cipher = self
+        let StateKey { cipher, replay_mac, .. } = self
             .keys
             .iter()
-            .find(|(k, _)| *k == kid)
-            .map(|(_, c)| c)
+            .find(|key| key.id == kid)
             .ok_or(OpenError::UnknownKey)?;
         // The digest is authenticated as part of the AAD below; checking it first only gives a clearer error.
         if digest != exec_digest {
             return Err(OpenError::OtherBuild);
         }
         let nonce = chacha20poly1305::XNonce::try_from(nonce).map_err(|_| OpenError::Malformed)?;
-        #[expect(clippy::disallowed_methods, reason = "this is the one opening point")]
+        #[expect(clippy::disallowed_methods, reason = "the codec verifies continuation frames here")]
         let plaintext = cipher
             .decrypt(
                 &nonce,
@@ -286,6 +383,7 @@ impl Codec {
         Ok(Sealed {
             header,
             snapshot: OpenedSnapshot(snapshot.to_vec()),
+            replay_mac: replay_mac.clone(),
         })
     }
 }
@@ -305,6 +403,82 @@ fn aad(prefix: &[u8], binding: &Binding<'_>) -> Vec<u8> {
     out.extend_from_slice(prefix);
     out.extend_from_slice(&binding.bytes());
     out
+}
+
+fn round_binding(key: &RoundKey) -> Vec<u8> {
+    let mut out = key.round.to_be_bytes().to_vec();
+    for part in [key.audience.as_str(), &key.run_id] {
+        out.extend_from_slice(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
+fn replay_aad(prefix: &[u8], key: &RoundKey, answer_digest: &str) -> Vec<u8> {
+    let mut out = REPLAY_DOMAIN.to_vec();
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&round_binding(key));
+    out.extend_from_slice(answer_digest.as_bytes());
+    out
+}
+
+// Write directly into a capped buffer so sizing the response cannot allocate another large copy (S6).
+struct ResponseBuffer {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+
+impl Write for ResponseBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_RESPONSE - self.bytes.len() {
+            self.overflow = true;
+            return Err(io::Error::other("replay response exceeds cache limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_response(response: &CallToolResponse) -> Result<Option<Vec<u8>>, GuardError> {
+    // rmcp's CallToolResponse is not Serde-enabled. Keep an explicit discriminator for the wire payload.
+    fn serialize(tag: u8, value: &impl Serialize) -> (ResponseBuffer, serde_json::Result<()>) {
+        let mut out = ResponseBuffer {
+            bytes: vec![tag],
+            overflow: false,
+        };
+        let result = serde_json::to_writer(&mut out, value);
+        (out, result)
+    }
+    let (out, result) = match response {
+        CallToolResponse::Complete(result) => serialize(0, result),
+        CallToolResponse::InputRequired(result) => serialize(1, result),
+        CallToolResponse::Task(result) => serialize(2, result),
+        _ => return Err(GuardError::Response),
+    };
+    if out.overflow {
+        return Ok(None);
+    }
+    result.map_err(|_| GuardError::Response)?;
+    Ok(Some(out.bytes))
+}
+
+pub(crate) fn decode_response(bytes: &[u8]) -> Result<CallToolResponse, GuardError> {
+    let (&tag, json) = bytes.split_first().ok_or(GuardError::Response)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "decode only locally encoded or AEAD-verified replay responses"
+    )]
+    match tag {
+        0 => serde_json::from_slice::<CallToolResult>(json).map(CallToolResponse::Complete),
+        1 => serde_json::from_slice::<InputRequiredResult>(json).map(CallToolResponse::InputRequired),
+        2 => serde_json::from_slice::<CreateTaskResult>(json).map(CallToolResponse::Task),
+        _ => return Err(GuardError::Response),
+    }
+    .map_err(|_| GuardError::Response)
 }
 
 #[cfg(test)]
@@ -376,6 +550,66 @@ mod tests {
         let raw = std::ffi::OsString::from_vec(b"7:SECRETMARKER\xff".to_vec());
         let err = present(Err(std::env::VarError::NotUnicode(raw)), "LEARY_STATE_KEYS").unwrap_err();
         assert_eq!(format!("{err:#}"), "LEARY_STATE_KEYS must be valid UTF-8");
+    }
+
+    #[test]
+    fn replay_answer_digest_uses_the_continuation_key_across_rotation() {
+        let mut codec = Codec::for_tests();
+        let header = header();
+        let token = codec.seal(&[1; 32], &B, &header, b"snap").unwrap();
+        let opened = codec.open(&token, &[1; 32], &B).unwrap();
+        let key = RoundKey {
+            audience: B.audience.into(),
+            run_id: header.run_id,
+            round: header.round,
+        };
+        let answer = b"true";
+        let digest = opened.answer_digest(&key, answer);
+
+        codec
+            .keys
+            .insert(0, StateKey::new(8, &Key::<Cipher>::generate()).unwrap());
+        let retried = codec.open(&token, &[1; 32], &B).unwrap();
+        assert_eq!(retried.answer_digest(&key, answer), digest);
+        assert_ne!(retried.answer_digest(&key, b"false"), digest);
+        assert_ne!(retried.answer_digest(&RoundKey { round: 2, ..key }, answer), digest);
+        assert_ne!(hex::encode(<Sha256 as sha2::Digest>::digest(answer)), digest);
+    }
+
+    #[test]
+    fn replay_response_is_bound_to_its_round_and_answer() {
+        let codec = Codec::for_tests();
+        let key = RoundKey {
+            audience: "a".into(),
+            run_id: "id".into(),
+            round: 1,
+        };
+        let response = CallToolResult::success(vec![]).into();
+        let sealed = codec.seal_response(&key, "answer", &response).unwrap().unwrap();
+        assert!(matches!(
+            codec.open_response(&key, "answer", &sealed),
+            Ok(CallToolResponse::Complete(_))
+        ));
+        assert!(matches!(
+            codec.open_response(&key, "other", &sealed),
+            Err(GuardError::Response)
+        ));
+        for changed in [
+            RoundKey {
+                audience: "b".into(),
+                ..key.clone()
+            },
+            RoundKey {
+                run_id: "other".into(),
+                ..key.clone()
+            },
+            RoundKey { round: 2, ..key },
+        ] {
+            assert!(matches!(
+                codec.open_response(&changed, "answer", &sealed),
+                Err(GuardError::Response)
+            ));
+        }
     }
 
     #[test]

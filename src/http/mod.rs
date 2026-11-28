@@ -27,6 +27,7 @@ use crate::server::Server;
 const METADATA_ROOT: &str = "/.well-known/oauth-protected-resource";
 const HEADER_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 512 * 1024;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 128;
@@ -312,7 +313,15 @@ impl<S: KeySource> Http<S> {
         tracing::info!(%bind_addr, "serving MCP over HTTP");
         loop {
             let permit = Arc::clone(&connections).acquire_owned().await?;
-            let (stream, _) = listener.accept().await?;
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, "HTTP accept failed");
+                    drop(permit);
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    continue;
+                }
+            };
             let http = Arc::clone(&http);
             tokio::spawn(async move {
                 let _permit = permit;

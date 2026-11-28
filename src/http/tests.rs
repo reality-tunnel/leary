@@ -365,7 +365,7 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
     auth.expire_keys();
 
     let token = format!("Bearer {}", key.token(&claims("demo", "ada")));
-    let mut first = std::pin::pin!(auth.authenticate(&token));
+    let mut first = Box::pin(auth.authenticate(&token));
     let mut second = std::pin::pin!(auth.authenticate(&token));
     std::future::poll_fn(|cx| {
         assert!(first.as_mut().poll(cx).is_pending());
@@ -374,11 +374,11 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
     })
     .await;
     barrier.started.notified().await;
+    drop(first);
     barrier.release.notify_one();
 
-    let (first, second) = tokio::join!(first, second);
-    assert!(first.is_ok());
-    assert!(second.is_ok());
+    assert!(second.await.is_ok());
+    assert!(auth.authenticate(&token).await.is_ok());
     assert_eq!(auth.source().fetches.load(Ordering::Relaxed), 2);
 }
 

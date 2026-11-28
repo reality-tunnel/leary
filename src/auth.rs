@@ -31,6 +31,7 @@ const MAX_JWKS_BYTES: usize = 64 * 1024;
 const JWKS_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_mins(1);
 const MAX_KEY_AGE: Duration = Duration::from_mins(5);
+const SOFT_KEY_AGE: Duration = Duration::from_mins(4);
 const LEEWAY_SECS: u64 = 60;
 
 #[derive(Clone, Debug)]
@@ -284,7 +285,7 @@ fn parse_keys(bytes: &[u8]) -> Result<Keys> {
     for jwk in jwks.keys {
         if let Some(kid) = jwk.kid.as_deref().filter(|kid| valid_id(kid)) {
             ensure!(seen.insert(kid.to_owned()), "duplicate JWKS key ID");
-            if let Some(key) = jwk.public_key()? {
+            if let Ok(Some(key)) = jwk.public_key() {
                 keys.insert(kid.to_owned(), key);
             }
         }
@@ -376,26 +377,15 @@ impl<S: KeySource> Auth<S> {
         let mut refreshing = {
             let mut cache = crate::lock(&self.cache);
             if cache.loaded_at.elapsed() < MAX_KEY_AGE
-                && let Some(key) = cache.keys.get(kid)
+                && let Some(key) = cache.keys.get(kid).cloned()
             {
-                return Some(key.clone());
-            }
-            if let Some(receiver) = &cache.refreshing {
-                receiver.clone()
-            } else {
-                if cache.last_refresh.is_some_and(|last| last.elapsed() < REFRESH_INTERVAL) {
-                    return None;
+                if cache.loaded_at.elapsed() >= SOFT_KEY_AGE {
+                    self.refresh_if_due(&mut cache);
                 }
-                let (done, receiver) = watch::channel(());
-                cache.refreshing = Some(receiver.clone());
-                cache.last_refresh = Some(Instant::now());
-                let auth = Arc::clone(self);
-                tokio::spawn(async move {
-                    auth.refresh().await;
-                    drop(done);
-                });
-                receiver
+                return Some(key);
             }
+            self.refresh_if_due(&mut cache);
+            cache.refreshing.clone()?
         };
         // The refresh runs through its own deadline even if the initiating client disconnects.
         // The sender closes once the cache has been updated or the fetch fails.
@@ -404,6 +394,20 @@ impl<S: KeySource> Auth<S> {
         (cache.loaded_at.elapsed() < MAX_KEY_AGE)
             .then(|| cache.keys.get(kid).cloned())
             .flatten()
+    }
+
+    fn refresh_if_due(self: &Arc<Self>, cache: &mut KeyCache) {
+        if cache.refreshing.is_some() || cache.last_refresh.is_some_and(|last| last.elapsed() < REFRESH_INTERVAL) {
+            return;
+        }
+        let (done, receiver) = watch::channel(());
+        cache.refreshing = Some(receiver);
+        cache.last_refresh = Some(Instant::now());
+        let auth = Arc::clone(self);
+        tokio::spawn(async move {
+            auth.refresh().await;
+            drop(done);
+        });
     }
 
     async fn refresh(&self) {

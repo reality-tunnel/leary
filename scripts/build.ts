@@ -110,6 +110,13 @@ function lintTool(sf: ts.SourceFile, report: Report): void {
     if (ts.isIdentifier(node) && node.text === "Host" && sf.fileName !== capabilitiesFile) {
       report(node, "Host is reserved for the generated wrappers: import them from tools/services/capabilities.ts")
     }
+    // A specifier may also name it as a string (`import { "Host" as H }`), which isn't an identifier.
+    if ((ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) && sf.fileName !== capabilitiesFile) {
+      const source = node.propertyName ?? node.name
+      if (ts.isStringLiteral(source) && source.text === "Host") {
+        report(node, "Host is reserved for the generated wrappers: import them from tools/services/capabilities.ts")
+      }
+    }
 
     if (ts.isIdentifier(node)) {
       const name = node.text

@@ -1,5 +1,6 @@
 //! The MCP server: `tools/list` from the registry, `tools/call` through the sandbox with SEP-2322 round trips.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::ServerHandler;
@@ -12,6 +13,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+use crate::auth::Principal;
 use crate::caps::Caps;
 use crate::guard::{Claim, ReplayGuard};
 use crate::sandbox::{self, Step};
@@ -63,14 +65,16 @@ fn digest(v: &Json) -> String {
     hex::encode(Sha256::digest(canonical(v).to_string().as_bytes()))
 }
 
-/// The authenticated caller. stdio has no authentication, so everything is "local"; behind streamable HTTP, take
-/// the verified tenant and subject from the request's auth extension here.
-fn principal(_context: &RequestContext<RoleServer>) -> String {
-    "local".to_owned()
+fn principal(context: &RequestContext<RoleServer>) -> Result<&Principal, ErrorData> {
+    context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<Principal>())
+        .ok_or_else(|| ErrorData::internal_error("missing caller identity", None))
 }
 
 impl Server {
-    fn binding<'a>(&'a self, principal: &'a str, tool: &'a ToolEntry) -> Binding<'a> {
+    fn binding<'a>(&'a self, principal: &'a Principal, tool: &'a ToolEntry) -> Binding<'a> {
         Binding {
             audience: &self.audience,
             principal,
@@ -79,7 +83,7 @@ impl Server {
     }
 
     /// Turns a run's step into the MCP response: a result, or `input_required` with a sealed continuation.
-    fn respond(&self, tool: &ToolEntry, principal: &str, step: Step, next: Continuation) -> CallToolResponse {
+    fn respond(&self, tool: &ToolEntry, principal: &Principal, step: Step, next: Continuation) -> CallToolResponse {
         match step {
             Step::Done(Ok(value)) => {
                 let text = serde_json::to_string_pretty(&value).unwrap_or_default();
@@ -155,7 +159,7 @@ impl Server {
         Ok(json!({ "action": action, "content": content }))
     }
 
-    async fn start(&self, tool: &ToolEntry, principal: &str, args: Json) -> CallToolResponse {
+    async fn start(&self, tool: &ToolEntry, principal: &Principal, args: Json) -> CallToolResponse {
         let errors: Vec<String> = tool
             .validator
             .iter_errors(&args)
@@ -171,7 +175,15 @@ impl Server {
             args_digest: digest(&args),
             expires_at_ms: now_ms().saturating_add(u64::try_from(CONTINUATION_TTL.as_millis()).unwrap_or(u64::MAX)),
         };
-        match sandbox::start(Arc::clone(&tool.bundle), args, run_id, Arc::clone(&self.caps)).await {
+        match sandbox::start(
+            Arc::clone(&tool.bundle),
+            args,
+            run_id,
+            Arc::clone(&self.caps),
+            principal.clone(),
+        )
+        .await
+        {
             Ok(step) => self.respond(tool, principal, step, next),
             Err(e) => text_error(format!("The tool failed: {e:#}")),
         }
@@ -180,7 +192,7 @@ impl Server {
     async fn resume(
         &self,
         tool: &ToolEntry,
-        principal: &str,
+        principal: &Principal,
         args: Json,
         token: &str,
         responses: Option<&InputResponses>,
@@ -228,17 +240,28 @@ impl Server {
             args_digest: h.args_digest.clone(),
             expires_at_ms: h.expires_at_ms,
         };
-        let response =
-            match sandbox::resume(sealed.snapshot, h.pending_key.clone(), answer, Arc::clone(&self.caps)).await {
-                Ok(step) => self.respond(tool, principal, step, next),
-                Err(e) => text_error(format!("The tool failed: {e:#}")),
-            };
+        let response = match sandbox::resume(
+            sealed.snapshot,
+            h.pending_key.clone(),
+            answer,
+            Arc::clone(&self.caps),
+            principal.clone(),
+        )
+        .await
+        {
+            Ok(step) => self.respond(tool, principal, step, next),
+            Err(e) => text_error(format!("The tool failed: {e:#}")),
+        };
         self.guard.finish(&sealed.header.run_id, sealed.header.round, &response);
         Ok(response)
     }
 }
 
 impl ServerHandler for Server {
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
+    }
+
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
         info.protocol_version = ProtocolVersion::V_2026_07_28;
@@ -248,7 +271,7 @@ impl ServerHandler for Server {
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
         let tools = self
             .registry
@@ -256,7 +279,7 @@ impl ServerHandler for Server {
             .values()
             .map(|t| Tool::new(t.name.clone(), t.description.clone(), Arc::new(t.input_schema.clone())))
             .collect();
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
+        std::future::ready(principal(&context).map(|_| ListToolsResult::with_all_items(tools)))
     }
 
     async fn call_tool(
@@ -264,18 +287,18 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let principal = principal(&context)?;
         let Some(tool) = self.registry.tools.get(request.name.as_ref()) else {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool {:?}", request.name),
                 None,
             ));
         };
-        let principal = principal(&context);
         let args = Json::Object(request.arguments.unwrap_or_default());
         match request.request_state.as_deref() {
-            None => Ok(self.start(tool, &principal, args).await),
+            None => Ok(self.start(tool, principal, args).await),
             Some(token) => {
-                self.resume(tool, &principal, args, token, request.input_responses.as_ref())
+                self.resume(tool, principal, args, token, request.input_responses.as_ref())
                     .await
             }
         }

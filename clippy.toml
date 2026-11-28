@@ -8,6 +8,7 @@ allow-print-in-tests = true
 avoid-breaking-exported-api = false
 
 disallowed-methods = [
+  { path = "leary::auth::Principal::local", reason = "only the stdio transport may create a Local principal" },
   { path = "std::sync::Mutex::lock", reason = "use crate::lock, which handles poisoning in one place" },
   { path = "chacha20poly1305::aead::Aead::encrypt", reason = "seal continuations only through state::Codec::seal" },
   { path = "chacha20poly1305::aead::Aead::decrypt", reason = "open continuations only through state::Codec::open" },

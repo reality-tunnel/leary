@@ -14,6 +14,11 @@ use std::sync::Mutex;
 use psychoscript::{Call, Failure, HostResult, HostValue, Json};
 use serde_json::json;
 
+use crate::auth::Principal;
+
+/// All demo records belong to this tenant.
+const DEMO_TENANT: &str = "demo";
+
 #[derive(Debug)]
 pub struct Caps {
     projects: Mutex<BTreeMap<String, Vec<String>>>,
@@ -47,31 +52,31 @@ impl Caps {
         }
     }
 
-    pub fn invoke(&self, args: &[HostValue], call: &Call) -> HostResult {
+    pub fn invoke(&self, principal: &Principal, args: &[HostValue], call: &Call) -> HostResult {
         let path = args.first().and_then(HostValue::as_str).unwrap_or_default().to_owned();
         let args: Vec<Json> = match args.get(1).and_then(HostValue::to_json) {
             Some(Json::Array(a)) => a,
             _ => return Err(fail("InvalidArgument", "capability arguments must be an array")),
         };
         let value = match path.as_str() {
-            "projects.list" => self.list(&args)?,
-            "projects.delete" => self.delete(&args, &call.key())?,
+            "projects.list" => self.list(principal, &args)?,
+            "projects.delete" => self.delete(principal, &args, &call.key())?,
             other => return Err(fail("UnknownCapability", format!("no capability named {other:?}"))),
         };
         Ok(HostValue::from_json(&value))
     }
 
-    fn list(&self, args: &[Json]) -> Result<Json, HostValue> {
-        let owner = string_arg(args, 0, "owner")?;
+    fn list(&self, principal: &Principal, args: &[Json]) -> Result<Json, HostValue> {
+        let owner = authorized_owner(principal, args)?;
         let projects = crate::lock(&self.projects);
         Ok(json!(projects.get(&owner).cloned().unwrap_or_default()))
     }
 
-    fn delete(&self, args: &[Json], idempotency_key: &str) -> Result<Json, HostValue> {
+    fn delete(&self, principal: &Principal, args: &[Json], idempotency_key: &str) -> Result<Json, HostValue> {
+        let owner = authorized_owner(principal, args)?;
         if let Some(done) = crate::lock(&self.effects).get(idempotency_key) {
             return Ok(done.clone());
         }
-        let owner = string_arg(args, 0, "owner")?;
         let name = string_arg(args, 1, "name")?;
         let mut projects = crate::lock(&self.projects);
         let list = projects
@@ -91,4 +96,15 @@ impl Caps {
     pub fn projects_of(&self, owner: &str) -> Vec<String> {
         crate::lock(&self.projects).get(owner).cloned().unwrap_or_default()
     }
+}
+
+fn authorized_owner(principal: &Principal, args: &[Json]) -> Result<String, HostValue> {
+    let owner = string_arg(args, 0, "owner")?;
+    if principal
+        .oauth_fields()
+        .is_some_and(|(_, tenant, sub)| tenant != DEMO_TENANT || owner != sub)
+    {
+        return Err(fail("Forbidden", "project access denied"));
+    }
+    Ok(owner)
 }

@@ -1,17 +1,25 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use rmcp::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 const USAGE: &str = "usage: leary serve [TOOLS_DIR]   run the MCP server over stdio (default dist/tools)
+       leary serve-http [TOOLS_DIR]   run Streamable HTTP with OAuth access tokens
        leary check [TOOLS_DIR]   load every bundle in the VM and print its description";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // stdout carries the protocol; logs go to stderr.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::from_default_env())
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            // rmcp's debug and trace events can include full protocol messages.
+            let module = meta.target().split("::").next();
+            !matches!(module, Some("rmcp" | "hyper" | "hyper_util" | "reqwest"))
+                || *meta.level() <= tracing::Level::INFO
+        }))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 
     let mut args = std::env::args().skip(1);
@@ -22,8 +30,9 @@ async fn main() -> Result<()> {
         "serve" => {
             let server = leary::build_server(&dir)?;
             tracing::info!(tools = server.registry.tools.len(), "serving over stdio");
-            server.serve(rmcp::transport::stdio()).await?.waiting().await?;
+            leary::auth::serve_stdio(server, rmcp::transport::stdio()).await?;
         }
+        "serve-http" => leary::serve_http(&dir).await?,
         "check" => {
             let registry = leary::tools::Registry::load(&dir, leary::tools::exe_digest()?)?;
             if registry.tools.is_empty() {

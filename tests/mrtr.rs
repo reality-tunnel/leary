@@ -14,7 +14,7 @@ use std::sync::Arc;
 use leary::server::Server;
 use rmcp::model::*;
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RunningService};
-use rmcp::{ClientHandler, RoleClient, ServiceExt};
+use rmcp::{ClientHandler, RoleClient};
 use serde_json::{Value as Json, json};
 
 #[derive(Clone, Default)]
@@ -33,8 +33,7 @@ impl ClientHandler for TestClient {
 async fn connect(server: Server) -> RunningService<RoleClient, TestClient> {
     let (a, b) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {
-        let s = server.serve(a).await.expect("server starts");
-        drop(s.waiting().await);
+        leary::auth::serve_stdio(server, a).await.expect("server starts");
     });
     // 2026-07-28 has no `initialize`: the client discovers the server and sends its version with every request.
     let lifecycle = ClientLifecycleMode::Discover {

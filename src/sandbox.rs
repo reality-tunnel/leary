@@ -20,6 +20,7 @@ use psychoscript::{
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::auth::Principal;
 use crate::caps::Caps;
 
 /// The largest snapshot a run may save. Tokens carry it, so keep it small.
@@ -68,7 +69,7 @@ struct Round {
     parked: Notify,
 }
 
-fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
+fn runtime(round: Arc<Round>, caps: Arc<Caps>, principal: Principal) -> Runtime {
     #[expect(clippy::disallowed_methods, reason = "the tool VM, built with its limits")]
     let rt = Runtime::make();
     rt.limits(limits()).globals(move |_run| {
@@ -100,10 +101,12 @@ fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
         .idempotent();
 
         let c = Arc::clone(&caps);
+        let principal = principal.clone();
         // Not idempotent: a suspend is refused while a capability call is in flight, so none is ever re-run.
         let call = HostFunction::new_async(move |args, call| {
             let c = Arc::clone(&c);
-            async move { c.invoke(&args, &call) }
+            let principal = principal.clone();
+            async move { c.invoke(&principal, &args, &call) }
         });
 
         [
@@ -128,10 +131,16 @@ pub fn describe(bundle: &str) -> Result<Json> {
 }
 
 /// Starts a tool call.
-pub async fn start(bundle: Arc<str>, input: Json, run_id: String, caps: Arc<Caps>) -> Result<Step> {
+pub async fn start(
+    bundle: Arc<str>,
+    input: Json,
+    run_id: String,
+    caps: Arc<Caps>,
+    principal: Principal,
+) -> Result<Step> {
     on_blocking_thread(move || async move {
         let round = Arc::new(Round::default());
-        let rt = runtime(Arc::clone(&round), caps);
+        let rt = runtime(Arc::clone(&round), caps, principal);
         let code = format!("{bundle}\n;return await __leary_tool.default.__run(input)");
         let options = ProgramOptions::new()
             .run_id(run_id)
@@ -143,11 +152,17 @@ pub async fn start(bundle: Arc<str>, input: Json, run_id: String, caps: Arc<Caps
 }
 
 /// Resumes a suspended tool call with the answer to the elicitation it waits on.
-pub async fn resume(snapshot: Vec<u8>, key: String, answer: Json, caps: Arc<Caps>) -> Result<Step> {
+pub async fn resume(
+    snapshot: Vec<u8>,
+    key: String,
+    answer: Json,
+    caps: Arc<Caps>,
+    principal: Principal,
+) -> Result<Step> {
     on_blocking_thread(move || async move {
         let round = Arc::new(Round::default());
         crate::lock(&round.answers).insert(key, answer);
-        let rt = runtime(Arc::clone(&round), caps);
+        let rt = runtime(Arc::clone(&round), caps, principal);
         #[expect(
             clippy::disallowed_methods,
             reason = "the one resume point; the snapshot was opened by Codec::open"

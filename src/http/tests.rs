@@ -1,0 +1,494 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use openssl::ec::{EcGroup, EcKey, PointConversionForm};
+use openssl::ecdsa::EcdsaSig;
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::{PKey, Private};
+use openssl::rsa::Rsa;
+use openssl::sign::Signer;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use super::*;
+use crate::state::{Codec, now_ms};
+
+const RESOURCE: &str = "https://leary.example/mcp";
+const ISSUER: &str = "https://issuer.example";
+const STATE_KEYS: &str = "7:0101010101010101010101010101010101010101010101010101010101010101";
+const ENV: [(&str, &str); 8] = [
+    ("LEARY_STATE_KEYS", STATE_KEYS),
+    ("LEARY_RESOURCE_URL", RESOURCE),
+    ("LEARY_OAUTH_ISSUER", ISSUER),
+    ("LEARY_JWKS_URI", "https://issuer.example/keys"),
+    ("LEARY_TENANT_CLAIM", "tenant"),
+    ("LEARY_REQUIRED_SCOPES", "mcp:read mcp:tools"),
+    ("LEARY_HTTP_BIND", "127.0.0.1:8080"),
+    ("LEARY_ALLOWED_ORIGINS", "https://client.example"),
+];
+
+fn env(name: &str) -> Option<String> {
+    ENV.iter()
+        .find_map(|(key, value)| (*key == name).then(|| (*value).to_owned()))
+}
+
+fn tools_dir() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"))
+}
+
+#[derive(Debug)]
+struct InjectedKeys {
+    jwks: Vec<u8>,
+    fetches: AtomicUsize,
+}
+
+impl KeySource for InjectedKeys {
+    fn fetch(&self) -> impl Future<Output = Result<Vec<u8>>> {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(Ok(self.jwks.clone()))
+    }
+}
+
+struct SigningKey {
+    private: PKey<Private>,
+    jwk: Value,
+    alg: &'static str,
+    kid: &'static str,
+}
+
+impl SigningKey {
+    fn ed25519() -> Self {
+        let private = PKey::generate_ed25519().unwrap();
+        let public = URL_SAFE_NO_PAD.encode(private.raw_public_key().unwrap());
+        let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": public, "kid": "ed", "alg": "EdDSA" });
+        Self {
+            private,
+            jwk,
+            alg: "EdDSA",
+            kid: "ed",
+        }
+    }
+
+    fn rsa() -> Self {
+        let rsa = Rsa::generate(2048).unwrap();
+        let n = URL_SAFE_NO_PAD.encode(rsa.n().to_vec());
+        let e = URL_SAFE_NO_PAD.encode(rsa.e().to_vec());
+        let private = PKey::from_rsa(rsa).unwrap();
+        let jwk = json!({ "kty": "RSA", "n": n, "e": e, "kid": "rsa", "alg": "RS256", "use": "sig" });
+        Self {
+            private,
+            jwk,
+            alg: "RS256",
+            kid: "rsa",
+        }
+    }
+
+    fn p256() -> Self {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = EcKey::generate(&group).unwrap();
+        let point = ec
+            .public_key()
+            .to_bytes(
+                &group,
+                PointConversionForm::UNCOMPRESSED,
+                &mut openssl::bn::BigNumContext::new().unwrap(),
+            )
+            .unwrap();
+        let jwk = json!({
+            "kty": "EC", "crv": "P-256", "kid": "ec", "alg": "ES256",
+            "x": URL_SAFE_NO_PAD.encode(&point[1..33]), "y": URL_SAFE_NO_PAD.encode(&point[33..]),
+        });
+        Self {
+            private: PKey::from_ec_key(ec).unwrap(),
+            jwk,
+            alg: "ES256",
+            kid: "ec",
+        }
+    }
+
+    fn token(&self, claims: &Value) -> String {
+        self.sign(&json!({ "alg": self.alg, "kid": self.kid, "typ": "at+jwt" }), claims)
+    }
+
+    fn sign(&self, header: &Value, claims: &Value) -> String {
+        let payload = signing_input(header, claims);
+        let sig = if self.alg == "EdDSA" {
+            Signer::new_without_digest(&self.private)
+                .unwrap()
+                .sign_oneshot_to_vec(payload.as_bytes())
+                .unwrap()
+        } else {
+            let mut signer = Signer::new(MessageDigest::sha256(), &self.private).unwrap();
+            signer.sign_oneshot_to_vec(payload.as_bytes()).unwrap()
+        };
+        let sig = if self.alg == "ES256" {
+            let parts = EcdsaSig::from_der(&sig).unwrap();
+            [
+                parts.r().to_vec_padded(32).unwrap(),
+                parts.s().to_vec_padded(32).unwrap(),
+            ]
+            .concat()
+        } else {
+            sig
+        };
+        format!("{payload}.{}", URL_SAFE_NO_PAD.encode(sig))
+    }
+}
+
+fn signing_input(header: &Value, claims: &Value) -> String {
+    format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
+fn claims(tenant: &str, sub: &str) -> Value {
+    let now = now_ms() / 1000;
+    json!({
+        "iss": ISSUER, "aud": ["https://other.example/mcp", RESOURCE],
+        "exp": now + 600, "iat": now, "jti": "access-1", "client_id": "test-client",
+        "tenant": tenant, "sub": sub, "scope": "mcp:tools mcp:read",
+    })
+}
+
+async fn setup(keys: &[&SigningKey]) -> Http<InjectedKeys> {
+    let (config, keys_spec) = Config::load(env).unwrap();
+    let source = InjectedKeys {
+        jwks: serde_json::to_vec(&json!({ "keys": keys.iter().map(|key| &key.jwk).collect::<Vec<_>>() })).unwrap(),
+        fetches: AtomicUsize::new(0),
+    };
+    Http::new(
+        &config,
+        Codec::from_required_keys(keys_spec).unwrap(),
+        tools_dir(),
+        source,
+    )
+    .await
+    .unwrap()
+}
+
+fn list_message() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": {"_meta": request_meta()}
+    })
+}
+
+fn request_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "leary-http-test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}
+    })
+}
+
+fn post(token: Option<&str>, message: &Value) -> Request<Full<Bytes>> {
+    let method = message["method"].as_str().unwrap();
+    let mut req = Request::post("/mcp")
+        .header(HOST, "leary.example")
+        .header(ORIGIN, "https://client.example")
+        .header(CONTENT_TYPE, "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", method);
+    if let Some(name) = message["params"]["name"].as_str() {
+        req = req.header("Mcp-Name", name);
+    }
+    if let Some(token) = token {
+        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    req.body(Full::new(message.to_string().into())).unwrap()
+}
+
+async fn checked(http: &Http<InjectedKeys>, request: Request<Full<Bytes>>, status: StatusCode) -> HttpResponse {
+    let response = http.handle(request).await;
+    assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+    if response.status() != status {
+        let actual = response.status();
+        let body = body(response).await;
+        panic!("expected {status}, got {actual}: {}", String::from_utf8_lossy(&body));
+    }
+    response
+}
+
+async fn body(response: HttpResponse) -> Bytes {
+    response.into_body().collect().await.unwrap().to_bytes()
+}
+
+async fn unauthorized(http: &Http<InjectedKeys>, token: Option<&str>) {
+    let response = checked(http, post(token, &list_message()), StatusCode::UNAUTHORIZED).await;
+    assert_eq!(
+        response.headers().get(WWW_AUTHENTICATE).unwrap(),
+        "Bearer resource_metadata=\"https://leary.example/.well-known/oauth-protected-resource/mcp\""
+    );
+    assert_eq!(body(response).await, "Unauthorized");
+}
+
+#[tokio::test]
+async fn validates_bearer_signature_claims_and_scope() {
+    let ed = SigningKey::ed25519();
+    let rsa = SigningKey::rsa();
+    let ec = SigningKey::p256();
+    let http = setup(&[&ed, &rsa, &ec]).await;
+
+    for key in [&ed, &rsa, &ec] {
+        let token = key.token(&claims("demo", "ada"));
+        let response = checked(&http, post(Some(&token), &list_message()), StatusCode::OK).await;
+        let json: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(json["result"]["tools"][0]["name"], "delete_project");
+    }
+    let media_type = ed.sign(
+        &json!({ "alg": "EdDSA", "kid": "ed", "typ": "at+JWT" }),
+        &claims("demo", "ada"),
+    );
+    drop(checked(&http, post(Some(&media_type), &list_message()), StatusCode::OK).await);
+
+    unauthorized(&http, None).await;
+    unauthorized(&http, Some("garbage")).await;
+    unauthorized(&http, Some(&"a".repeat(8 * 1024 + 1))).await;
+
+    let now = now_ms() / 1000;
+    for (claim, invalid) in [
+        ("iss", json!("https://another-issuer.example")),
+        ("aud", json!(["https://leary.example/mcp/"])),
+        ("exp", json!(now - 61)),
+        ("nbf", json!(now + 120)),
+        ("nbf", json!("tomorrow")),
+        ("tenant", json!("")),
+        ("tenant", json!("t".repeat(257))),
+    ] {
+        let mut invalid_claims = claims("demo", "ada");
+        invalid_claims[claim] = invalid;
+        unauthorized(&http, Some(&ed.token(&invalid_claims))).await;
+    }
+    for missing in ["exp", "tenant"] {
+        let mut invalid_claims = claims("demo", "ada");
+        invalid_claims.as_object_mut().unwrap().remove(missing);
+        unauthorized(&http, Some(&ed.token(&invalid_claims))).await;
+    }
+    let wrong_typ = ed.sign(
+        &json!({ "alg": "EdDSA", "kid": "ed", "typ": "JWT" }),
+        &claims("demo", "ada"),
+    );
+    unauthorized(&http, Some(&wrong_typ)).await;
+
+    let unsigned = signing_input(
+        &json!({ "alg": "none", "kid": "ed", "typ": "at+jwt" }),
+        &claims("demo", "ada"),
+    );
+    unauthorized(&http, Some(&format!("{unsigned}."))).await;
+
+    let symmetric_key = PKey::hmac(b"test-only symmetric signing key").unwrap();
+    let confusing = signing_input(
+        &json!({ "alg": "HS256", "kid": "rsa", "typ": "at+jwt" }),
+        &claims("demo", "ada"),
+    );
+    let sig = Signer::new(MessageDigest::sha256(), &symmetric_key)
+        .unwrap()
+        .sign_oneshot_to_vec(confusing.as_bytes())
+        .unwrap();
+    unauthorized(&http, Some(&format!("{confusing}.{}", URL_SAFE_NO_PAD.encode(sig)))).await;
+
+    let mislabelled = ed.sign(
+        &json!({ "alg": "RS256", "kid": "ed", "typ": "at+jwt" }),
+        &claims("demo", "ada"),
+    );
+    unauthorized(&http, Some(&mislabelled)).await;
+
+    let mut scope = claims("demo", "ada");
+    scope["scope"] = json!("mcp:read");
+    let response = checked(
+        &http,
+        post(Some(&ed.token(&scope)), &list_message()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(
+        response
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("error=\"insufficient_scope\"")
+    );
+    assert_eq!(body(response).await, "Forbidden");
+}
+
+#[tokio::test]
+async fn unknown_kids_share_one_refresh_per_minute() {
+    let key = SigningKey::ed25519();
+    let http = setup(&[&key]).await;
+    for kid in ["rotated-one", "rotated-two", "rotated-three"] {
+        let token = key.sign(
+            &json!({ "alg": "EdDSA", "kid": kid, "typ": "at+jwt" }),
+            &claims("demo", "ada"),
+        );
+        unauthorized(&http, Some(&token)).await;
+    }
+    assert_eq!(
+        http.auth.source().fetches.load(Ordering::Relaxed),
+        2,
+        "initial load plus one refresh"
+    );
+}
+
+#[tokio::test]
+async fn metadata_and_http_limits() {
+    let key = SigningKey::ed25519();
+    let http = setup(&[&key]).await;
+    for path in [METADATA_ROOT, "/.well-known/oauth-protected-resource/mcp"] {
+        let request = Request::get(path).body(Full::new(Bytes::new())).unwrap();
+        let response = checked(&http, request, StatusCode::OK).await;
+        let metadata: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(metadata["resource"], RESOURCE);
+        assert_eq!(metadata["authorization_servers"], json!([ISSUER]));
+    }
+    let token = key.token(&claims("demo", "ada"));
+    for (name, value) in [
+        (HOST, "evil.example"),
+        (ORIGIN, "https://evil.example"),
+        (ORIGIN, "https://client.example:444"),
+    ] {
+        let mut request = post(Some(&token), &list_message());
+        request.headers_mut().insert(name, HeaderValue::from_static(value));
+        drop(checked(&http, request, StatusCode::FORBIDDEN).await);
+    }
+    let (parts, _) = post(Some(&token), &list_message()).into_parts();
+    let oversized = Request::from_parts(parts, Full::new(Bytes::from(vec![b' '; BODY_LIMIT + 1])));
+    drop(checked(&http, oversized, StatusCode::PAYLOAD_TOO_LARGE).await);
+}
+
+#[test]
+fn refuses_missing_startup_configuration() {
+    for (missing, _) in ENV {
+        let Err(error) = Config::load(|name| (name != missing).then(|| env(name)).flatten()) else {
+            panic!("accepted missing {missing}");
+        };
+        assert!(error.to_string().starts_with(missing));
+    }
+}
+
+fn tool_message(owner: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "delete_project", "arguments": {"owner": owner}, "_meta": request_meta()}
+    })
+}
+
+fn retry_message(previous: &Value, answer: &Value) -> Value {
+    let (key, _) = previous["result"]["inputRequests"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    let mut message = tool_message("ada");
+    message["params"]["requestState"] = previous["result"]["requestState"].clone();
+    message["params"]["inputResponses"] = json!({ (key): {"action": "accept", "content": answer} });
+    message
+}
+
+async fn rpc(http: &Http<InjectedKeys>, token: &str, request: &Value) -> Value {
+    let response = checked(http, post(Some(token), request), StatusCode::OK).await;
+    serde_json::from_slice(&body(response).await).unwrap()
+}
+
+#[tokio::test]
+async fn mrtr_binds_every_round_to_the_verified_caller() {
+    let key = SigningKey::ed25519();
+    let http = setup(&[&key]).await;
+    let token = key.token(&claims("demo", "ada"));
+    let first = rpc(&http, &token, &tool_message("ada")).await;
+    let pick = retry_message(&first, &json!({"project": "gemini"}));
+
+    for (tenant, subject) in [("different", "ada"), ("demo", "grace")] {
+        let other_token = key.token(&claims(tenant, subject));
+        let rejected = rpc(&http, &other_token, &pick).await;
+        assert_eq!(rejected["error"]["message"], "invalid requestState");
+    }
+
+    let other_owner = key.token(&claims("demo", "grace"));
+    let forbidden = rpc(&http, &other_owner, &tool_message("ada")).await;
+    assert_eq!(forbidden["result"]["isError"], true);
+    assert!(forbidden["result"].get("inputRequests").is_none());
+    let other_tenant = key.token(&claims("different", "ada"));
+    let forbidden = rpc(&http, &other_tenant, &tool_message("ada")).await;
+    assert_eq!(forbidden["result"]["isError"], true);
+    assert!(forbidden["result"].get("inputRequests").is_none());
+
+    let caps = Arc::new(crate::caps::Caps::demo());
+    let principal = http.auth.authenticate(&format!("Bearer {other_owner}")).await.unwrap();
+    let direct_delete = r#"
+        const __leary_tool = {default: {__run: async () => ({
+            _tag: "Success", value: await __leary_call("projects.delete", ["ada", "gemini"])
+        })}};
+    "#;
+    let step = crate::sandbox::start(
+        direct_delete.into(),
+        Value::Null,
+        "direct-delete".into(),
+        Arc::clone(&caps),
+        principal,
+    )
+    .await
+    .unwrap();
+    let crate::sandbox::Step::Done(Err(error)) = step else {
+        panic!("capability accepted another owner's delete");
+    };
+    assert!(error.message.contains("project access denied"));
+    assert_eq!(caps.projects_of("ada"), ["apollo", "gemini", "mercury"]);
+
+    let local = crate::server_with_binding(
+        tools_dir(),
+        Codec::from_required_keys(STATE_KEYS.to_owned()).unwrap(),
+        RESOURCE.into(),
+    )
+    .unwrap();
+    let (input, transport) = tokio::io::duplex(512 * 1024);
+    let local = tokio::spawn(crate::auth::serve_stdio(local, transport));
+    let mut input = BufReader::new(input);
+    let discover = json!({
+        "jsonrpc": "2.0", "id": 0, "method": "server/discover", "params": {"_meta": request_meta()}
+    });
+    input.write_all(format!("{discover}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), input.read_line(&mut line))
+        .await
+        .expect("stdio response arrived")
+        .unwrap();
+    let discovered: Value = serde_json::from_slice(line.as_bytes()).unwrap();
+    assert_eq!(discovered["result"]["supportedVersions"], json!(["2026-07-28"]));
+    line.clear();
+
+    input
+        .write_all(format!("{}\n", tool_message("ada")).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), input.read_line(&mut line))
+        .await
+        .expect("stdio response arrived")
+        .unwrap();
+    let stdio: Value = serde_json::from_slice(line.as_bytes()).unwrap();
+    assert!(stdio["result"]["requestState"].is_string(), "{stdio}");
+    let rejected = rpc(&http, &token, &retry_message(&stdio, &json!({"project": "gemini"}))).await;
+    assert_eq!(rejected["error"]["message"], "invalid requestState");
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(5), local)
+        .await
+        .expect("stdio closed after EOF")
+        .unwrap()
+        .unwrap();
+
+    let second = rpc(&http, &token, &pick).await;
+    let confirm = retry_message(&second, &json!({"confirm": true}));
+    let done = rpc(&http, &token, &confirm).await;
+    assert_eq!(
+        done["result"]["structuredContent"],
+        json!({"deleted": "gemini", "owner": "ada"})
+    );
+    assert_eq!(rpc(&http, &token, &confirm).await, done);
+}

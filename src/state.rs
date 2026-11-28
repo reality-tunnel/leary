@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! token     = "lry1." base64url( kid:1 | exec_digest:32 | nonce:24 | ciphertext )
-//! aad       = DOMAIN | kid | exec_digest | nonce | len-prefixed(audience, principal, tool)
+//! aad       = DOMAIN | kid | exec_digest | nonce | len-prefixed(audience, tool) | principal kind | len-prefixed(iss, tenant, sub) if OAuth
 //! plaintext = header_len:u32be | header (JSON) | psychoscript snapshot
 //! ```
 //!
@@ -21,6 +21,8 @@ use chacha20poly1305::aead::{Aead, Generate, Key, KeyInit, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+use crate::auth::Principal;
+
 const PREFIX: &str = "lry1.";
 const DOMAIN: &[u8] = b"leary/request-state/v1\0";
 const NONCE_LEN: usize = 24;
@@ -35,21 +37,31 @@ pub const CONTINUATION_TTL: Duration = Duration::from_mins(15);
 pub struct Binding<'a> {
     /// This server's identity, so a token from another deployment that shares a key is refused.
     pub audience: &'a str,
-    /// The authenticated caller (tenant + user). `"local"` for stdio, which has no auth.
-    pub principal: &'a str,
+    /// The caller supplied by the transport.
+    pub principal: &'a Principal,
     pub tool: &'a str,
 }
 
 impl Binding<'_> {
     fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        for part in [self.audience, self.principal, self.tool] {
-            // Parts are short identifiers; saturating can't make two real bindings collide.
-            out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
-            out.extend_from_slice(part.as_bytes());
+        append_field(&mut out, self.audience);
+        append_field(&mut out, self.tool);
+        if let Some((iss, tenant, sub)) = self.principal.oauth_fields() {
+            out.push(1);
+            for part in [iss, tenant, sub] {
+                append_field(&mut out, part);
+            }
+        } else {
+            out.push(0);
         }
         out
     }
+}
+
+fn append_field(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -123,13 +135,22 @@ impl Codec {
     /// Keys from `LEARY_STATE_KEYS` (`kid:hex32bytes,kid:hex32bytes`, sealing key first), or a random key that
     /// dies with the process. Epoch from `LEARY_POLICY_EPOCH`.
     pub fn from_env() -> Result<Self> {
+        Self::load(None)
+    }
+
+    pub(crate) fn from_required_keys(keys: String) -> Result<Self> {
+        Self::load(Some(keys))
+    }
+
+    fn load(required_keys: Option<String>) -> Result<Self> {
         #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
         let epoch_var = std::env::var("LEARY_POLICY_EPOCH");
         #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
-        let keys_var = std::env::var("LEARY_STATE_KEYS");
+        let keys_var = required_keys.map_or_else(|| std::env::var("LEARY_STATE_KEYS"), Ok);
         let policy_epoch = match epoch_var {
             Ok(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
-            Err(_) => 0,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(std::env::VarError::NotUnicode(_)) => bail!("LEARY_POLICY_EPOCH must be an integer"),
         };
         let keys = if let Ok(spec) = keys_var {
             spec.split(',')
@@ -293,7 +314,7 @@ mod tests {
     }
     const B: Binding<'static> = Binding {
         audience: "aud",
-        principal: "alice",
+        principal: &crate::auth::TEST_LOCAL,
         tool: "t",
     };
 
@@ -305,9 +326,9 @@ mod tests {
         let s = c.open(&t, &d, &B).unwrap();
         assert_eq!(s.snapshot, b"snap");
 
-        // Another principal, tool or build.
-        let bob = Binding { principal: "bob", ..B };
-        assert!(matches!(c.open(&t, &d, &bob), Err(OpenError::Integrity)));
+        // Another tool or build.
+        let other_tool = Binding { tool: "other", ..B };
+        assert!(matches!(c.open(&t, &d, &other_tool), Err(OpenError::Integrity)));
         assert!(matches!(c.open(&t, &[2u8; 32], &B), Err(OpenError::OtherBuild)));
 
         // A flipped byte in the ciphertext.

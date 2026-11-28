@@ -229,6 +229,14 @@ async fn checked(http: &Http<InjectedKeys>, request: Request<Full<Bytes>>, statu
     response
 }
 
+fn decode_response(bytes: &[u8]) -> Value {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests decode responses from the real transport"
+    )]
+    serde_json::from_slice(bytes).unwrap()
+}
+
 async fn body(response: HttpResponse) -> Bytes {
     response.into_body().collect().await.unwrap().to_bytes()
 }
@@ -252,7 +260,7 @@ async fn validates_bearer_signature_claims_and_scope() {
     for key in [&ed, &rsa, &ec] {
         let token = key.token(&claims("demo", "ada"));
         let response = checked(&http, post(Some(&token), &list_message()), StatusCode::OK).await;
-        let json: Value = serde_json::from_slice(&body(response).await).unwrap();
+        let json: Value = decode_response(&body(response).await);
         assert_eq!(json["result"]["tools"][0]["name"], "delete_project");
     }
     let media_type = ed.sign(
@@ -422,7 +430,7 @@ async fn metadata_and_http_limits() {
     for path in [METADATA_ROOT, "/.well-known/oauth-protected-resource/mcp"] {
         let request = Request::get(path).body(Full::new(Bytes::new())).unwrap();
         let response = checked(&http, request, StatusCode::OK).await;
-        let metadata: Value = serde_json::from_slice(&body(response).await).unwrap();
+        let metadata: Value = decode_response(&body(response).await);
         assert_eq!(metadata["resource"], RESOURCE);
         assert_eq!(metadata["authorization_servers"], json!([ISSUER]));
     }
@@ -485,7 +493,7 @@ fn retry_message(previous: &Value, answer: &Value) -> Value {
 
 async fn rpc(http: &Http<InjectedKeys>, token: &str, request: &Value) -> Value {
     let response = checked(http, post(Some(token), request), StatusCode::OK).await;
-    serde_json::from_slice(&body(response).await).unwrap()
+    decode_response(&body(response).await)
 }
 
 #[tokio::test]
@@ -560,7 +568,7 @@ async fn mrtr_binds_every_round_to_the_verified_caller() {
         .await
         .expect("stdio response arrived")
         .unwrap();
-    let discovered: Value = serde_json::from_slice(line.as_bytes()).unwrap();
+    let discovered: Value = decode_response(line.as_bytes());
     assert_eq!(discovered["result"]["supportedVersions"], json!(["2026-07-28"]));
     line.clear();
 
@@ -572,7 +580,7 @@ async fn mrtr_binds_every_round_to_the_verified_caller() {
         .await
         .expect("stdio response arrived")
         .unwrap();
-    let stdio: Value = serde_json::from_slice(line.as_bytes()).unwrap();
+    let stdio: Value = decode_response(line.as_bytes());
     assert!(stdio["result"]["requestState"].is_string(), "{stdio}");
     let rejected = rpc(&http, &token, &retry_message(&stdio, &json!({"project": "gemini"}))).await;
     assert_eq!(rejected["error"]["message"], "invalid requestState");

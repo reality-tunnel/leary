@@ -359,6 +359,10 @@ impl<S: KeySource> Http<S> {
                 Err(error) => {
                     tracing::warn!(%error, "HTTP accept failed");
                     drop(permit);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "production listener backoff bounds transient accept retries"
+                    )]
                     tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                     continue;
                 }

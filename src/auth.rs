@@ -278,6 +278,10 @@ fn parse_keys(bytes: &[u8]) -> Result<Keys> {
     }
 
     ensure!(bytes.len() <= MAX_JWKS_BYTES, "JWKS too large");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the bounded JWKS parser for the pinned key source"
+    )]
     let jwks: Jwks = serde_json::from_slice(bytes)?;
     let mut seen = HashSet::new();
     let mut keys = HashMap::new();
@@ -486,6 +490,10 @@ impl<S: KeySource> Auth<S> {
 
 fn decode_json<T: serde::de::DeserializeOwned>(part: &str) -> Result<T, AuthError> {
     let bytes = URL_SAFE_NO_PAD.decode(part).map_err(|_| AuthError::Invalid)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this is the bounded JWT header and claims parser"
+    )]
     serde_json::from_slice(&bytes).map_err(|_| AuthError::Invalid)
 }
 

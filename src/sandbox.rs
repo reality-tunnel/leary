@@ -5,23 +5,26 @@
 //! When `__leary_elicit` has no answer yet it parks forever and asks the driver here to suspend the run; the
 //! snapshot becomes the MRTR `requestState`. On resume the same call (same `call.key`) finds its answer and returns.
 //! Completed host calls are never run again: their results are in the snapshot's heap.
-#![expect(
-    clippy::disallowed_types,
-    reason = "this module owns the VM: every Runtime is built here with limits"
-)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use psychoscript::{
-    Clock, HostFunction, HostValue, Json, Limits, Outcome, Program, ProgramOptions, RunOutcome, Runtime,
-};
+use psychoscript::{Clock, HostFunction, HostValue, Json, Limits, Outcome, Program, ProgramOptions, RunOutcome};
 use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::auth::Principal;
 use crate::caps::Caps;
+use crate::state::OpenedSnapshot;
+
+/// The tool VM. The type is banned everywhere else (clippy.toml); this alias is its one use. It must stay private:
+/// clippy doesn't see through aliases, and `Vm::default()` would build a VM with no limits (`just lint` checks).
+#[expect(
+    clippy::disallowed_types,
+    reason = "this module owns the VM: every one is built here with limits"
+)]
+type Vm = psychoscript::Runtime;
 
 /// The largest snapshot a run may save. Tokens carry it, so keep it small.
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
@@ -62,16 +65,23 @@ fn limits() -> Limits {
 }
 
 /// Per-round host state: answers the client sent, and the elicitation the run is waiting on.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Round {
     answers: Mutex<HashMap<String, Json>>,
     pending: Mutex<Option<(String, Json)>>,
     parked: Notify,
 }
 
-fn runtime(round: Arc<Round>, caps: Arc<Caps>, principal: Principal) -> Runtime {
+/// Shows nothing: `answers` holds the user's elicitation answers (S5).
+impl std::fmt::Debug for Round {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Round").finish_non_exhaustive()
+    }
+}
+
+fn runtime(round: Arc<Round>, caps: Arc<Caps>, principal: Principal) -> Vm {
     #[expect(clippy::disallowed_methods, reason = "the tool VM, built with its limits")]
-    let rt = Runtime::make();
+    let rt = Vm::make();
     rt.limits(limits()).globals(move |_run| {
         let r = Arc::clone(&round);
         let elicit = HostFunction::new_async(move |args, call| {
@@ -119,7 +129,7 @@ fn runtime(round: Arc<Round>, caps: Arc<Caps>, principal: Principal) -> Runtime 
 /// Runs a tool's `__describe()` and returns its metadata.
 pub fn describe(bundle: &str) -> Result<Json> {
     #[expect(clippy::disallowed_methods, reason = "the describe VM, with its own short limits")]
-    let rt = Runtime::make().limits(Limits {
+    let rt = Vm::make().limits(Limits {
         timeout_ms: Some(2_000),
         ..Limits::default()
     });
@@ -153,7 +163,7 @@ pub async fn start(
 
 /// Resumes a suspended tool call with the answer to the elicitation it waits on.
 pub async fn resume(
-    snapshot: Vec<u8>,
+    snapshot: OpenedSnapshot,
     key: String,
     answer: Json,
     caps: Arc<Caps>,
@@ -165,10 +175,10 @@ pub async fn resume(
         let rt = runtime(Arc::clone(&round), caps, principal);
         #[expect(
             clippy::disallowed_methods,
-            reason = "the one resume point; the snapshot was opened by Codec::open"
+            reason = "the one resume point; OpenedSnapshot can only come from Codec::open"
         )]
         let program = rt
-            .resume_bytes(&snapshot)
+            .resume_bytes(snapshot.as_bytes())
             .map_err(|e| anyhow!("snapshot refused: {e}"))?;
         drive(program, &round).await
     })

@@ -48,13 +48,22 @@ type Report = (at: ts.Node | number, message: string) => void
 
 /** Escape hatches that hide type errors. Banned everywhere: in tools, the SDK and the build scripts. */
 function lintEscapeHatches(sf: ts.SourceFile, report: Report): void {
-  // Only comments can be directives, and TypeScript matches them case-insensitively.
-  const scanner = ts.createScanner(ts.ScriptTarget.ES2022, false, ts.LanguageVariant.Standard, sf.getFullText())
-  for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
-    if (kind !== ts.SyntaxKind.SingleLineCommentTrivia && kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue
-    const m = /@ts-(ignore|nocheck|expect-error)\b/i.exec(scanner.getTokenText())
-    if (m) report(scanner.getTokenStart() + m.index, `${m[0]} hides type errors: fix the types instead`)
+  // Only comments can be directives, and TypeScript matches them case-insensitively. Every comment is leading or
+  // trailing trivia of some token, so walk the parsed tokens (a bare scanner mis-lexes text after template literals).
+  const text = sf.getFullText()
+  const seen = new Set<number>()
+  const check = (pos: number, end: number) => {
+    if (seen.has(pos)) return
+    seen.add(pos)
+    const m = /@ts-(ignore|nocheck|expect-error)\b/i.exec(text.slice(pos, end))
+    if (m) report(pos + m.index, `${m[0]} hides type errors: fix the types instead`)
   }
+  const walkTokens = (node: ts.Node): void => {
+    ts.forEachLeadingCommentRange(text, node.pos, check)
+    ts.forEachTrailingCommentRange(text, node.end, check)
+    for (const child of node.getChildren(sf)) walkTokens(child)
+  }
+  walkTokens(sf)
   const visit = (node: ts.Node): void => {
     if (node.kind === ts.SyntaxKind.AnyKeyword) report(node, "`any` turns off checking: use `unknown` and narrow it")
     ts.forEachChild(node, visit)
@@ -71,6 +80,9 @@ function lintTool(sf: ts.SourceFile, report: Report): void {
       if (!isConst) report(node, "type assertions aren't allowed in tools: narrow with a check, or fix the types")
     }
     if (ts.isNonNullExpression(node)) report(node, "non-null `!` isn't allowed in tools: check for undefined")
+    if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) && node.exclamationToken !== undefined) {
+      report(node, "definite-assignment `!` isn't allowed in tools: initialize the value")
+    }
 
     // Failures are typed values: `return yield* new MyError(...)`. A throw is an untyped defect, and catching
     // would swallow host failures the driver reports.
@@ -160,6 +172,8 @@ function toolSources(dir: string): string[] {
   const out: string[] = []
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name)
+    // A symlink would let the bundler follow code the lint never walked.
+    if (entry.isSymbolicLink()) throw new Error(`${relative(root, path)}: symlinks aren't allowed in linted sources`)
     if (entry.isDirectory()) out.push(...toolSources(path))
     else if (entry.name.endsWith(".ts")) out.push(path)
   }

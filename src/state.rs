@@ -147,7 +147,7 @@ impl Codec {
             Ok(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
             // Only a missing variable may default (S4); one that's set but not UTF-8 is an error.
             Err(std::env::VarError::NotPresent) => 0,
-            Err(e) => bail!("LEARY_POLICY_EPOCH: {e}"),
+            Err(std::env::VarError::NotUnicode(_)) => bail!("LEARY_POLICY_EPOCH must be valid UTF-8"),
         };
         let keys = if let Some(spec) = present(keys_var, "LEARY_STATE_KEYS")? {
             spec.split(',')
@@ -296,7 +296,8 @@ fn present(var: Result<String, std::env::VarError>, name: &str) -> Result<Option
     match var {
         Ok(v) => Ok(Some(v)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => bail!("{name}: {e}"),
+        // Never format the VarError: `NotUnicode` carries the raw value, which here is key material (S5).
+        Err(std::env::VarError::NotUnicode(_)) => bail!("{name} must be valid UTF-8"),
     }
 }
 
@@ -367,6 +368,15 @@ mod tests {
             let t = c.seal_plaintext(&d, &B, frame).unwrap();
             assert!(matches!(c.open(&t, &d, &B), Err(OpenError::Malformed)), "{frame:?}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unreadable_env_errors_without_echoing_the_value() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = std::ffi::OsString::from_vec(b"7:SECRETMARKER\xff".to_vec());
+        let err = present(Err(std::env::VarError::NotUnicode(raw)), "LEARY_STATE_KEYS").unwrap_err();
+        assert_eq!(format!("{err:#}"), "LEARY_STATE_KEYS must be valid UTF-8");
     }
 
     #[test]

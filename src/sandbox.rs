@@ -17,7 +17,8 @@ use tokio::sync::Notify;
 use crate::caps::Caps;
 use crate::state::OpenedSnapshot;
 
-/// The tool VM. The type is banned everywhere else (clippy.toml); this alias is its one use.
+/// The tool VM. The type is banned everywhere else (clippy.toml); this alias is its one use. It must stay private:
+/// clippy doesn't see through aliases, and `Vm::default()` would build a VM with no limits (`just lint` checks).
 #[expect(
     clippy::disallowed_types,
     reason = "this module owns the VM: every one is built here with limits"
@@ -70,7 +71,7 @@ struct Round {
     parked: Notify,
 }
 
-/// Shows the keys only: `answers` holds the user's elicitation answers (S5).
+/// Shows nothing: `answers` holds the user's elicitation answers (S5).
 impl std::fmt::Debug for Round {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Round").finish_non_exhaustive()

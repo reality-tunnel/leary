@@ -19,7 +19,8 @@ use chacha20poly1305::aead::{Aead, Generate, Key, KeyInit, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-/// The continuation cipher. The type is banned everywhere else (clippy.toml); this alias is its one use.
+/// The continuation cipher. The type is banned everywhere else (clippy.toml); this alias is its one use. It must stay
+/// private: clippy doesn't see through aliases, so a wider alias would bypass the ban (`just lint` checks).
 #[expect(clippy::disallowed_types, reason = "this module owns continuation crypto")]
 type Cipher = chacha20poly1305::XChaCha20Poly1305;
 
@@ -143,11 +144,9 @@ impl Codec {
         let epoch_var = std::env::var("LEARY_POLICY_EPOCH");
         #[expect(clippy::disallowed_methods, reason = "configuration is read only at startup")]
         let keys_var = std::env::var("LEARY_STATE_KEYS");
-        let policy_epoch = match epoch_var {
-            Ok(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
-            // Only a missing variable may default (S4); one that's set but not UTF-8 is an error.
-            Err(std::env::VarError::NotPresent) => 0,
-            Err(std::env::VarError::NotUnicode(_)) => bail!("LEARY_POLICY_EPOCH must be valid UTF-8"),
+        let policy_epoch = match present(epoch_var, "LEARY_POLICY_EPOCH")? {
+            Some(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
+            None => 0,
         };
         let keys = if let Some(spec) = present(keys_var, "LEARY_STATE_KEYS")? {
             spec.split(',')

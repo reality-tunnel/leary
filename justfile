@@ -12,6 +12,8 @@ fmt-check:
 # `-D warnings` also catches unfulfilled `#[expect]`s, so stale exceptions fail too.
 lint:
     cargo clippy --all-targets --locked -- -D warnings
+    @# Clippy's type bans don't see through aliases; the owning modules' aliases must stay private.
+    @! grep -rEn 'pub(\([^)]*\))?[[:space:]]+type[[:space:]]+(Vm|Cipher)\b' src || (echo "the Vm/Cipher aliases must stay private" && false)
 
 deny:
     cargo deny --locked check

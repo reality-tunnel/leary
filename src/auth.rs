@@ -204,7 +204,6 @@ impl Key {
 
 #[derive(Deserialize)]
 struct Jwk {
-    kid: Option<String>,
     alg: Option<String>,
     #[serde(rename = "use")]
     usage: Option<String>,
@@ -275,18 +274,21 @@ type Keys = HashMap<String, Key>;
 fn parse_keys(bytes: &[u8]) -> Result<Keys> {
     #[derive(Deserialize)]
     struct Jwks {
-        keys: Vec<Jwk>,
+        keys: Vec<Value>,
     }
 
     ensure!(bytes.len() <= MAX_JWKS_BYTES, "JWKS too large");
     let jwks: Jwks = serde_json::from_slice(bytes)?;
     let mut seen = HashSet::new();
     let mut keys = HashMap::new();
-    for jwk in jwks.keys {
-        if let Some(kid) = jwk.kid.as_deref().filter(|kid| valid_id(kid)) {
-            ensure!(seen.insert(kid.to_owned()), "duplicate JWKS key ID");
-            if let Ok(Some(key)) = jwk.public_key() {
-                keys.insert(kid.to_owned(), key);
+    for entry in jwks.keys {
+        if let Some(kid) = entry.get("kid").and_then(Value::as_str).filter(|kid| valid_id(kid)) {
+            let kid = kid.to_owned();
+            ensure!(seen.insert(kid.clone()), "duplicate JWKS key ID");
+            if let Ok(jwk) = serde_json::from_value::<Jwk>(entry)
+                && let Ok(Some(key)) = jwk.public_key()
+            {
+                keys.insert(kid, key);
             }
         }
     }

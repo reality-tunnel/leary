@@ -383,6 +383,20 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
 }
 
 #[tokio::test]
+async fn malformed_key_does_not_block_a_valid_sibling() {
+    let key = SigningKey::ed25519();
+    let (config, _) = Config::load(env).unwrap();
+    let source = InjectedKeys {
+        jwks: serde_json::to_vec(&json!({"keys": [{"kid": "malformed"}, key.jwk]})).unwrap(),
+        fetches: AtomicUsize::new(0),
+        gate: None,
+    };
+    let auth = Arc::new(Auth::new(config.policy, source).await.unwrap());
+    let token = format!("Bearer {}", key.token(&claims("demo", "ada")));
+    assert!(auth.authenticate(&token).await.is_ok());
+}
+
+#[tokio::test]
 async fn initial_jwks_rejects_invalid_rsa_exponents() {
     let key = SigningKey::rsa();
     let (config, _) = Config::load(env).unwrap();
@@ -418,11 +432,17 @@ async fn metadata_and_http_limits() {
         (HOST, "leary.example:444"),
         (ORIGIN, "https://evil.example"),
         (ORIGIN, "https://client.example:444"),
+        (ORIGIN, "https://client.example/path"),
     ] {
         let mut request = post(Some(&token), &list_message());
         request.headers_mut().insert(name, HeaderValue::from_static(value));
         drop(checked(&http, request, StatusCode::FORBIDDEN).await);
     }
+    let mut malformed_host = post(Some(&token), &list_message());
+    malformed_host
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_static("user@leary.example:443"));
+    drop(checked(&http, malformed_host, StatusCode::BAD_REQUEST).await);
     let mut ipv6_origin = post(Some(&token), &list_message());
     ipv6_origin
         .headers_mut()

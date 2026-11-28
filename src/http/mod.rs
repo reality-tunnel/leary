@@ -167,6 +167,31 @@ fn exact_origin(value: &str) -> Result<String> {
     Ok(format!("{}://{host}:{port}", url.scheme()))
 }
 
+fn authority_port(authority: &Authority, default: u16) -> Option<u16> {
+    if authority.as_str().contains(['@', '/', '\\', '?', '#']) {
+        return None;
+    }
+    if authority.as_str() == authority.host() {
+        Some(default)
+    } else {
+        authority.port_u16()
+    }
+}
+
+fn valid_origin_header(value: &HeaderValue) -> bool {
+    value
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"))
+        .is_some_and(|(scheme, authority)| {
+            (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+                && Authority::try_from(authority)
+                    .ok()
+                    .and_then(|authority| authority_port(&authority, 0))
+                    .is_some()
+        })
+}
+
 pub(crate) struct Http<S> {
     auth: Arc<Auth<S>>,
     mcp: StreamableHttpService<Server, NeverSessionManager>,
@@ -272,28 +297,25 @@ impl<S: KeySource> Http<S> {
         if path != self.resource_path {
             return response(StatusCode::NOT_FOUND, "Not found");
         }
-        // rmcp pins the hostname but treats a portless allowlist entry as any port.
-        let authority = request.headers().get(HOST).map_or_else(
-            || request.uri().authority().cloned(),
-            |host| Authority::try_from(host.as_bytes()).ok(),
-        );
-        if authority.is_some_and(|host| {
-            let port = if host.as_str() == host.host() {
-                Some(443)
-            } else {
-                host.port_u16()
-            };
-            port != Some(self.resource_port)
-        }) {
-            return response(StatusCode::FORBIDDEN, "Forbidden");
-        }
-        let headers = request.headers_mut();
+        let headers = request.headers();
         if [HOST, ORIGIN]
             .iter()
             .any(|name| headers.get_all(name).iter().count() > 1)
         {
             return response(StatusCode::BAD_REQUEST, "Bad request");
         }
+        // rmcp pins the hostname but treats a portless allowlist entry as any port.
+        let authority = headers.get(HOST).map_or_else(
+            || request.uri().authority().cloned(),
+            |host| Authority::try_from(host.as_bytes()).ok(),
+        );
+        let Some(port) = authority.as_ref().and_then(|host| authority_port(host, 443)) else {
+            return response(StatusCode::BAD_REQUEST, "Bad request");
+        };
+        if port != self.resource_port || headers.get(ORIGIN).is_some_and(|origin| !valid_origin_header(origin)) {
+            return response(StatusCode::FORBIDDEN, "Forbidden");
+        }
+        let headers = request.headers_mut();
         let caller = if headers.get_all(AUTHORIZATION).iter().count() == 1 {
             match headers
                 .remove(AUTHORIZATION)

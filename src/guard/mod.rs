@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::state::{decode_response, encode_response, now_ms};
 
 const CLEANUP_GRACE_MS: u64 = 300_000;
+const MAX_MEMORY_ROUNDS: usize = 256;
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -43,8 +44,10 @@ pub enum Claim {
     Fresh(Ticket),
     /// The same answer already produced a cacheable response.
     Finished(Box<CallToolResponse>),
-    /// No usable response is available and the round cannot start.
+    /// A live claim has not finished.
     InProgress,
+    /// The round can no longer run or return a saved result.
+    Unrecoverable,
     /// The round was claimed with a different answer.
     Conflict,
 }
@@ -56,6 +59,7 @@ impl std::fmt::Debug for Claim {
             Self::Fresh(_) => "Fresh",
             Self::Finished(_) => "Finished",
             Self::InProgress => "InProgress",
+            Self::Unrecoverable => "Unrecoverable",
             Self::Conflict => "Conflict",
         })
     }
@@ -65,6 +69,8 @@ impl std::fmt::Debug for Claim {
 pub enum GuardError {
     #[error("replay store unavailable")]
     Unavailable,
+    #[error("replay store busy")]
+    Busy,
     #[error("replay claim no longer matches")]
     StaleTicket,
     #[error("invalid replay response")]
@@ -111,15 +117,19 @@ impl ReplayGuard for InMemoryGuard {
             let now = now_ms();
             rounds.retain(|_, e| e.expires_at_ms.saturating_add(CLEANUP_GRACE_MS) > now);
             if expires_at_ms <= now {
-                return Ok(Claim::InProgress);
+                return Ok(Claim::Unrecoverable);
             }
             if let Some(entry) = rounds.get(&key) {
                 return match &entry.status {
-                    _ if entry.expires_at_ms <= now => Ok(Claim::InProgress),
+                    _ if entry.expires_at_ms <= now => Ok(Claim::Unrecoverable),
                     _ if entry.answer_digest != answer_digest => Ok(Claim::Conflict),
                     Status::Done(Some(response)) => Ok(Claim::Finished(Box::new(decode_response(response)?))),
-                    Status::Done(None) | Status::Running => Ok(Claim::InProgress),
+                    Status::Done(None) => Ok(Claim::Unrecoverable),
+                    Status::Running => Ok(Claim::InProgress),
                 };
+            }
+            if rounds.len() >= MAX_MEMORY_ROUNDS {
+                return Err(GuardError::Busy);
             }
             let claim_id = Uuid::new_v4();
             rounds.insert(

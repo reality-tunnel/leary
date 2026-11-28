@@ -22,13 +22,13 @@ pub async fn build_server(tools_dir: &Path) -> Result<server::Server> {
     let audience = std::env::var("LEARY_AUDIENCE").unwrap_or_else(|_| "leary".into());
     let codec = Arc::new(state::Codec::from_env()?);
     let guard = stdio_replay_guard(&codec).await?;
-    Ok(server::Server {
-        registry: Arc::new(registry),
+    Ok(server::Server::new(
+        Arc::new(registry),
         codec,
         guard,
-        caps: Arc::new(caps::Caps::demo()),
-        audience: audience.into(),
-    })
+        Arc::new(caps::Caps::demo()),
+        audience.into(),
+    ))
 }
 
 async fn stdio_replay_guard(codec: &Arc<state::Codec>) -> Result<Arc<dyn guard::ReplayGuard>> {

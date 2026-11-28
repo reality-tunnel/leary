@@ -3,20 +3,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use deadpool_postgres::{Manager, Pool, Runtime};
+use deadpool_postgres::{Manager, Object, Pool, PoolError, Runtime};
 use postgres_native_tls::MakeTlsConnector;
 use rmcp::model::CallToolResponse;
+use tokio::sync::Semaphore;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Config, Row};
 use uuid::Uuid;
 
 use super::{BoxFuture, CLEANUP_GRACE_MS, Claim, GuardError, ReplayGuard, RoundKey, Ticket};
-use crate::state::Codec;
+use crate::state::{Codec, now_ms};
 
-const DB_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CLOCK_SKEW_MS: i64 = 30_000;
+const FINISH_ATTEMPTS: usize = 3;
 
-// The transaction lock serializes startup DDL, including simultaneous first starts on an empty database.
+// Schema version 1. The transaction lock serializes DDL across simultaneous first starts.
 const SCHEMA: &str = "
     SELECT pg_advisory_xact_lock(1279611225, 1);
     CREATE TABLE IF NOT EXISTS leary_replay_guard (
@@ -33,13 +37,21 @@ const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS leary_replay_guard_expiry ON leary_replay_guard (expires_at);
 ";
 
-// Expiry is Unix milliseconds. Compare with the same authoritative clock before and after acquiring the row.
+// A unique-index wait can cross expiry, so check the database clock both before and after an insert.
 const INSERT: &str = "
-    INSERT INTO leary_replay_guard (audience, run_id, round, answer_digest, claim_id, expires_at)
-    SELECT $1, $2, $3, $4, $5, $6
-    WHERE $6::bigint > extract(epoch FROM clock_timestamp()) * 1000
-    ON CONFLICT (audience, run_id, round) DO NOTHING
-    RETURNING claim_id, expires_at > extract(epoch FROM clock_timestamp()) * 1000 AS live
+    WITH db_clock AS MATERIALIZED (
+        SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms
+    ), checked_clock AS (
+        SELECT now_ms, $7::bigint BETWEEN now_ms - $8::bigint AND now_ms + $8::bigint AS clock_ok
+        FROM db_clock
+    ), inserted AS (
+        INSERT INTO leary_replay_guard (audience, run_id, round, answer_digest, claim_id, expires_at)
+        SELECT $1, $2, $3, $4, $5, $6 FROM checked_clock
+        WHERE clock_ok AND $6::bigint > now_ms
+        ON CONFLICT (audience, run_id, round) DO NOTHING
+        RETURNING expires_at > extract(epoch FROM clock_timestamp()) * 1000 AS live
+    )
+    SELECT clock_ok, (SELECT live FROM inserted) AS live FROM checked_clock
 ";
 
 const LOOKUP: &str = "
@@ -66,6 +78,8 @@ const CLEANUP: &str = "
 
 pub(crate) struct PgGuard {
     pool: Pool,
+    cleanup_pool: Pool,
+    cleanup_slot: Arc<Semaphore>,
     codec: Arc<Codec>,
 }
 
@@ -83,11 +97,12 @@ impl PgGuard {
     }
 
     pub(crate) async fn connect(database_url: &str, codec: Arc<Codec>) -> Result<Self, GuardError> {
-        let config = database_url.parse().map_err(|_| GuardError::Unavailable)?;
-        Self::from_config(config, codec).await
+        let config: Config = database_url.parse().map_err(GuardError::from)?;
+        Self::from_config(config, codec, "public").await
     }
 
-    pub(super) async fn from_config(mut config: Config, codec: Arc<Codec>) -> Result<Self, GuardError> {
+    // The schema is fixed in production. Tests pass their isolated, generated schema.
+    pub(super) async fn from_config(mut config: Config, codec: Arc<Codec>, schema: &str) -> Result<Self, GuardError> {
         // Require verified TLS for TCP unless the operator explicitly selects a protected local connection.
         if config.get_ssl_mode() == SslMode::Prefer
             && (!config.get_hostaddrs().is_empty()
@@ -100,42 +115,54 @@ impl PgGuard {
         }
         let options = config.get_options().unwrap_or_default();
         config.options(format!(
-            "{options} -c statement_timeout={} -c synchronous_commit=on",
-            DB_TIMEOUT.as_millis()
+            "{options} -c statement_timeout={} -c synchronous_commit=on -c search_path={schema},pg_temp",
+            STATEMENT_TIMEOUT.as_millis()
         ));
         let tls = tokio::task::spawn_blocking(native_tls::TlsConnector::new)
             .await
             .map_err(|_| GuardError::Unavailable)?
             .map_err(|_| GuardError::Unavailable)?;
-        let pool = Pool::builder(Manager::new(config, MakeTlsConnector::new(tls)))
-            .max_size(4)
-            .runtime(Runtime::Tokio1)
-            .build()
-            .map_err(|_| GuardError::Unavailable)?;
+        let build_pool = |size| {
+            Pool::builder(Manager::new(config.clone(), MakeTlsConnector::new(tls.clone())))
+                .max_size(size)
+                .runtime(Runtime::Tokio1)
+                .build()
+                .map_err(|_| GuardError::Unavailable)
+        };
+        let pool = build_pool(4)?;
+        // A slow cleanup must never take a connection from a waiting claim.
+        let cleanup_pool = build_pool(1)?;
 
-        tokio::time::timeout(DB_TIMEOUT, async {
-            let mut conn = pool.get().await.map_err(|_| GuardError::Unavailable)?;
-            let tx = conn.transaction().await.map_err(|_| GuardError::Unavailable)?;
-            tx.batch_execute(SCHEMA).await.map_err(|_| GuardError::Unavailable)?;
-            tx.commit().await.map_err(|_| GuardError::Unavailable)
+        let mut conn = connection(&pool).await?;
+        with_query_timeout(async {
+            let tx = conn.transaction().await?;
+            tx.batch_execute(SCHEMA).await?;
+            tx.commit().await.map_err(GuardError::from)
         })
-        .await
-        .map_err(|_| GuardError::Unavailable)??;
+        .await?;
 
-        Ok(Self { pool, codec })
+        Ok(Self {
+            pool,
+            cleanup_pool,
+            cleanup_slot: Arc::new(Semaphore::new(1)),
+            codec,
+        })
     }
 
-    async fn claim_round(&self, key: RoundKey, answer_digest: &str, expires_at_ms: u64) -> Result<Claim, GuardError> {
+    async fn claim_round(
+        &self,
+        conn: &Object,
+        key: RoundKey,
+        answer_digest: &str,
+        expires_at_ms: u64,
+        host_now_ms: u64,
+    ) -> Result<Claim, GuardError> {
         let expires_at = i64::try_from(expires_at_ms).map_err(|_| GuardError::Unavailable)?;
-        let grace = i64::try_from(CLEANUP_GRACE_MS).map_err(|_| GuardError::Unavailable)?;
+        let host_now = i64::try_from(host_now_ms).map_err(|_| GuardError::Unavailable)?;
         let claim_id = Uuid::new_v4();
         let round = i64::from(key.round);
-        let conn = self.pool.get().await.map_err(|_| GuardError::Unavailable)?;
-        conn.execute(CLEANUP, &[&grace])
-            .await
-            .map_err(|_| GuardError::Unavailable)?;
         let inserted = conn
-            .query_opt(
+            .query_one(
                 INSERT,
                 &[
                     &key.audience,
@@ -144,22 +171,25 @@ impl PgGuard {
                     &Redacted(answer_digest),
                     &claim_id,
                     &expires_at,
+                    &host_now,
+                    &MAX_CLOCK_SKEW_MS,
                 ],
             )
-            .await
-            .map_err(|_| GuardError::Unavailable)?;
-        if let Some(row) = inserted {
-            return Ok(
-                if read::<bool>(&row, "live")? && read::<Uuid>(&row, "claim_id")? == claim_id {
-                    Claim::Fresh(Ticket {
-                        key,
-                        claim_id,
-                        answer_digest: answer_digest.to_owned(),
-                    })
-                } else {
-                    Claim::InProgress
-                },
-            );
+            .await?;
+        if !read::<bool>(&inserted, "clock_ok")? {
+            tracing::warn!("replay claim refused because host and database clocks differ");
+            return Err(GuardError::Unavailable);
+        }
+        if let Some(live) = read::<Option<bool>>(&inserted, "live")? {
+            return Ok(if live {
+                Claim::Fresh(Ticket {
+                    key,
+                    claim_id,
+                    answer_digest: answer_digest.to_owned(),
+                })
+            } else {
+                Claim::Unrecoverable
+            });
         }
 
         // At READ COMMITTED, ON CONFLICT can see a conflicting row which its statement snapshot cannot read.
@@ -169,48 +199,84 @@ impl PgGuard {
                 LOOKUP,
                 &[&key.audience, &key.run_id, &round, &expires_at, &max_response],
             )
-            .await
-            .map_err(|_| GuardError::Unavailable)?;
+            .await?;
         let Some(row) = row else {
-            return Ok(Claim::InProgress);
+            return Ok(Claim::Unrecoverable);
         };
         if read::<&str>(&row, "answer_digest")? != answer_digest {
             return Ok(Claim::Conflict);
         }
-        if read::<bool>(&row, "done")?
-            && let Some(sealed) = read::<Option<&[u8]>>(&row, "sealed_response")?
-        {
-            let response = self.codec.open_response(&key, answer_digest, sealed)?;
-            return Ok(Claim::Finished(Box::new(response)));
+        if !read::<bool>(&row, "done")? {
+            return Ok(Claim::InProgress);
         }
-        Ok(Claim::InProgress)
+        let Some(sealed) = read::<Option<&[u8]>>(&row, "sealed_response")? else {
+            return Ok(Claim::Unrecoverable);
+        };
+        let response = self.codec.open_response(&key, answer_digest, sealed)?;
+        Ok(Claim::Finished(Box::new(response)))
     }
 
     async fn finish_round(&self, ticket: Ticket, response: &CallToolResponse) -> Result<(), GuardError> {
         let sealed = self.codec.seal_response(&ticket.key, &ticket.answer_digest, response)?;
-        let key = ticket.key;
-        let conn = self.pool.get().await.map_err(|_| GuardError::Unavailable)?;
-        let updated = conn
-            .execute(
-                FINISH,
-                &[
-                    &key.audience,
-                    &key.run_id,
-                    &i64::from(key.round),
-                    &ticket.claim_id,
-                    &Redacted(sealed),
-                ],
-            )
-            .await
-            .map_err(|_| GuardError::Unavailable)?;
+        for _ in 1..FINISH_ATTEMPTS {
+            let result = self.finish_attempt(&ticket, sealed.as_deref()).await;
+            if result != Err(GuardError::Unavailable) {
+                return result;
+            }
+        }
+        self.finish_attempt(&ticket, sealed.as_deref()).await
+    }
+
+    async fn finish_attempt(&self, ticket: &Ticket, sealed: Option<&[u8]>) -> Result<(), GuardError> {
+        let key = &ticket.key;
+        let conn = connection(&self.pool).await?;
+        let updated = with_query_timeout(async {
+            Ok(conn
+                .execute(
+                    FINISH,
+                    &[
+                        &key.audience,
+                        &key.run_id,
+                        &i64::from(key.round),
+                        &ticket.claim_id,
+                        &Redacted(sealed),
+                    ],
+                )
+                .await?)
+        })
+        .await?;
         if updated != 1 {
             return Err(GuardError::StaleTicket);
         }
         Ok(())
     }
+
+    fn schedule_cleanup(&self) {
+        let Ok(slot) = Arc::clone(&self.cleanup_slot).try_acquire_owned() else {
+            return;
+        };
+        let pool = self.cleanup_pool.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let result = async {
+                let grace = i64::try_from(CLEANUP_GRACE_MS).map_err(|_| GuardError::Unavailable)?;
+                let conn = connection(&pool).await?;
+                with_query_timeout(async { Ok(conn.execute(CLEANUP, &[&grace]).await?) }).await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "replay cleanup failed");
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_cleanup(&self) {
+        drop(self.cleanup_slot.acquire().await.unwrap());
+    }
 }
 
-// tokio-postgres formats bound parameters at debug level. Keep replay digests and ciphertext out of logs (S5).
+// Keep large binary values and noisy digests out of tokio-postgres debug logs.
 struct Redacted<T>(T);
 
 impl<T> fmt::Debug for Redacted<T> {
@@ -232,7 +298,35 @@ impl<T: ToSql> ToSql for Redacted<T> {
 }
 
 fn read<'a, T: tokio_postgres::types::FromSql<'a>>(row: &'a Row, field: &str) -> Result<T, GuardError> {
-    row.try_get(field).map_err(|_| GuardError::Unavailable)
+    row.try_get(field).map_err(GuardError::from)
+}
+
+impl From<tokio_postgres::Error> for GuardError {
+    fn from(error: tokio_postgres::Error) -> Self {
+        let sqlstate = error.code().map(tokio_postgres::error::SqlState::code);
+        // The driver's Display formats the kind only. Debug and the source can expose database details.
+        tracing::warn!(?sqlstate, kind = %error, "replay database error");
+        Self::Unavailable
+    }
+}
+
+async fn connection(pool: &Pool) -> Result<Object, GuardError> {
+    tokio::time::timeout(CLIENT_TIMEOUT, pool.get())
+        .await
+        .map_err(|_| GuardError::Unavailable)?
+        .map_err(|error| match error {
+            PoolError::Backend(error) => error.into(),
+            PoolError::Timeout(_)
+            | PoolError::Closed
+            | PoolError::NoRuntimeSpecified
+            | PoolError::PostCreateHook(_) => GuardError::Unavailable,
+        })
+}
+
+async fn with_query_timeout<T>(query: impl Future<Output = Result<T, GuardError>>) -> Result<T, GuardError> {
+    tokio::time::timeout(CLIENT_TIMEOUT, query)
+        .await
+        .map_err(|_| GuardError::Unavailable)?
 }
 
 impl ReplayGuard for PgGuard {
@@ -243,24 +337,55 @@ impl ReplayGuard for PgGuard {
         expires_at_ms: u64,
     ) -> BoxFuture<'a, Result<Claim, GuardError>> {
         Box::pin(async move {
-            tokio::time::timeout(DB_TIMEOUT, self.claim_round(key, answer_digest, expires_at_ms))
-                .await
-                .map_err(|_| GuardError::Unavailable)?
+            let conn = connection(&self.pool).await?;
+            let result = with_query_timeout(self.claim_round(&conn, key, answer_digest, expires_at_ms, now_ms())).await;
+            self.schedule_cleanup();
+            result
         })
     }
 
     fn finish<'a>(&'a self, ticket: Ticket, response: &'a CallToolResponse) -> BoxFuture<'a, Result<(), GuardError>> {
-        Box::pin(async move {
-            tokio::time::timeout(DB_TIMEOUT, self.finish_round(ticket, response))
-                .await
-                .map_err(|_| GuardError::Unavailable)?
-        })
+        Box::pin(self.finish_round(ticket, response))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::tests::TestDatabase;
+
+    #[tokio::test]
+    async fn postgres_rejects_clock_skew_before_inserting() {
+        let Some(db) = TestDatabase::new().await else { return };
+        let guard = db.guard(Arc::new(Codec::for_tests())).await;
+        let conn = connection(&guard.pool).await.unwrap();
+        let db_now: i64 = conn
+            .query_one(
+                "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let db_now = u64::try_from(db_now).unwrap();
+        let key = RoundKey {
+            audience: "test".into(),
+            run_id: Uuid::new_v4().to_string(),
+            round: 1,
+        };
+        let live = db_now + 120_000;
+        for host_now in [db_now - 60_000, db_now + 60_000] {
+            assert!(matches!(
+                guard.claim_round(&conn, key.clone(), "answer", live, host_now).await,
+                Err(GuardError::Unavailable)
+            ));
+        }
+        assert!(matches!(
+            guard.claim_round(&conn, key, "answer", live, db_now).await.unwrap(),
+            Claim::Fresh(_)
+        ));
+        db.cleanup().await;
+    }
 
     #[test]
     fn bound_parameter_debug_redacts_answer_and_ciphertext() {

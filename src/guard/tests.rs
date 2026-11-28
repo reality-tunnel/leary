@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use postgres_native_tls::MakeTlsConnector;
 use rmcp::model::{CallToolResult, ContentBlock, InputRequiredResult};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Barrier;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config};
 
 use super::*;
@@ -39,14 +41,16 @@ impl TestDatabase {
         let schema = format!("leary_test_{}", Uuid::new_v4().simple());
         client.batch_execute(&format!("CREATE SCHEMA {schema}")).await.unwrap();
         config.options(format!(
-            "{} -csearch_path={schema}",
+            "{} -csearch_path=pg_catalog",
             config.get_options().unwrap_or_default()
         ));
         Some(Self { client, config, schema })
     }
 
     pub(crate) async fn guard(&self, codec: Arc<Codec>) -> PgGuard {
-        PgGuard::from_config(self.config.clone(), codec).await.unwrap()
+        PgGuard::from_config(self.config.clone(), codec, &self.schema)
+            .await
+            .unwrap()
     }
 
     pub(crate) async fn cleanup(self) {
@@ -85,7 +89,7 @@ async fn contract<G: ReplayGuard + 'static>(first: Arc<G>, second: Arc<G>) {
     let live = now_ms() + 60_000;
     assert!(matches!(
         first.claim(key.clone(), "answer", 0).await.unwrap(),
-        Claim::InProgress
+        Claim::Unrecoverable
     ));
 
     let barrier = Arc::new(Barrier::new(32));
@@ -104,7 +108,9 @@ async fn contract<G: ReplayGuard + 'static>(first: Arc<G>, second: Arc<G>) {
         match result.unwrap() {
             Claim::Fresh(ticket) => assert!(winner.replace(ticket).is_none()),
             Claim::InProgress => {}
-            other @ (Claim::Conflict | Claim::Finished(_)) => panic!("unexpected claim: {other:?}"),
+            other @ (Claim::Conflict | Claim::Finished(_) | Claim::Unrecoverable) => {
+                panic!("unexpected claim: {other:?}")
+            }
         }
     }
     let ticket = winner.expect("one claim wins");
@@ -144,7 +150,7 @@ async fn contract<G: ReplayGuard + 'static>(first: Arc<G>, second: Arc<G>) {
     ));
     assert!(matches!(
         second.claim(key.clone(), "answer", 0).await.unwrap(),
-        Claim::InProgress
+        Claim::Unrecoverable
     ));
 
     let other_audience = RoundKey {
@@ -162,7 +168,7 @@ async fn contract<G: ReplayGuard + 'static>(first: Arc<G>, second: Arc<G>) {
     second.finish(ticket, &oversized).await.unwrap();
     assert!(matches!(
         first.claim(next.clone(), "answer", live).await.unwrap(),
-        Claim::InProgress
+        Claim::Unrecoverable
     ));
     // Oversized results finish the round. Only the cached payload is absent.
     assert_eq!(
@@ -178,7 +184,49 @@ async fn contract<G: ReplayGuard + 'static>(first: Arc<G>, second: Arc<G>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_contract() {
     let guard = Arc::new(InMemoryGuard::default());
-    contract(Arc::clone(&guard), guard).await;
+    contract(Arc::clone(&guard), Arc::clone(&guard)).await;
+
+    let live = now_ms() + 60_000;
+    let existing = key();
+    let ticket = fresh(guard.claim(existing.clone(), "answer", live).await.unwrap());
+    let used = crate::lock(&guard.rounds).len();
+    for _ in used..MAX_MEMORY_ROUNDS {
+        assert!(matches!(
+            guard.claim(key(), "answer", live).await.unwrap(),
+            Claim::Fresh(_)
+        ));
+    }
+    let excess = key();
+    assert!(matches!(
+        guard.claim(excess.clone(), "answer", live).await,
+        Err(GuardError::Busy)
+    ));
+    assert!(matches!(
+        guard.claim(existing.clone(), "answer", live).await.unwrap(),
+        Claim::InProgress
+    ));
+    guard
+        .finish(ticket, &CallToolResult::success(vec![]).into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        guard.claim(existing.clone(), "answer", live).await.unwrap(),
+        Claim::Finished(_)
+    ));
+    crate::lock(&guard.rounds).get_mut(&existing).unwrap().expires_at_ms = now_ms() - 1;
+    assert!(matches!(
+        guard.claim(existing.clone(), "answer", live).await.unwrap(),
+        Claim::Unrecoverable
+    ));
+    assert!(matches!(
+        guard.claim(excess.clone(), "answer", live).await,
+        Err(GuardError::Busy)
+    ));
+    crate::lock(&guard.rounds).get_mut(&existing).unwrap().expires_at_ms = 0;
+    assert!(matches!(
+        guard.claim(excess, "answer", live).await.unwrap(),
+        Claim::Fresh(_)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -186,30 +234,54 @@ async fn postgres_contract() {
     let Some(db) = TestDatabase::new().await else { return };
     let codec = Arc::new(Codec::for_tests());
     let (first, second) = tokio::join!(db.guard(Arc::clone(&codec)), db.guard(codec));
+    let schema = &db.schema;
+    // nextval survives rollback, so the first matching finish fails once without relying on timing.
+    db.client
+        .batch_execute(&format!(
+            "CREATE SEQUENCE {schema}.finish_attempt;
+             CREATE FUNCTION {schema}.retry_finish() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('{schema}.finish_attempt') = 1 THEN
+                     RAISE EXCEPTION 'retry test' USING ERRCODE = '40001';
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER retry_finish BEFORE UPDATE ON {schema}.leary_replay_guard
+             FOR EACH ROW EXECUTE FUNCTION {schema}.retry_finish();"
+        ))
+        .await
+        .unwrap();
     contract(Arc::new(first), Arc::new(second)).await;
     db.cleanup().await;
 }
 
 #[tokio::test]
 async fn postgres_requires_tls_for_tcp_by_default() {
-    let Some(db) = TestDatabase::new().await else { return };
-    // CI runs a plaintext TCP server. Locally the test URL can use a Unix socket or a server with TLS.
-    let plaintext_tcp: bool = db
-        .client
-        .query_one(
-            "SELECT inet_client_addr() IS NOT NULL AND current_setting('ssl') = 'off'",
-            &[],
-        )
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut config = Config::new();
+    config
+        .host("127.0.0.1")
+        .port(listener.local_addr().unwrap().port())
+        .user("test")
+        .ssl_mode(SslMode::Prefer);
+    let plaintext = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 8];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]); // PostgreSQL SSLRequest
+        stream.write_all(b"N").await.unwrap();
+        assert_eq!(
+            stream.read(&mut request).await.unwrap(),
+            0,
+            "client fell back to plaintext"
+        );
+    });
+    let result = PgGuard::from_config(config, Arc::new(Codec::for_tests()), "public").await;
+    assert!(matches!(result, Err(GuardError::Unavailable)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), plaintext)
         .await
         .unwrap()
-        .get(0);
-    if plaintext_tcp {
-        let mut config = db.config.clone();
-        config.ssl_mode(tokio_postgres::config::SslMode::Prefer);
-        let result = PgGuard::from_config(config, Arc::new(Codec::for_tests())).await;
-        assert!(matches!(result, Err(GuardError::Unavailable)));
-    }
-    db.cleanup().await;
+        .unwrap();
 }
 
 #[tokio::test]
@@ -238,6 +310,7 @@ async fn postgres_rejects_tampering_and_preserves_expired_claims_during_grace() 
         guard.claim(key.clone(), "answer", live).await,
         Err(GuardError::Response)
     ));
+    guard.wait_for_cleanup().await;
 
     db.client
         .execute(
@@ -263,8 +336,9 @@ async fn postgres_rejects_tampering_and_preserves_expired_claims_during_grace() 
     // older row from the bounded batch.
     assert!(matches!(
         guard.claim(key.clone(), "answer", live).await.unwrap(),
-        Claim::InProgress
+        Claim::Unrecoverable
     ));
+    guard.wait_for_cleanup().await;
     let count: i64 = db
         .client
         .query_one(&format!("SELECT count(*) FROM {table}"), &[])
@@ -288,9 +362,10 @@ async fn postgres_rejects_tampering_and_preserves_expired_claims_during_grace() 
         .await
         .unwrap();
     assert!(matches!(
-        guard.claim(key, "answer", 0).await.unwrap(),
-        Claim::InProgress
+        guard.claim(key.clone(), "answer", 0).await.unwrap(),
+        Claim::Unrecoverable
     ));
+    guard.wait_for_cleanup().await;
     let count: i64 = db
         .client
         .query_one(&format!("SELECT count(*) FROM {table}"), &[])
@@ -298,5 +373,21 @@ async fn postgres_rejects_tampering_and_preserves_expired_claims_during_grace() 
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
+
+    db.client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.fail_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'cleanup test'; END $$;
+             CREATE TRIGGER fail_cleanup BEFORE DELETE ON {table}
+             FOR EACH STATEMENT EXECUTE FUNCTION {schema}.fail_cleanup();",
+            schema = db.schema
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        guard.claim(key, "answer", live).await.unwrap(),
+        Claim::Fresh(_)
+    ));
+    guard.wait_for_cleanup().await;
     db.cleanup().await;
 }

@@ -11,12 +11,16 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::caps::Caps;
 use crate::guard::{Claim, GuardError, ReplayGuard, RoundKey};
 use crate::sandbox::{self, Step};
 use crate::state::{Binding, CONTINUATION_TTL, Codec, Header, OpenError, Sealed, now_ms};
 use crate::tools::{Registry, ToolEntry};
+
+const MAX_PENDING_RESUMES: usize = 16;
+const RETRY_BUSY: &str = "Tool step is busy. Retry this call shortly.";
 
 #[derive(Clone, Debug)]
 pub struct Server {
@@ -26,6 +30,7 @@ pub struct Server {
     pub caps: Arc<Caps>,
     /// This deployment's identity, bound into every continuation.
     pub audience: Arc<str>,
+    resume_slots: Arc<Semaphore>,
 }
 
 /// Where the next continuation token comes from: a fresh run, or the round after the one just resumed.
@@ -70,6 +75,24 @@ fn principal(_context: &RequestContext<RoleServer>) -> String {
 }
 
 impl Server {
+    #[must_use]
+    pub fn new(
+        registry: Arc<Registry>,
+        codec: Arc<Codec>,
+        guard: Arc<dyn ReplayGuard>,
+        caps: Arc<Caps>,
+        audience: Arc<str>,
+    ) -> Self {
+        Self {
+            registry,
+            codec,
+            guard,
+            caps,
+            audience,
+            resume_slots: Arc::new(Semaphore::new(MAX_PENDING_RESUMES)),
+        }
+    }
+
     fn binding<'a>(&'a self, principal: &'a str, tool: &'a ToolEntry) -> Binding<'a> {
         Binding {
             audience: &self.audience,
@@ -208,11 +231,15 @@ impl Server {
         }
         let answer = Self::answer(h, responses)?;
 
-        // Dropping the request must not cancel the round after it claims the ticket (A3).
+        let slot = Arc::clone(&self.resume_slots)
+            .try_acquire_owned()
+            .map_err(|_| ErrorData::internal_error(RETRY_BUSY, None))?;
+        // An admitted round owns the slot even if its caller disconnects (A3).
         let server = self.clone();
         let name = tool.name.clone();
         let principal = principal.to_owned();
         tokio::spawn(async move {
+            let _slot = slot;
             let tool = server
                 .registry
                 .tools
@@ -244,6 +271,7 @@ impl Server {
                 tracing::warn!("replay response failed verification");
                 return Ok(restart("this step has no readable saved result"));
             }
+            Err(GuardError::Busy) => return Err(ErrorData::internal_error(RETRY_BUSY, None)),
             Err(e) => {
                 tracing::warn!("replay claim failed: {e}");
                 return Err(ErrorData::internal_error(
@@ -256,9 +284,13 @@ impl Server {
             Claim::Fresh(ticket) => ticket,
             Claim::Finished(response) => return Ok(*response),
             Claim::InProgress => {
-                return Ok(restart(
-                    "this step is already running, was interrupted, or has no saved result",
+                return Err(ErrorData::internal_error(
+                    "Tool step is still running. Retry this call shortly.",
+                    None,
                 ));
+            }
+            Claim::Unrecoverable => {
+                return Ok(restart("this step expired or has no saved result"));
             }
             Claim::Conflict => {
                 return Err(ErrorData::invalid_params(
@@ -344,13 +376,13 @@ mod tests {
 
     fn server() -> Server {
         let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"));
-        Server {
-            registry: Arc::new(Registry::load(dir, [0; 32]).unwrap()),
-            codec: Arc::new(Codec::for_tests()),
-            guard: Arc::new(InMemoryGuard::default()),
-            caps: Arc::new(Caps::demo()),
-            audience: "leary-test".into(),
-        }
+        Server::new(
+            Arc::new(Registry::load(dir, [0; 32]).unwrap()),
+            Arc::new(Codec::for_tests()),
+            Arc::new(InMemoryGuard::default()),
+            Arc::new(Caps::demo()),
+            "leary-test".into(),
+        )
     }
 
     async fn paused_before_delete(server: &Server, tool: &ToolEntry, args: &Json) -> (String, InputResponses) {
@@ -419,8 +451,10 @@ mod tests {
         ) -> BoxFuture<'a, Result<Claim, GuardError>> {
             Box::pin(async move {
                 let claim = self.inner.claim(key, answer_digest, expires_at_ms).await?;
-                self.entered.notify_one();
-                self.proceed.notified().await;
+                if matches!(claim, Claim::Fresh(_)) {
+                    self.entered.notify_one();
+                    self.proceed.notified().await;
+                }
                 Ok(claim)
             })
         }
@@ -442,18 +476,25 @@ mod tests {
     async fn cancelled_resume_finishes_its_claim() {
         let mut server = server();
         let args = json!({ "owner": "ada" });
-        let (token, answers) = paused_before_delete(&server, &server.registry.tools["delete_project"], &args).await;
+        let tool = &server.registry.tools["delete_project"];
+        let (token, answers) = paused_before_delete(&server, tool, &args).await;
+        let (excess_token, excess_answers) = paused_before_delete(&server, tool, &args).await;
         let guard = Arc::new(GatedGuard::default());
         server.guard = Arc::<GatedGuard>::clone(&guard);
-        let caps = Arc::clone(&server.caps);
+        server.resume_slots = Arc::new(Semaphore::new(2));
+        let reserved = Arc::clone(&server.resume_slots).try_acquire_owned().unwrap();
+        let caller = server.clone();
+        let caller_args = args.clone();
+        let caller_token = token.clone();
+        let caller_answers = answers.clone();
         let request = tokio::spawn(async move {
-            server
+            caller
                 .resume(
-                    &server.registry.tools["delete_project"],
+                    &caller.registry.tools["delete_project"],
                     "local",
-                    args,
-                    &token,
-                    Some(&answers),
+                    caller_args,
+                    &caller_token,
+                    Some(&caller_answers),
                 )
                 .await
         });
@@ -462,10 +503,50 @@ mod tests {
             .unwrap();
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.resume(tool, "local", args.clone(), &excess_token, Some(&excess_answers)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(busy.message, RETRY_BUSY);
+
+        drop(reserved);
+        let running = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.resume(tool, "local", args.clone(), &token, Some(&answers)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(running.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(running.message, "Tool step is still running. Retry this call shortly.");
+
         guard.proceed.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(5), guard.finished.notified())
             .await
             .unwrap();
-        assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
+        assert_eq!(server.caps.projects_of("ada"), ["apollo", "mercury"]);
+        let replay = server
+            .resume(tool, "local", args, &token, Some(&answers))
+            .await
+            .unwrap();
+        assert!(matches!(replay, CallToolResponse::Complete(result) if result.is_error != Some(true)));
+
+        let header = server
+            .codec
+            .open(&excess_token, &tool.exec_digest, &server.binding("local", tool))
+            .unwrap()
+            .header;
+        let key = RoundKey {
+            audience: server.audience.to_string(),
+            run_id: header.run_id,
+            round: header.round,
+        };
+        assert!(matches!(
+            guard.inner.claim(key, "test", header.expires_at_ms).await.unwrap(),
+            Claim::Fresh(_)
+        ));
     }
 }

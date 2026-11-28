@@ -52,13 +52,13 @@ async fn connect(server: Server) -> RunningService<RoleClient, TestClient> {
 
 fn server() -> Server {
     let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"));
-    Server {
-        registry: Arc::new(Registry::load(dir, [0; 32]).expect("bundles built")),
-        codec: Arc::new(Codec::from_env().expect("test codec")),
-        guard: Arc::new(InMemoryGuard::default()),
-        caps: Arc::new(Caps::demo()),
-        audience: "leary-test".into(),
-    }
+    Server::new(
+        Arc::new(Registry::load(dir, [0; 32]).expect("bundles built")),
+        Arc::new(Codec::from_env().expect("test codec")),
+        Arc::new(InMemoryGuard::default()),
+        Arc::new(Caps::demo()),
+        "leary-test".into(),
+    )
 }
 
 fn call(owner: &str) -> CallToolRequestParams {
@@ -214,10 +214,8 @@ async fn a_new_build_refuses_old_continuations() {
     for t in registry.tools.values_mut() {
         t.exec_digest[0] ^= 1;
     }
-    let new = Server {
-        registry: Arc::new(registry),
-        ..old
-    };
+    let mut new = old;
+    new.registry = Arc::new(registry);
     let client = connect(new).await;
     let r = complete(
         client

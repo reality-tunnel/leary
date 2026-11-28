@@ -308,21 +308,6 @@ async fn validates_bearer_signature_claims_and_scope() {
         &singleton_audience,
     );
     drop(checked(&http, post(Some(&media_type), &list_message()), StatusCode::OK).await);
-    let subject_tenant = setup_with_env(&[&ed], |name| {
-        if name == "LEARY_TENANT_CLAIM" {
-            Ok(Some("sub".to_owned()))
-        } else {
-            Ok(env(name))
-        }
-    })
-    .await;
-    let token = ed.token(&claims("ignored", "demo"));
-    let principal = subject_tenant
-        .auth
-        .authenticate(&format!("Bearer {token}"))
-        .await
-        .unwrap();
-    assert_eq!(principal.oauth_fields(), Some((ISSUER, "demo", "demo")));
 
     unauthorized(&http, None).await;
     unauthorized(&http, Some("garbage")).await;
@@ -395,6 +380,33 @@ async fn validates_bearer_signature_claims_and_scope() {
             .contains("error=\"insufficient_scope\"")
     );
     assert_eq!(body(response).await, "Forbidden");
+}
+
+#[tokio::test]
+async fn configured_jwt_claim_must_be_a_string() {
+    let key = SigningKey::ed25519();
+    let mut singleton_audience = claims("ignored", "demo");
+    singleton_audience["aud"] = json!([RESOURCE]);
+    for (claim, expected) in [("sub", "demo"), ("aud", RESOURCE)] {
+        let custom_tenant = setup_with_env(&[&key], |name| {
+            if name == "LEARY_TENANT_CLAIM" {
+                Ok(Some(claim.to_owned()))
+            } else {
+                Ok(env(name))
+            }
+        })
+        .await;
+        let token = key.token(&claims("ignored", "demo"));
+        let principal = custom_tenant
+            .auth
+            .authenticate(&format!("Bearer {token}"))
+            .await
+            .unwrap();
+        assert_eq!(principal.oauth_fields(), Some((ISSUER, expected, "demo")));
+        if claim == "aud" {
+            unauthorized(&custom_tenant, Some(&key.token(&singleton_audience))).await;
+        }
+    }
 }
 
 #[tokio::test]

@@ -185,6 +185,10 @@ impl Claims {
         match name {
             "iss" => Some(&self.iss),
             "sub" => Some(&self.sub),
+            "aud" => match &self.aud {
+                Audience::One(audience) => Some(audience),
+                Audience::Many(_) => None,
+            },
             "jti" => Some(&self.jti),
             "client_id" => Some(&self.client_id),
             "scope" => self.scope.as_deref(),

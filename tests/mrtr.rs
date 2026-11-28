@@ -1,5 +1,12 @@
 //! End to end: an rmcp client talks to the server over an in-memory pipe and drives the MRTR rounds by hand.
 //! Needs the bundles: run `npm run build` first.
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers fail loudly; clippy's in-test allowances don't reach helpers in an integration test crate"
+)]
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +34,7 @@ async fn connect(server: Server) -> RunningService<RoleClient, TestClient> {
     let (a, b) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {
         let s = server.serve(a).await.expect("server starts");
-        let _ = s.waiting().await;
+        drop(s.waiting().await);
     });
     // 2026-07-28 has no `initialize`: the client discovers the server and sends its version with every request.
     let lifecycle = ClientLifecycleMode::Discover {
@@ -51,12 +58,12 @@ fn call(owner: &str) -> CallToolRequestParams {
 
 fn retry(owner: &str, state: &str, key: &str, answer: Json) -> CallToolRequestParams {
     let mut p = call(owner);
-    p.request_state = Some(state.to_string());
-    p.input_responses = Some([(key.to_string(), answer)].into());
+    p.request_state = Some(state.to_owned());
+    p.input_responses = Some([(key.to_owned(), answer)].into());
     p
 }
 
-fn accept(content: Json) -> Json {
+fn accept(content: &Json) -> Json {
     json!({ "action": "accept", "content": content })
 }
 
@@ -69,7 +76,7 @@ fn pending(r: CallToolResponse) -> (String, String, String) {
     let message = serde_json::to_value(&req).unwrap()["params"]["message"]
         .as_str()
         .unwrap()
-        .to_string();
+        .to_owned();
     (key, message, ir.request_state.unwrap())
 }
 
@@ -83,7 +90,7 @@ fn complete(r: CallToolResponse) -> CallToolResult {
 #[tokio::test]
 async fn pick_confirm_delete_across_two_round_trips() {
     let server = server();
-    let caps = server.caps.clone();
+    let caps = Arc::clone(&server.caps);
     let client = connect(server).await;
 
     let (k1, m1, s1) = pending(client.call_tool_once(call("ada")).await.unwrap());
@@ -92,7 +99,7 @@ async fn pick_confirm_delete_across_two_round_trips() {
 
     let (k2, m2, s2) = pending(
         client
-            .call_tool_once(retry("ada", &s1, &k1, accept(json!({ "project": "gemini" }))))
+            .call_tool_once(retry("ada", &s1, &k1, accept(&json!({ "project": "gemini" }))))
             .await
             .unwrap(),
     );
@@ -106,7 +113,7 @@ async fn pick_confirm_delete_across_two_round_trips() {
 
     let done = complete(
         client
-            .call_tool_once(retry("ada", &s2, &k2, accept(json!({ "confirm": true }))))
+            .call_tool_once(retry("ada", &s2, &k2, accept(&json!({ "confirm": true }))))
             .await
             .unwrap(),
     );
@@ -120,7 +127,7 @@ async fn pick_confirm_delete_across_two_round_trips() {
     // Same final answer again (a network retry): the stored result, and nothing runs twice.
     let again = complete(
         client
-            .call_tool_once(retry("ada", &s2, &k2, accept(json!({ "confirm": true }))))
+            .call_tool_once(retry("ada", &s2, &k2, accept(&json!({ "confirm": true }))))
             .await
             .unwrap(),
     );
@@ -129,7 +136,7 @@ async fn pick_confirm_delete_across_two_round_trips() {
 
     // A different answer to a round that was already answered: refused, so the run can't be forked.
     let fork = client
-        .call_tool_once(retry("ada", &s1, &k1, accept(json!({ "project": "apollo" }))))
+        .call_tool_once(retry("ada", &s1, &k1, accept(&json!({ "project": "apollo" }))))
         .await;
     assert!(fork.is_err(), "{fork:?}");
     assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
@@ -156,19 +163,19 @@ async fn typed_failures_and_declines() {
 #[tokio::test]
 async fn hostile_retries_are_refused() {
     let server = server();
-    let caps = server.caps.clone();
+    let caps = Arc::clone(&server.caps);
     let client = connect(server).await;
     let (k, _, s) = pending(client.call_tool_once(call("ada")).await.unwrap());
 
     // An answer outside the schema the tool asked with.
     let off_schema = client
-        .call_tool_once(retry("ada", &s, &k, accept(json!({ "project": "pluto" }))))
+        .call_tool_once(retry("ada", &s, &k, accept(&json!({ "project": "pluto" }))))
         .await;
     assert!(off_schema.is_err(), "{off_schema:?}");
 
     // Changed arguments on the retry.
     let other_owner = client
-        .call_tool_once(retry("grace", &s, &k, accept(json!({ "project": "apollo" }))))
+        .call_tool_once(retry("grace", &s, &k, accept(&json!({ "project": "apollo" }))))
         .await;
     assert!(other_owner.is_err(), "{other_owner:?}");
 
@@ -178,7 +185,7 @@ async fn hostile_retries_are_refused() {
     forged[i] = if forged[i] == b'A' { b'B' } else { b'A' };
     let forged = String::from_utf8(forged).unwrap();
     let tampered = client
-        .call_tool_once(retry("ada", &forged, &k, accept(json!({ "project": "apollo" }))))
+        .call_tool_once(retry("ada", &forged, &k, accept(&json!({ "project": "apollo" }))))
         .await;
     assert!(tampered.is_err(), "{tampered:?}");
 
@@ -204,7 +211,7 @@ async fn a_new_build_refuses_old_continuations() {
     let client = connect(new).await;
     let r = complete(
         client
-            .call_tool_once(retry("ada", &s, &k, accept(json!({ "project": "apollo" }))))
+            .call_tool_once(retry("ada", &s, &k, accept(&json!({ "project": "apollo" }))))
             .await
             .unwrap(),
     );

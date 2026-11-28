@@ -1,0 +1,39 @@
+# Supply-chain policy, checked by `cargo deny check` in `just check` and CI.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory (vulnerable, unmaintained, unsound, yanked) fails the build until it is triaged here.
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+  # chrono is unmaintained (no known vulnerability); it comes in only through rmcp and schemars. Drop this entry
+  # when rmcp moves off it.
+  { id = "RUSTSEC-2026-0543", reason = "transitive via rmcp/schemars; unmaintained, not vulnerable" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = false
+
+[sources]
+# Only crates.io; no git or alternate registries without a deliberate entry here.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

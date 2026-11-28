@@ -1,0 +1,31 @@
+# See CODING_STANDARDS.md. Each entry names the one place allowed to do the thing; that place opts in with
+# `#[expect(clippy::disallowed_methods, reason = "...")]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+avoid-breaking-exported-api = false
+
+disallowed-methods = [
+  { path = "std::sync::Mutex::lock", reason = "use crate::lock, which handles poisoning in one place" },
+  { path = "chacha20poly1305::aead::Aead::encrypt", reason = "seal continuations only through state::Codec::seal" },
+  { path = "chacha20poly1305::aead::Aead::decrypt", reason = "open continuations only through state::Codec::open" },
+  { path = "psychoscript::Runtime::make", reason = "build VMs only in sandbox.rs, where limits are set" },
+  { path = "psychoscript::Runtime::resume_bytes", reason = "resume snapshots only in sandbox::resume, after Codec::open" },
+  { path = "std::time::SystemTime::now", reason = "use state::now_ms so time has one source" },
+  { path = "std::thread::sleep", reason = "blocks a runtime thread; tests synchronize on events, not sleeps" },
+  { path = "std::process::exit", reason = "return an error from main so destructors and logging run" },
+  { path = "std::env::var", reason = "read configuration in one place (lib.rs / Codec::from_env), never deep in the server" },
+  { path = "std::env::var_os", reason = "read configuration in one place (lib.rs / Codec::from_env), never deep in the server" },
+  { path = "serde_json::from_str", reason = "untrusted JSON enters through rmcp or the codec, never ad hoc" },
+]
+disallowed-types = [
+  { path = "std::sync::RwLock", reason = "use Mutex; nothing here needs reader parallelism" },
+  { path = "std::collections::hash_map::RandomState", reason = "don't construct hashers by hand" },
+]
+disallowed-macros = [
+  { path = "std::println", reason = "stdout is the MCP stdio channel" },
+  { path = "std::print", reason = "stdout is the MCP stdio channel" },
+  { path = "std::dbg", reason = "leftover debugging" },
+]

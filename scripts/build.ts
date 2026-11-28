@@ -33,6 +33,7 @@ const BANNED_IDENTIFIERS: Record<string, string> = {
   queueMicrotask: "the VM has no queueMicrotask",
   WeakRef: "the VM has no WeakRef",
   DataView: "the VM has no DataView",
+  console: "tools have no log channel: return data, or fail with a typed error",
 }
 
 interface Problem {
@@ -42,16 +43,36 @@ interface Problem {
   message: string
 }
 
-function lint(file: string): Problem[] {
-  const text = readFileSync(file, "utf8")
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS)
-  const problems: Problem[] = []
-  const report = (node: ts.Node, message: string) => {
-    const { line, character } = sf.getLineAndCharacterOfPosition(node.getStart(sf))
-    problems.push({ file: relative(root, file), line: line + 1, col: character + 1, message })
-  }
+/** Reports a problem at a node, or at a character offset for things that aren't nodes (comments). */
+type Report = (at: ts.Node | number, message: string) => void
 
+/** Escape hatches that hide type errors. Banned everywhere: in tools, the SDK and the build scripts. */
+function lintEscapeHatches(sf: ts.SourceFile, report: Report): void {
+  for (const m of sf.getFullText().matchAll(/@ts-(ignore|nocheck|expect-error)\b/g)) {
+    report(m.index, `@ts-${m[1] ?? ""} hides type errors: fix the types instead`)
+  }
   const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.AnyKeyword) report(node, "`any` turns off checking: use `unknown` and narrow it")
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+}
+
+/** Rules for tool code: what the VM runs, what keeps suspend/resume safe, and no way around the type system. */
+function lintTool(sf: ts.SourceFile, report: Report): void {
+  const visit = (node: ts.Node): void => {
+    // Type assertions and non-null assertions let a tool lie to the checker; narrow with checks instead.
+    if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+      const isConst = ts.isTypeReferenceNode(node.type) && node.type.typeName.getText(sf) === "const"
+      if (!isConst) report(node, "type assertions aren't allowed in tools: narrow with a check, or fix the types")
+    }
+    if (ts.isNonNullExpression(node)) report(node, "non-null `!` isn't allowed in tools: check for undefined")
+
+    // Failures are typed values: `return yield* new MyError(...)`. A throw is an untyped defect, and catching
+    // would swallow host failures the driver reports.
+    if (ts.isThrowStatement(node)) report(node, "throw isn't allowed in tools: `return yield* new SomeError(...)`")
+    if (ts.isTryStatement(node)) report(node, "try/catch isn't allowed in tools: failures are typed Effect errors")
+
     // async/await: tools are generators; the driver owns every await.
     if (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) {
       report(node, "async functions aren't allowed in tools: use a generator and yield* Effects")
@@ -108,6 +129,19 @@ function lint(file: string): Problem[] {
     ts.forEachChild(node, visit)
   }
   visit(sf)
+}
+
+function lint(file: string, rules: "tool" | "escape-hatches"): Problem[] {
+  const text = readFileSync(file, "utf8")
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS)
+  const problems: Problem[] = []
+  const report: Report = (at, message) => {
+    const pos = typeof at === "number" ? at : at.getStart(sf)
+    const { line, character } = sf.getLineAndCharacterOfPosition(pos)
+    problems.push({ file: relative(root, file), line: line + 1, col: character + 1, message })
+  }
+  lintEscapeHatches(sf, report)
+  if (rules === "tool") lintTool(sf, report)
   return problems
 }
 
@@ -125,16 +159,22 @@ function toolSources(dir: string): string[] {
 // Build
 
 const allSources = toolSources(toolsDir)
-const problems = allSources.flatMap(lint)
+const otherSources = [...toolSources(join(root, "sdk")), ...toolSources(join(root, "scripts"))]
+const problems = [
+  ...allSources.flatMap((f) => lint(f, "tool")),
+  ...otherSources.flatMap((f) => lint(f, "escape-hatches")),
+]
 if (problems.length > 0) {
   for (const p of problems) console.error(`${p.file}:${p.line}:${p.col}  ${p.message}`)
   console.error(`\nlint: ${problems.length} problem(s)`)
   process.exit(1)
 }
-console.log(`lint: ${allSources.length} file(s) ok`)
+console.log(`lint: ${allSources.length + otherSources.length} file(s) ok`)
 
 try {
-  execFileSync(join(root, "node_modules", ".bin", "tsc"), ["-p", root], { stdio: "inherit" })
+  const tsc = join(root, "node_modules", ".bin", "tsc")
+  execFileSync(tsc, ["-p", root], { stdio: "inherit" })
+  execFileSync(tsc, ["-p", join(root, "scripts")], { stdio: "inherit" })
 } catch {
   console.error("\ntypecheck: failed")
   process.exit(1)

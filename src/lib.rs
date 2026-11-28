@@ -9,11 +9,15 @@ pub mod state;
 pub mod tools;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
 
 /// A server over the bundles in `tools_dir`, with keys from the environment and the in-memory replay guard.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "server configuration is read here and in Codec::from_env only"
+)]
 pub fn build_server(tools_dir: &Path) -> Result<server::Server> {
     let registry = tools::Registry::load(tools_dir, tools::exe_digest()?)?;
     Ok(server::Server {
@@ -25,4 +29,13 @@ pub fn build_server(tools_dir: &Path) -> Result<server::Server> {
             .unwrap_or_else(|_| "leary".into())
             .into(),
     })
+}
+
+/// Locks a mutex. The only place `Mutex::lock` is called (see `clippy.toml`).
+///
+/// A poisoned lock is recovered rather than propagated: panics are denied crate-wide, and every critical section
+/// here leaves its data consistent between statements, so a panic elsewhere can't leave it half-written.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    #[expect(clippy::disallowed_methods, reason = "the one locking point")]
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }

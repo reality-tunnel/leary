@@ -3,7 +3,11 @@
 use std::sync::Arc;
 
 use rmcp::ServerHandler;
-use rmcp::model::*;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest, ElicitRequestParams,
+    ElicitResult, ElicitationAction, ErrorData, InputRequest, InputRequests, InputRequiredResult, InputResponses,
+    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+};
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -14,7 +18,7 @@ use crate::sandbox::{self, Step};
 use crate::state::{Binding, CONTINUATION_TTL, Codec, Header, OpenError, now_ms};
 use crate::tools::{Registry, ToolEntry};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Server {
     pub registry: Arc<Registry>,
     pub codec: Arc<Codec>,
@@ -51,7 +55,7 @@ fn canonical(v: &Json) -> Json {
             Json::Object(sorted.into_iter().collect())
         }
         Json::Array(a) => Json::Array(a.iter().map(canonical).collect()),
-        other => other.clone(),
+        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_) => v.clone(),
     }
 }
 
@@ -62,7 +66,7 @@ fn digest(v: &Json) -> String {
 /// The authenticated caller. stdio has no authentication, so everything is "local"; behind streamable HTTP, take
 /// the verified tenant and subject from the request's auth extension here.
 fn principal(_context: &RequestContext<RoleServer>) -> String {
-    "local".to_string()
+    "local".to_owned()
 }
 
 impl Server {
@@ -93,8 +97,8 @@ impl Server {
             Step::NeedsInput { key, request, snapshot } => {
                 let params: ElicitRequestParams = match serde_json::from_value(json!({
                     "mode": "form",
-                    "message": request["message"],
-                    "requestedSchema": request["requestedSchema"],
+                    "message": request.get("message"),
+                    "requestedSchema": request.get("requestedSchema"),
                 })) {
                     Ok(p) => p,
                     Err(e) => return text_error(format!("The tool asked an invalid question: {e}")),
@@ -135,7 +139,10 @@ impl Server {
             return Ok(json!({ "action": action }));
         }
         let content = result.content.unwrap_or(Json::Null);
-        let schema = &header.pending_request["requestedSchema"];
+        let schema = header
+            .pending_request
+            .get("requestedSchema")
+            .ok_or_else(|| ErrorData::internal_error("stored elicitation has no schema", None))?;
         let valid = jsonschema::validator_for(schema)
             .map_err(|_| ErrorData::internal_error("stored elicitation schema is invalid", None))?
             .is_valid(&content);
@@ -162,9 +169,9 @@ impl Server {
             run_id: run_id.clone(),
             round: 1,
             args_digest: digest(&args),
-            expires_at_ms: now_ms() + CONTINUATION_TTL.as_millis() as u64,
+            expires_at_ms: now_ms().saturating_add(u64::try_from(CONTINUATION_TTL.as_millis()).unwrap_or(u64::MAX)),
         };
-        match sandbox::start(tool.bundle.clone(), args, run_id, self.caps.clone()).await {
+        match sandbox::start(Arc::clone(&tool.bundle), args, run_id, Arc::clone(&self.caps)).await {
             Ok(step) => self.respond(tool, principal, step, next),
             Err(e) => text_error(format!("The tool failed: {e:#}")),
         }
@@ -221,10 +228,11 @@ impl Server {
             args_digest: h.args_digest.clone(),
             expires_at_ms: h.expires_at_ms,
         };
-        let response = match sandbox::resume(sealed.snapshot, h.pending_key.clone(), answer, self.caps.clone()).await {
-            Ok(step) => self.respond(tool, principal, step, next),
-            Err(e) => text_error(format!("The tool failed: {e:#}")),
-        };
+        let response =
+            match sandbox::resume(sealed.snapshot, h.pending_key.clone(), answer, Arc::clone(&self.caps)).await {
+                Ok(step) => self.respond(tool, principal, step, next),
+                Err(e) => text_error(format!("The tool failed: {e:#}")),
+            };
         self.guard.finish(&sealed.header.run_id, sealed.header.round, &response);
         Ok(response)
     }
@@ -237,18 +245,18 @@ impl ServerHandler for Server {
         info
     }
 
-    async fn list_tools(
+    fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
         let tools = self
             .registry
             .tools
             .values()
             .map(|t| Tool::new(t.name.clone(), t.description.clone(), Arc::new(t.input_schema.clone())))
             .collect();
-        Ok(ListToolsResult::with_all_items(tools))
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
 
     async fn call_tool(

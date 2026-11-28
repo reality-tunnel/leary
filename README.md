@@ -11,7 +11,10 @@ npm run build              # lint + strict typecheck + bundle tools/*.ts -> dist
 cargo run -- check         # load every bundle in the real VM
 cargo test                 # unit tests + end-to-end MRTR tests (needs the build)
 cargo run -- serve         # stdio server (protocol 2026-07-28)
+just check                 # the full gate CI runs: fmt, strict clippy, cargo deny, TS lint, tests, VM load
 ```
+
+Contributing: see `AGENTS.md` and `CODING_STANDARDS.md`.
 
 ## Writing a tool
 

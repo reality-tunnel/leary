@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use psychoscript::{Call, Failure, HostResult, HostValue, Json};
 use serde_json::json;
 
+#[derive(Debug)]
 pub struct Caps {
     projects: Mutex<BTreeMap<String, Vec<String>>>,
     /// Results of side-effecting calls by `call.key()`.
@@ -32,21 +33,22 @@ fn string_arg(args: &[Json], i: usize, name: &str) -> Result<String, HostValue> 
 }
 
 impl Caps {
+    #[must_use]
     pub fn demo() -> Self {
         let mut projects = BTreeMap::new();
         projects.insert(
-            "ada".to_string(),
+            "ada".to_owned(),
             vec!["apollo".into(), "gemini".into(), "mercury".into()],
         );
-        projects.insert("grace".to_string(), vec![]);
+        projects.insert("grace".to_owned(), vec![]);
         Self {
             projects: Mutex::new(projects),
             effects: Mutex::default(),
         }
     }
 
-    pub async fn invoke(&self, args: Vec<HostValue>, call: &Call) -> HostResult {
-        let path = args.first().and_then(HostValue::as_str).unwrap_or_default().to_string();
+    pub fn invoke(&self, args: &[HostValue], call: &Call) -> HostResult {
+        let path = args.first().and_then(HostValue::as_str).unwrap_or_default().to_owned();
         let args: Vec<Json> = match args.get(1).and_then(HostValue::to_json) {
             Some(Json::Array(a)) => a,
             _ => return Err(fail("InvalidArgument", "capability arguments must be an array")),
@@ -61,17 +63,17 @@ impl Caps {
 
     fn list(&self, args: &[Json]) -> Result<Json, HostValue> {
         let owner = string_arg(args, 0, "owner")?;
-        let projects = self.projects.lock().unwrap();
+        let projects = crate::lock(&self.projects);
         Ok(json!(projects.get(&owner).cloned().unwrap_or_default()))
     }
 
     fn delete(&self, args: &[Json], idempotency_key: &str) -> Result<Json, HostValue> {
-        if let Some(done) = self.effects.lock().unwrap().get(idempotency_key) {
+        if let Some(done) = crate::lock(&self.effects).get(idempotency_key) {
             return Ok(done.clone());
         }
         let owner = string_arg(args, 0, "owner")?;
         let name = string_arg(args, 1, "name")?;
-        let mut projects = self.projects.lock().unwrap();
+        let mut projects = crate::lock(&self.projects);
         let list = projects
             .get_mut(&owner)
             .ok_or_else(|| fail("NotFound", format!("no owner {owner:?}")))?;
@@ -81,14 +83,11 @@ impl Caps {
             .ok_or_else(|| fail("NotFound", format!("{owner} has no project {name:?}")))?;
         list.remove(i);
         let result = json!({ "deleted": name, "owner": owner });
-        self.effects
-            .lock()
-            .unwrap()
-            .insert(idempotency_key.to_string(), result.clone());
+        crate::lock(&self.effects).insert(idempotency_key.to_owned(), result.clone());
         Ok(result)
     }
 
     pub fn projects_of(&self, owner: &str) -> Vec<String> {
-        self.projects.lock().unwrap().get(owner).cloned().unwrap_or_default()
+        crate::lock(&self.projects).get(owner).cloned().unwrap_or_default()
     }
 }

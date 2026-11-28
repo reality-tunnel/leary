@@ -17,6 +17,7 @@ use rmcp::model::CallToolResponse;
 
 use crate::state::now_ms;
 
+#[derive(Debug)]
 pub enum Claim {
     Fresh,
     Finished(Box<CallToolResponse>),
@@ -24,11 +25,12 @@ pub enum Claim {
     Conflict,
 }
 
-pub trait ReplayGuard: Send + Sync {
+pub trait ReplayGuard: Send + Sync + std::fmt::Debug {
     fn claim(&self, run_id: &str, round: u32, answer_digest: &str, expires_at_ms: u64) -> Claim;
     fn finish(&self, run_id: &str, round: u32, response: &CallToolResponse);
 }
 
+#[derive(Debug)]
 enum Entry {
     Running {
         answer: String,
@@ -41,24 +43,24 @@ enum Entry {
     },
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct InMemoryGuard {
     rounds: Mutex<HashMap<(String, u32), Entry>>,
 }
 
 impl ReplayGuard for InMemoryGuard {
     fn claim(&self, run_id: &str, round: u32, answer_digest: &str, expires_at_ms: u64) -> Claim {
-        let mut rounds = self.rounds.lock().unwrap();
+        let mut rounds = crate::lock(&self.rounds);
         let now = now_ms();
         rounds.retain(|_, e| match e {
             Entry::Running { expires_at_ms, .. } | Entry::Done { expires_at_ms, .. } => *expires_at_ms > now,
         });
-        match rounds.get(&(run_id.to_string(), round)) {
+        match rounds.get(&(run_id.to_owned(), round)) {
             None => {
                 rounds.insert(
-                    (run_id.to_string(), round),
+                    (run_id.to_owned(), round),
                     Entry::Running {
-                        answer: answer_digest.to_string(),
+                        answer: answer_digest.to_owned(),
                         expires_at_ms,
                     },
                 );
@@ -73,8 +75,8 @@ impl ReplayGuard for InMemoryGuard {
     }
 
     fn finish(&self, run_id: &str, round: u32, response: &CallToolResponse) {
-        let mut rounds = self.rounds.lock().unwrap();
-        if let Some(e) = rounds.get_mut(&(run_id.to_string(), round))
+        let mut rounds = crate::lock(&self.rounds);
+        if let Some(e) = rounds.get_mut(&(run_id.to_owned(), round))
             && let Entry::Running { answer, expires_at_ms } = e
         {
             *e = Entry::Done {

@@ -1,0 +1,4 @@
+# Pinned so a toolchain update can't silently change which lints fire. Bump deliberately.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

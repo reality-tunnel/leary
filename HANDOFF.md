@@ -22,8 +22,8 @@ Design priorities are "whatever is most secure" and "make it hard to do the wron
 
 ## Status
 
-`npm install && npm run build && cargo test` passes: 2 unit tests and 4 end-to-end tests. `cargo clippy --all-targets
--- -D warnings` is clean. Nothing is committed yet; this is a fresh `git init`.
+`just check` is the gate (format, strict clippy, `cargo deny`, TS lint and typecheck, tests, VM load), and CI runs
+exactly that. The repo is `vibdev/leary` (private), dual-licensed MIT OR Apache-2.0.
 
 The name `leary` was free on crates.io and npm on 2026-11-28, and so was `@leary/sdk`. Nothing is published or
 reserved. npm can still refuse a name that is too similar to an existing one, so publish a placeholder early if the
@@ -78,8 +78,7 @@ name matters.
 
 ## Next steps (suggested order)
 
-1. First commit, then decide the repo, license and workspace layout. Should the SDK become a publishable `@leary/sdk`
-   package?
+1. Workspace layout: should the SDK become a publishable `@leary/sdk` package? (Done: repo, license, lint gate.)
 2. A shared replay guard (Redis `SET NX PX` or a SQL unique key) for multiple replicas.
 3. Streamable HTTP transport with auth. `server.rs::principal()` then returns the verified tenant and subject, which
    is bound into every token.
@@ -92,9 +91,10 @@ name matters.
 
 ## Working with this user
 
-- Before major design or security picks, they want a second opinion from Astra: Codex provider, model
-  `gpt-6.2-astra`, through `delegate_task`, at reasoning effort high. Give it a self-contained brief without your own
-  conclusion, then present both views.
+- The agent owns this repo: it makes the calls (including what to trim or delete) and orchestrates other agents. The
+  user reviews PRs.
+- Review workflow is in `AGENTS.md`: council (three providers, Astra as the Codex member) for security and
+  performance, sol-loop for everything else.
 - Prefer the most secure option, and make misuse hard by construction (lint, types, host checks) rather than by
   documentation.
 

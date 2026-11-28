@@ -30,10 +30,24 @@ async fn main() -> Result<()> {
                 bail!("no tool bundles in {}", dir.display());
             }
             for t in registry.tools.values() {
-                println!("ok  {}  ({} bytes)  {}", t.name, t.bundle.len(), t.description);
+                report(&format!(
+                    "ok  {}  ({} bytes)  {}",
+                    t.name,
+                    t.bundle.len(),
+                    t.description
+                ));
             }
         }
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::disallowed_macros,
+    reason = "`check` prints a report; it never runs alongside the stdio server"
+)]
+fn report(line: &str) {
+    println!("{line}");
 }

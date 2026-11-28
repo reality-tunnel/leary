@@ -4,10 +4,12 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.ts",
-    "check": "node scripts/build.ts && cargo run --quiet -- check dist/tools"
+    "check": "just check"
   },
   "devDependencies": {
+    "@types/node": "24.19.4",
     "esbuild": "0.28.2",
     "typescript": "6.0.3"
-  }
+  },
+  "license": "MIT OR Apache-2.0"
 }

@@ -27,9 +27,10 @@ const DIGEST_LEN: usize = 32;
 /// A sealed 256 KiB snapshot is about 342 KiB of base64; anything larger is refused before decoding.
 pub const MAX_TOKEN_LEN: usize = 360 * 1024;
 /// A continuation lives this long from the first suspension; later rounds don't extend it.
-pub const CONTINUATION_TTL: Duration = Duration::from_secs(15 * 60);
+pub const CONTINUATION_TTL: Duration = Duration::from_mins(15);
 
 /// Who and what a token is for. Checked as AEAD associated data, never stored in the token.
+#[derive(Debug)]
 pub struct Binding<'a> {
     /// This server's identity, so a token from another deployment that shares a key is refused.
     pub audience: &'a str,
@@ -42,7 +43,8 @@ impl Binding<'_> {
     fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for part in [self.audience, self.principal, self.tool] {
-            out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            // Parts are short identifiers; saturating can't make two real bindings collide.
+            out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
             out.extend_from_slice(part.as_bytes());
         }
         out
@@ -64,6 +66,11 @@ pub struct Header {
     pub policy_epoch: u64,
 }
 
+/// Not `Debug`: the snapshot is the tool's heap and may hold user data.
+#[expect(
+    missing_debug_implementations,
+    reason = "holds a decrypted snapshot; never format it"
+)]
 pub struct Sealed {
     pub header: Header,
     pub snapshot: Vec<u8>,
@@ -92,24 +99,39 @@ pub struct Codec {
     pub policy_epoch: u64,
 }
 
+impl std::fmt::Debug for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kids: Vec<u8> = self.keys.iter().map(|(kid, _)| *kid).collect();
+        f.debug_struct("Codec")
+            .field("key_ids", &kids)
+            .field("policy_epoch", &self.policy_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Milliseconds since the Unix epoch: the only clock the server reads.
+#[must_use]
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    #[expect(clippy::disallowed_methods, reason = "the single source of wall-clock time")]
+    let now = SystemTime::now();
+    let ms = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
 impl Codec {
     /// Keys from `LEARY_STATE_KEYS` (`kid:hex32bytes,kid:hex32bytes`, sealing key first), or a random key that
     /// dies with the process. Epoch from `LEARY_POLICY_EPOCH`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "key and epoch configuration is read here and nowhere else"
+    )]
     pub fn from_env() -> Result<Self> {
         let policy_epoch = match std::env::var("LEARY_POLICY_EPOCH") {
             Ok(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
             Err(_) => 0,
         };
-        let keys = match std::env::var("LEARY_STATE_KEYS") {
-            Ok(spec) => spec
-                .split(',')
+        let keys = if let Ok(spec) = std::env::var("LEARY_STATE_KEYS") {
+            spec.split(',')
                 .map(|entry| {
                     let (kid, hex_key) = entry.trim().split_once(':').context("key entries are kid:hex")?;
                     let kid: u8 = kid.parse().context("kid must be 0-255")?;
@@ -118,11 +140,10 @@ impl Codec {
                         .map_err(|_| anyhow!("key {kid} must be 32 bytes"))?;
                     Ok((kid, XChaCha20Poly1305::new(&key)))
                 })
-                .collect::<Result<Vec<_>>>()?,
-            Err(_) => {
-                tracing::warn!("LEARY_STATE_KEYS unset: using a random key, so continuations die with this process");
-                vec![(0, XChaCha20Poly1305::new(&Key::<XChaCha20Poly1305>::generate()))]
-            }
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            tracing::warn!("LEARY_STATE_KEYS unset: using a random key, so continuations die with this process");
+            vec![(0, XChaCha20Poly1305::new(&Key::<XChaCha20Poly1305>::generate()))]
         };
         if keys.is_empty() {
             bail!("LEARY_STATE_KEYS is empty");
@@ -131,6 +152,7 @@ impl Codec {
     }
 
     #[cfg(test)]
+    #[must_use]
     pub fn for_tests() -> Self {
         Self {
             keys: vec![(7, XChaCha20Poly1305::new(&Key::<XChaCha20Poly1305>::generate()))],
@@ -141,11 +163,11 @@ impl Codec {
     pub fn seal(
         &self,
         exec_digest: &[u8; DIGEST_LEN],
-        binding: &Binding,
+        binding: &Binding<'_>,
         header: &Header,
         snapshot: &[u8],
     ) -> Result<String> {
-        let (kid, cipher) = &self.keys[0];
+        let (kid, cipher) = self.keys.first().context("no sealing key")?;
         let nonce = chacha20poly1305::XNonce::generate();
 
         let mut prefix = Vec::with_capacity(1 + DIGEST_LEN + NONCE_LEN);
@@ -155,11 +177,13 @@ impl Codec {
 
         let header_json = serde_json::to_vec(header)?;
         let mut plaintext = Vec::with_capacity(4 + header_json.len() + snapshot.len());
-        plaintext.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+        let header_len = u32::try_from(header_json.len()).context("continuation header too large")?;
+        plaintext.extend_from_slice(&header_len.to_be_bytes());
         plaintext.extend_from_slice(&header_json);
         plaintext.extend_from_slice(snapshot);
 
         let aad = aad(&prefix, binding);
+        #[expect(clippy::disallowed_methods, reason = "this is the one sealing point")]
         let ciphertext = cipher
             .encrypt(
                 &nonce,
@@ -178,7 +202,12 @@ impl Codec {
         Ok(token)
     }
 
-    pub fn open(&self, token: &str, exec_digest: &[u8; DIGEST_LEN], binding: &Binding) -> Result<Sealed, OpenError> {
+    pub fn open(
+        &self,
+        token: &str,
+        exec_digest: &[u8; DIGEST_LEN],
+        binding: &Binding<'_>,
+    ) -> Result<Sealed, OpenError> {
         if token.len() > MAX_TOKEN_LEN {
             return Err(OpenError::Malformed);
         }
@@ -188,7 +217,8 @@ impl Codec {
             return Err(OpenError::Malformed);
         }
         let (prefix, ciphertext) = raw.split_at(1 + DIGEST_LEN + NONCE_LEN);
-        let kid = prefix[0];
+        let (&kid, rest) = prefix.split_first().ok_or(OpenError::Malformed)?;
+        let (digest, nonce) = rest.split_at(DIGEST_LEN);
         let cipher = self
             .keys
             .iter()
@@ -196,10 +226,11 @@ impl Codec {
             .map(|(_, c)| c)
             .ok_or(OpenError::UnknownKey)?;
         // The digest is authenticated as part of the AAD below; checking it first only gives a clearer error.
-        if &prefix[1..1 + DIGEST_LEN] != exec_digest {
+        if digest != exec_digest {
             return Err(OpenError::OtherBuild);
         }
-        let nonce = chacha20poly1305::XNonce::try_from(&prefix[1 + DIGEST_LEN..]).map_err(|_| OpenError::Malformed)?;
+        let nonce = chacha20poly1305::XNonce::try_from(nonce).map_err(|_| OpenError::Malformed)?;
+        #[expect(clippy::disallowed_methods, reason = "this is the one opening point")]
         let plaintext = cipher
             .decrypt(
                 &nonce,
@@ -211,12 +242,10 @@ impl Codec {
             .map_err(|_| OpenError::Integrity)?;
 
         // Authenticated from here on.
-        let header_len = u32::from_be_bytes(plaintext[..4].try_into().map_err(|_| OpenError::Malformed)?) as usize;
-        let header_end = 4usize
-            .checked_add(header_len)
-            .filter(|e| *e <= plaintext.len())
-            .ok_or(OpenError::Malformed)?;
-        let header: Header = serde_json::from_slice(&plaintext[4..header_end]).map_err(|_| OpenError::Malformed)?;
+        let (len, rest) = plaintext.split_first_chunk::<4>().ok_or(OpenError::Malformed)?;
+        let header_len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| OpenError::Malformed)?;
+        let (header, snapshot) = rest.split_at_checked(header_len).ok_or(OpenError::Malformed)?;
+        let header: Header = serde_json::from_slice(header).map_err(|_| OpenError::Malformed)?;
         if now_ms() >= header.expires_at_ms {
             return Err(OpenError::Expired);
         }
@@ -225,12 +254,12 @@ impl Codec {
         }
         Ok(Sealed {
             header,
-            snapshot: plaintext[header_end..].to_vec(),
+            snapshot: snapshot.to_vec(),
         })
     }
 }
 
-fn aad(prefix: &[u8], binding: &Binding) -> Vec<u8> {
+fn aad(prefix: &[u8], binding: &Binding<'_>) -> Vec<u8> {
     let mut out = DOMAIN.to_vec();
     out.extend_from_slice(prefix);
     out.extend_from_slice(&binding.bytes());
@@ -252,7 +281,7 @@ mod tests {
             policy_epoch: 0,
         }
     }
-    const B: Binding = Binding {
+    const B: Binding<'static> = Binding {
         audience: "aud",
         principal: "alice",
         tool: "t",
@@ -272,7 +301,7 @@ mod tests {
         assert!(matches!(c.open(&t, &[2u8; 32], &B), Err(OpenError::OtherBuild)));
 
         // A flipped byte in the ciphertext.
-        let mut raw = URL_SAFE_NO_PAD.decode(&t[PREFIX.len()..]).unwrap();
+        let mut raw = URL_SAFE_NO_PAD.decode(t.strip_prefix(PREFIX).unwrap()).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 1;
         let forged = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(raw));

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::sandbox;
 
+#[derive(Debug)]
 pub struct ToolEntry {
     pub name: String,
     pub description: String,
@@ -21,6 +22,7 @@ pub struct ToolEntry {
     pub exec_digest: [u8; 32],
 }
 
+#[derive(Debug)]
 pub struct Registry {
     pub tools: BTreeMap<String, ToolEntry>,
 }
@@ -55,16 +57,22 @@ impl Registry {
 fn load_one(path: &Path, exe_digest: [u8; 32]) -> Result<ToolEntry> {
     let bundle: Arc<str> = std::fs::read_to_string(path)?.into();
     let meta = sandbox::describe(&bundle)?;
-    let name = meta["name"].as_str().context("the tool has no name")?.to_string();
+    let name = meta
+        .get("name")
+        .and_then(Json::as_str)
+        .context("the tool has no name")?
+        .to_owned();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         bail!("tool name {name:?} must be non-empty and use only letters, digits, _ and -");
     }
-    let description = meta["description"]
-        .as_str()
+    let description = meta
+        .get("description")
+        .and_then(Json::as_str)
         .context("the tool has no description")?
-        .to_string();
-    let input_schema = meta["inputSchema"]
-        .as_object()
+        .to_owned();
+    let input_schema = meta
+        .get("inputSchema")
+        .and_then(Json::as_object)
         .context("the tool has no input schema")?
         .clone();
     if input_schema.get("type") != Some(&Json::from("object")) {

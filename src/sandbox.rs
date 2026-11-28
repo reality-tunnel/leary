@@ -57,7 +57,7 @@ fn limits() -> Limits {
 }
 
 /// Per-round host state: answers the client sent, and the elicitation the run is waiting on.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Round {
     answers: Mutex<HashMap<String, Json>>,
     pending: Mutex<Option<(String, Json)>>,
@@ -65,18 +65,20 @@ struct Round {
 }
 
 fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
-    Runtime::make().limits(limits()).globals(move |_run| {
-        let r = round.clone();
+    #[expect(clippy::disallowed_methods, reason = "the tool VM, built with its limits")]
+    let rt = Runtime::make();
+    rt.limits(limits()).globals(move |_run| {
+        let r = Arc::clone(&round);
         let elicit = HostFunction::new_async(move |args, call| {
-            let r = r.clone();
+            let r = Arc::clone(&r);
             async move {
                 let key = call.key();
-                if let Some(answer) = r.answers.lock().unwrap().remove(&key) {
+                if let Some(answer) = crate::lock(&r.answers).remove(&key) {
                     return Ok(HostValue::from_json(&answer));
                 }
                 let request = args.first().and_then(HostValue::to_json).unwrap_or(Json::Null);
                 {
-                    let mut pending = r.pending.lock().unwrap();
+                    let mut pending = crate::lock(&r.pending);
                     if pending.is_some() {
                         // The SDK driver never does this; only code that bypasses it could.
                         return Err(HostValue::from_json(&json!(
@@ -93,11 +95,11 @@ fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
         // and returns the answer.
         .idempotent();
 
-        let c = caps.clone();
+        let c = Arc::clone(&caps);
         // Not idempotent: a suspend is refused while a capability call is in flight, so none is ever re-run.
         let call = HostFunction::new_async(move |args, call| {
-            let c = c.clone();
-            async move { c.invoke(args, &call).await }
+            let c = Arc::clone(&c);
+            async move { c.invoke(&args, &call) }
         });
 
         [
@@ -109,6 +111,7 @@ fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
 
 /// Runs a tool's `__describe()` and returns its metadata.
 pub fn describe(bundle: &str) -> Result<Json> {
+    #[expect(clippy::disallowed_methods, reason = "the describe VM, with its own short limits")]
     let rt = Runtime::make().limits(Limits {
         timeout_ms: Some(2_000),
         ..Limits::default()
@@ -124,7 +127,7 @@ pub fn describe(bundle: &str) -> Result<Json> {
 pub async fn start(bundle: Arc<str>, input: Json, run_id: String, caps: Arc<Caps>) -> Result<Step> {
     on_blocking_thread(move || async move {
         let round = Arc::new(Round::default());
-        let rt = runtime(round.clone(), caps);
+        let rt = runtime(Arc::clone(&round), caps);
         let code = format!("{bundle}\n;return await __leary_tool.default.__run(input)");
         let options = ProgramOptions::new()
             .run_id(run_id)
@@ -139,8 +142,12 @@ pub async fn start(bundle: Arc<str>, input: Json, run_id: String, caps: Arc<Caps
 pub async fn resume(snapshot: Vec<u8>, key: String, answer: Json, caps: Arc<Caps>) -> Result<Step> {
     on_blocking_thread(move || async move {
         let round = Arc::new(Round::default());
-        round.answers.lock().unwrap().insert(key, answer);
-        let rt = runtime(round.clone(), caps);
+        crate::lock(&round.answers).insert(key, answer);
+        let rt = runtime(Arc::clone(&round), caps);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one resume point; the snapshot was opened by Codec::open"
+        )]
         let program = rt
             .resume_bytes(&snapshot)
             .map_err(|e| anyhow!("snapshot refused: {e}"))?;
@@ -176,7 +183,7 @@ async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
                 let s = suspender.clone();
                 suspending = Some(tokio::task::spawn_blocking(move || s.suspend(Some(MAX_SNAPSHOT_BYTES))));
             }
-            refused = async { suspending.as_mut().unwrap().await }, if suspending.is_some() && !suspend_answered => {
+            refused = async { match suspending.as_mut() { Some(s) => s.await, None => std::future::pending().await } }, if suspending.is_some() && !suspend_answered => {
                 suspend_answered = true;
                 if let Err(e) = refused.context("suspend panicked")? {
                     // Dropping `run` interrupts the program and its host calls.
@@ -189,10 +196,7 @@ async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
     match outcome {
         RunOutcome::Done(outcome) => Ok(Step::Done(exit(&outcome))),
         RunOutcome::Suspended(s) => {
-            let (key, request) = round
-                .pending
-                .lock()
-                .unwrap()
+            let (key, request) = crate::lock(&round.pending)
                 .take()
                 .context("suspended without a pending elicitation")?;
             Ok(Step::NeedsInput {
@@ -207,12 +211,14 @@ async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
 /// The SDK driver returns `{ _tag: "Success", value }` or `{ _tag: "Failure", error }`; anything else is a defect.
 fn exit(outcome: &Outcome) -> std::result::Result<Json, ToolError> {
     match outcome.json() {
-        Ok(v) if v["_tag"] == "Success" => Ok(v["value"].clone()),
-        Ok(v) if v["_tag"] == "Failure" => {
-            let e = &v["error"];
+        Ok(v) if v.get("_tag").and_then(Json::as_str) == Some("Success") => {
+            Ok(v.get("value").cloned().unwrap_or(Json::Null))
+        }
+        Ok(v) if v.get("_tag").and_then(Json::as_str) == Some("Failure") => {
+            let e = v.get("error").cloned().unwrap_or(Json::Null);
             Err(ToolError {
-                tag: e["_tag"].as_str().unwrap_or("Error").to_string(),
-                message: e["message"].as_str().unwrap_or_default().to_string(),
+                tag: e.get("_tag").and_then(Json::as_str).unwrap_or("Error").to_owned(),
+                message: e.get("message").and_then(Json::as_str).unwrap_or_default().to_owned(),
                 detail: e.clone(),
             })
         }
@@ -222,7 +228,7 @@ fn exit(outcome: &Outcome) -> std::result::Result<Json, ToolError> {
             detail: v,
         }),
         Err(d) => Err(ToolError {
-            tag: d.kind.name().to_string(),
+            tag: d.kind.name().to_owned(),
             message: d.message_lossy(),
             detail: json!({ "location": d.location }),
         }),

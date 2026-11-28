@@ -80,6 +80,9 @@ function lintTool(sf: ts.SourceFile, report: Report): void {
       if (!isConst) report(node, "type assertions aren't allowed in tools: narrow with a check, or fix the types")
     }
     if (ts.isNonNullExpression(node)) report(node, "non-null `!` isn't allowed in tools: check for undefined")
+    if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) && node.exclamationToken !== undefined) {
+      report(node, "definite-assignment `!` isn't allowed in tools: initialize the value")
+    }
 
     // Failures are typed values: `return yield* new MyError(...)`. A throw is an untyped defect, and catching
     // would swallow host failures the driver reports.

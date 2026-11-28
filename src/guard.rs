@@ -100,11 +100,10 @@ impl ReplayGuard for InMemoryGuard {
     }
 }
 
-/// Counts entries only: they hold responses that carry `requestState` (S5).
+/// Shows nothing: entries hold responses that carry `requestState` (S5).
 impl std::fmt::Debug for InMemoryGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InMemoryGuard")
-            .field("rounds", &crate::lock(&self.rounds).len())
-            .finish()
+        // No lock here: formatting while claim/finish holds it would deadlock.
+        f.debug_struct("InMemoryGuard").finish_non_exhaustive()
     }
 }

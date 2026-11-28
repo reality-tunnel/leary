@@ -76,7 +76,21 @@ pub struct Header {
 )]
 pub struct Sealed {
     pub header: Header,
-    pub snapshot: Vec<u8>,
+    pub snapshot: OpenedSnapshot,
+}
+
+/// A VM snapshot that came out of `Codec::open`. The field is private, so nothing else can make one, and
+/// `sandbox::resume` accepts only this type: an unauthenticated snapshot can't reach the VM (S3, C5).
+#[expect(
+    missing_debug_implementations,
+    reason = "holds a decrypted snapshot; never format it"
+)]
+pub struct OpenedSnapshot(Vec<u8>);
+
+impl OpenedSnapshot {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,9 +145,11 @@ impl Codec {
         let keys_var = std::env::var("LEARY_STATE_KEYS");
         let policy_epoch = match epoch_var {
             Ok(v) => v.parse().context("LEARY_POLICY_EPOCH must be an integer")?,
-            Err(_) => 0,
+            // Only a missing variable may default (S4); one that's set but not UTF-8 is an error.
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(e) => bail!("LEARY_POLICY_EPOCH: {e}"),
         };
-        let keys = if let Ok(spec) = keys_var {
+        let keys = if let Some(spec) = present(keys_var, "LEARY_STATE_KEYS")? {
             spec.split(',')
                 .map(|entry| {
                     let (kid, hex_key) = entry.trim().split_once(':').context("key entries are kid:hex")?;
@@ -257,6 +273,10 @@ impl Codec {
         let (len, rest) = plaintext.split_first_chunk::<4>().ok_or(OpenError::Malformed)?;
         let header_len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| OpenError::Malformed)?;
         let (header, snapshot) = rest.split_at_checked(header_len).ok_or(OpenError::Malformed)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the header is parsed only after AEAD authenticated it"
+        )]
         let header: Header = serde_json::from_slice(header).map_err(|_| OpenError::Malformed)?;
         if now_ms() >= header.expires_at_ms {
             return Err(OpenError::Expired);
@@ -266,8 +286,17 @@ impl Codec {
         }
         Ok(Sealed {
             header,
-            snapshot: snapshot.to_vec(),
+            snapshot: OpenedSnapshot(snapshot.to_vec()),
         })
+    }
+}
+
+/// `Some` if set, `None` if absent, an error if set but unreadable: only absence may fall back to a default (S4).
+fn present(var: Result<String, std::env::VarError>, name: &str) -> Result<Option<String>> {
+    match var {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => bail!("{name}: {e}"),
     }
 }
 
@@ -305,7 +334,7 @@ mod tests {
         let d = [1u8; 32];
         let t = c.seal(&d, &B, &header(), b"snap").unwrap();
         let s = c.open(&t, &d, &B).unwrap();
-        assert_eq!(s.snapshot, b"snap");
+        assert_eq!(s.snapshot.as_bytes(), b"snap");
 
         // Another principal, tool or build.
         let bob = Binding { principal: "bob", ..B };

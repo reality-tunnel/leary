@@ -15,6 +15,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::caps::Caps;
+use crate::state::OpenedSnapshot;
 
 /// The tool VM. The type is banned everywhere else (clippy.toml); this alias is its one use.
 #[expect(
@@ -62,11 +63,18 @@ fn limits() -> Limits {
 }
 
 /// Per-round host state: answers the client sent, and the elicitation the run is waiting on.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Round {
     answers: Mutex<HashMap<String, Json>>,
     pending: Mutex<Option<(String, Json)>>,
     parked: Notify,
+}
+
+/// Shows the keys only: `answers` holds the user's elicitation answers (S5).
+impl std::fmt::Debug for Round {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Round").finish_non_exhaustive()
+    }
 }
 
 fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Vm {
@@ -144,17 +152,17 @@ pub async fn start(bundle: Arc<str>, input: Json, run_id: String, caps: Arc<Caps
 }
 
 /// Resumes a suspended tool call with the answer to the elicitation it waits on.
-pub async fn resume(snapshot: Vec<u8>, key: String, answer: Json, caps: Arc<Caps>) -> Result<Step> {
+pub async fn resume(snapshot: OpenedSnapshot, key: String, answer: Json, caps: Arc<Caps>) -> Result<Step> {
     on_blocking_thread(move || async move {
         let round = Arc::new(Round::default());
         crate::lock(&round.answers).insert(key, answer);
         let rt = runtime(Arc::clone(&round), caps);
         #[expect(
             clippy::disallowed_methods,
-            reason = "the one resume point; the snapshot was opened by Codec::open"
+            reason = "the one resume point; OpenedSnapshot can only come from Codec::open"
         )]
         let program = rt
-            .resume_bytes(&snapshot)
+            .resume_bytes(snapshot.as_bytes())
             .map_err(|e| anyhow!("snapshot refused: {e}"))?;
         drive(program, &round).await
     })

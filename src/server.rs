@@ -40,7 +40,15 @@ fn text_error(message: impl Into<String>) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(message.into())]).into()
 }
 
-fn restart(reason: &str) -> CallToolResponse {
+/// A failure inside the server or the VM. Its detail (error chains, VM diagnostics) stays in the log; the client
+/// gets fixed text and an id that finds the log line.
+fn internal_error(what: &'static str, error: &anyhow::Error) -> CallToolResponse {
+    let id = uuid::Uuid::new_v4();
+    tracing::error!(error_id = %id, "{what}: {error:#}");
+    text_error(format!("{what} (error id {id})."))
+}
+
+fn restart(reason: &'static str) -> CallToolResponse {
     text_error(format!(
         "This tool call can't be continued: {reason}. Anything the tool did before its last question may already \
          have happened. Call the tool again to start over."
@@ -95,13 +103,25 @@ impl Server {
                 result.into()
             }
             Step::NeedsInput { key, request, snapshot } => {
-                let params: ElicitRequestParams = match serde_json::from_value(json!({
+                // `answer` validates against the schema, so one that doesn't compile is refused before the user is
+                // asked a question that no answer could pass.
+                let params = serde_json::from_value::<ElicitRequestParams>(json!({
                     "mode": "form",
                     "message": request.get("message"),
                     "requestedSchema": request.get("requestedSchema"),
-                })) {
-                    Ok(p) => p,
-                    Err(e) => return text_error(format!("The tool asked an invalid question: {e}")),
+                }))
+                .ok()
+                .filter(|_| {
+                    request
+                        .get("requestedSchema")
+                        .is_some_and(|s| jsonschema::validator_for(s).is_ok())
+                });
+                let Some(params) = params else {
+                    // Not the serde or schema error: both quote values, and the question may embed earlier answers.
+                    return internal_error(
+                        "The tool asked an invalid question",
+                        &anyhow::anyhow!("the elicitation isn't valid ElicitRequestParams with a compilable schema"),
+                    );
                 };
                 let header = Header {
                     run_id: next.run_id,
@@ -117,7 +137,7 @@ impl Server {
                     .seal(&tool.exec_digest, &self.binding(principal, tool), &header, &snapshot)
                 {
                     Ok(t) => t,
-                    Err(e) => return text_error(format!("The tool can't pause here: {e}")),
+                    Err(e) => return internal_error("The tool can't pause here", &e),
                 };
                 let mut requests = InputRequests::new();
                 requests.insert(key, InputRequest::Elicitation(ElicitRequest::new(params)));
@@ -173,7 +193,7 @@ impl Server {
         };
         match sandbox::start(Arc::clone(&tool.bundle), args, run_id, Arc::clone(&self.caps)).await {
             Ok(step) => self.respond(tool, principal, step, next),
-            Err(e) => text_error(format!("The tool failed: {e:#}")),
+            Err(e) => internal_error("The tool failed", &e),
         }
     }
 
@@ -211,6 +231,7 @@ impl Server {
         match self.guard.claim(&h.run_id, h.round, &digest(&answer), h.expires_at_ms) {
             Claim::Fresh => {}
             Claim::Finished(response) => return Ok(*response),
+            Claim::Expired => return Ok(restart("too much time passed since the tool paused")),
             Claim::InProgress => {
                 return Ok(restart("this step is already running, or was interrupted part-way"));
             }
@@ -231,7 +252,7 @@ impl Server {
         let response =
             match sandbox::resume(sealed.snapshot, h.pending_key.clone(), answer, Arc::clone(&self.caps)).await {
                 Ok(step) => self.respond(tool, principal, step, next),
-                Err(e) => text_error(format!("The tool failed: {e:#}")),
+                Err(e) => internal_error("The tool failed", &e),
             };
         self.guard.finish(&sealed.header.run_id, sealed.header.round, &response);
         Ok(response)

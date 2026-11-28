@@ -149,23 +149,11 @@ impl Codec {
             None => 0,
         };
         let keys = if let Some(spec) = present(keys_var, "LEARY_STATE_KEYS")? {
-            spec.split(',')
-                .map(|entry| {
-                    let (kid, hex_key) = entry.trim().split_once(':').context("key entries are kid:hex")?;
-                    let kid: u8 = kid.parse().context("kid must be 0-255")?;
-                    let bytes = hex::decode(hex_key).context("key must be hex")?;
-                    let key =
-                        Key::<Cipher>::try_from(bytes.as_slice()).map_err(|_| anyhow!("key {kid} must be 32 bytes"))?;
-                    Ok((kid, Cipher::new(&key)))
-                })
-                .collect::<Result<Vec<_>>>()?
+            parse_keys(&spec)?
         } else {
             tracing::warn!("LEARY_STATE_KEYS unset: using a random key, so continuations die with this process");
             vec![(0, Cipher::new(&Key::<Cipher>::generate()))]
         };
-        if keys.is_empty() {
-            bail!("LEARY_STATE_KEYS is empty");
-        }
         Ok(Self { keys, policy_epoch })
     }
 
@@ -300,6 +288,24 @@ fn present(var: Result<String, std::env::VarError>, name: &str) -> Result<Option
     }
 }
 
+/// `kid:hex32bytes,kid:hex32bytes`, sealing key first. Each key id appears once: `open` picks the key by id, so a
+/// repeated id would silently shadow the second key.
+fn parse_keys(spec: &str) -> Result<Vec<(u8, Cipher)>> {
+    let mut keys = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in spec.split(',') {
+        let (kid, hex_key) = entry.trim().split_once(':').context("key entries are kid:hex")?;
+        let kid: u8 = kid.parse().context("kid must be 0-255")?;
+        if !seen.insert(kid) {
+            bail!("LEARY_STATE_KEYS has key id {kid} more than once");
+        }
+        let bytes = hex::decode(hex_key).context("key must be hex")?;
+        let key = Key::<Cipher>::try_from(bytes.as_slice()).map_err(|_| anyhow!("key {kid} must be 32 bytes"))?;
+        keys.push((kid, Cipher::new(&key)));
+    }
+    Ok(keys)
+}
+
 fn aad(prefix: &[u8], binding: &Binding<'_>) -> Vec<u8> {
     let mut out = DOMAIN.to_vec();
     out.extend_from_slice(prefix);
@@ -376,6 +382,17 @@ mod tests {
         let raw = std::ffi::OsString::from_vec(b"7:SECRETMARKER\xff".to_vec());
         let err = present(Err(std::env::VarError::NotUnicode(raw)), "LEARY_STATE_KEYS").unwrap_err();
         assert_eq!(format!("{err:#}"), "LEARY_STATE_KEYS must be valid UTF-8");
+    }
+
+    #[test]
+    fn key_ids_are_unique() {
+        let (k1, k2) = ("11".repeat(32), "22".repeat(32));
+        let kids = |spec: &str| parse_keys(spec).map(|keys| keys.iter().map(|(kid, _)| *kid).collect::<Vec<_>>());
+        assert_eq!(kids(&format!("2:{k2}, 1:{k1}")).unwrap(), [2, 1]);
+        assert_eq!(
+            kids(&format!("1:{k1},1:{k2}")).unwrap_err().to_string(),
+            "LEARY_STATE_KEYS has key id 1 more than once"
+        );
     }
 
     #[test]

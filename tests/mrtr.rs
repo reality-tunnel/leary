@@ -87,6 +87,21 @@ fn complete(r: CallToolResponse) -> CallToolResult {
     c
 }
 
+/// Asserts `r` is exactly the fixed internal-error text for `what`, with a well-formed error id and nothing else.
+fn assert_internal_error(r: &CallToolResult, what: &str) {
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(r.structured_content, None);
+    let [text] = r.content.as_slice() else {
+        panic!("expected one content block, got {:?}", r.content)
+    };
+    let text = text.as_text().unwrap().text.as_str();
+    let id = text
+        .strip_prefix(&format!("{what} (error id "))
+        .and_then(|rest| rest.strip_suffix(")."))
+        .unwrap_or_else(|| panic!("not the fixed text for {what:?}: {text}"));
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "{text}");
+}
+
 #[tokio::test]
 async fn pick_confirm_delete_across_two_round_trips() {
     let server = server();
@@ -142,8 +157,20 @@ async fn pick_confirm_delete_across_two_round_trips() {
     assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
 }
 
+/// Confirms deleting `project` for ada, and returns the token and key of the final round.
+async fn up_to_confirm(client: &RunningService<RoleClient, TestClient>, project: &str) -> (String, String) {
+    let (k, _, s) = pending(client.call_tool_once(call("ada")).await.unwrap());
+    let (k, _, s) = pending(
+        client
+            .call_tool_once(retry("ada", &s, &k, accept(&json!({ "project": project }))))
+            .await
+            .unwrap(),
+    );
+    (k, s)
+}
+
 #[tokio::test]
-async fn typed_failures_and_declines() {
+async fn typed_failures_declines_and_defects() {
     let client = connect(server()).await;
 
     let none = complete(client.call_tool_once(call("grace")).await.unwrap());
@@ -158,6 +185,20 @@ async fn typed_failures_and_declines() {
             .unwrap(),
     );
     assert_eq!(declined.structured_content.unwrap()["error"]["detail"]["step"], "pick");
+
+    // Two runs delete the same project. The second one's host call fails, the tool doesn't handle it, and the
+    // client gets fixed text and an error id, not the VM diagnostic with the host's message in it.
+    let (k1, s1) = up_to_confirm(&client, "gemini").await;
+    let (k2, s2) = up_to_confirm(&client, "gemini").await;
+    let confirm = accept(&json!({ "confirm": true }));
+    complete(
+        client
+            .call_tool_once(retry("ada", &s1, &k1, confirm.clone()))
+            .await
+            .unwrap(),
+    );
+    let defect = complete(client.call_tool_once(retry("ada", &s2, &k2, confirm)).await.unwrap());
+    assert_internal_error(&defect, "The tool failed");
 }
 
 #[tokio::test]
@@ -218,4 +259,37 @@ async fn a_new_build_refuses_old_continuations() {
     assert_eq!(r.is_error, Some(true));
     let text = serde_json::to_string(&r.content).unwrap();
     assert!(text.contains("server was updated"), "{text}");
+}
+
+#[tokio::test]
+async fn a_question_whose_answers_cant_be_checked_is_never_asked() {
+    // Hand-written, bypassing the SDK: the server must not trust the shape of a tool's question (S1). The schema
+    // passes rmcp's checks but doesn't compile (`required` repeats a field), so no answer could ever be validated.
+    let dir = std::env::temp_dir().join(format!("leary-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("bad_question.js"),
+        r#"var __leary_tool = { default: {
+          __describe: () => ({ name: "bad_question", description: "asks a form", inputSchema: { type: "object" } }),
+          __run: (input) => __leary_elicit({ message: "?", requestedSchema: {
+            type: "object", properties: { a: { type: "string" } }, required: ["a", "a"] } }),
+        } };"#,
+    )
+    .unwrap();
+    let registry = leary::tools::Registry::load(&dir, [0; 32]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let registry = registry.unwrap();
+    let client = connect(Server {
+        registry: Arc::new(registry),
+        ..server()
+    })
+    .await;
+
+    let r = complete(
+        client
+            .call_tool_once(CallToolRequestParams::new("bad_question"))
+            .await
+            .unwrap(),
+    );
+    assert_internal_error(&r, "The tool asked an invalid question");
 }

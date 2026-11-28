@@ -31,7 +31,8 @@ pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 /// How a run stopped.
 #[derive(Debug)]
 pub enum Step {
-    /// The tool finished: its value, or its typed failure / defect as a tool error.
+    /// The tool finished: its value, or its typed failure. A defect is an `Err` from the run instead, so its VM
+    /// diagnostic can't reach the client as if it were the tool's own output.
     Done(std::result::Result<Json, ToolError>),
     /// The tool waits on an elicitation. `key` is the call key, stable across resumes.
     NeedsInput {
@@ -43,7 +44,7 @@ pub enum Step {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolError {
-    /// The failure's `_tag` for a typed failure; the VM's diagnostic kind for a defect.
+    /// The typed failure's `_tag`.
     pub tag: String,
     pub message: String,
     /// Everything the typed failure carried.
@@ -179,7 +180,8 @@ where
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || handle.block_on(f()))
         .await
-        .context("tool run panicked")?
+        // Not the `JoinError`: it prints the panic payload, which could quote the VM heap.
+        .map_err(|_| anyhow!("tool run panicked"))?
 }
 
 async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
@@ -199,7 +201,8 @@ async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
             }
             refused = async { match suspending.as_mut() { Some(s) => s.await, None => std::future::pending().await } }, if suspending.is_some() && !suspend_answered => {
                 suspend_answered = true;
-                if let Err(e) = refused.context("suspend panicked")? {
+                // Not the `JoinError`: it prints the panic payload, which could quote the VM heap.
+                if let Err(e) = refused.map_err(|_| anyhow!("suspend panicked"))? {
                     // Dropping `run` interrupts the program and its host calls.
                     bail!("the tool can't pause here: {e}");
                 }
@@ -208,7 +211,7 @@ async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
     };
 
     match outcome {
-        RunOutcome::Done(outcome) => Ok(Step::Done(exit(&outcome))),
+        RunOutcome::Done(outcome) => Ok(Step::Done(exit(&outcome)?)),
         RunOutcome::Suspended(s) => {
             let (key, request) = crate::lock(&round.pending)
                 .take()
@@ -222,29 +225,57 @@ async fn drive(program: Program<'_>, round: &Round) -> Result<Step> {
     }
 }
 
-/// The SDK driver returns `{ _tag: "Success", value }` or `{ _tag: "Failure", error }`; anything else is a defect.
-fn exit(outcome: &Outcome) -> std::result::Result<Json, ToolError> {
-    match outcome.json() {
-        Ok(v) if v.get("_tag").and_then(Json::as_str) == Some("Success") => {
-            Ok(v.get("value").cloned().unwrap_or(Json::Null))
+/// The SDK driver returns `{ _tag: "Success", value }` or `{ _tag: "Failure", error }` with a string `_tag` and
+/// `message`; anything else is a defect, returned as an error that is only logged. A diagnostic's message is
+/// dropped: it is text from the tool or a host failure and may quote the user's answers, which are never logged.
+fn exit(outcome: &Outcome) -> Result<std::result::Result<Json, ToolError>> {
+    let v = match outcome.json() {
+        Ok(v) => v,
+        Err(d) => bail!("{} at {:?}", d.kind.name(), d.location),
+    };
+    match v.get("_tag").and_then(Json::as_str) {
+        Some("Success") => Ok(Ok(v.get("value").cloned().unwrap_or(Json::Null))),
+        Some("Failure") => {
+            let error = v.get("error").cloned().unwrap_or(Json::Null);
+            let (Some(tag), Some(message)) = (
+                error.get("_tag").and_then(Json::as_str),
+                error.get("message").and_then(Json::as_str),
+            ) else {
+                bail!("the tool failed with a value that isn't a tagged error");
+            };
+            Ok(Err(ToolError {
+                tag: tag.to_owned(),
+                message: message.to_owned(),
+                detail: error.clone(),
+            }))
         }
-        Ok(v) if v.get("_tag").and_then(Json::as_str) == Some("Failure") => {
-            let e = v.get("error").cloned().unwrap_or(Json::Null);
-            Err(ToolError {
-                tag: e.get("_tag").and_then(Json::as_str).unwrap_or("Error").to_owned(),
-                message: e.get("message").and_then(Json::as_str).unwrap_or_default().to_owned(),
-                detail: e.clone(),
-            })
-        }
-        Ok(v) => Err(ToolError {
-            tag: "Defect".into(),
-            message: "the tool returned an unexpected value".into(),
-            detail: v,
-        }),
-        Err(d) => Err(ToolError {
-            tag: d.kind.name().to_owned(),
-            message: d.message_lossy(),
-            detail: json!({ "location": d.location }),
-        }),
+        _ => bail!("the tool returned a value that isn't an Exit"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exit_of(code: &str) -> Result<std::result::Result<Json, ToolError>> {
+        #[expect(clippy::disallowed_methods, reason = "a bare VM, only to produce real outcomes")]
+        let rt = Vm::make();
+        exit(&rt.execute(code))
+    }
+
+    #[test]
+    fn only_well_formed_failures_reach_the_client() {
+        let typed = exit_of(r#"return { _tag: "Failure", error: { _tag: "NoProjects", message: "none" } }"#);
+        assert!(matches!(typed, Ok(Err(ToolError { ref tag, .. })) if tag == "NoProjects"));
+
+        let untagged = exit_of(r#"return { _tag: "Failure", error: "the user's answer" }"#).unwrap_err();
+        assert_eq!(
+            untagged.to_string(),
+            "the tool failed with a value that isn't a tagged error"
+        );
+
+        // What `internal_error` logs: the diagnostic's kind, never its message.
+        let thrown = exit_of(r#"throw new Error("the user's answer")"#).unwrap_err();
+        assert_eq!(format!("{thrown:#}"), "ExecutionFailure at None");
     }
 }

@@ -5,22 +5,23 @@
 //! When `__leary_elicit` has no answer yet it parks forever and asks the driver here to suspend the run; the
 //! snapshot becomes the MRTR `requestState`. On resume the same call (same `call.key`) finds its answer and returns.
 //! Completed host calls are never run again: their results are in the snapshot's heap.
-#![expect(
-    clippy::disallowed_types,
-    reason = "this module owns the VM: every Runtime is built here with limits"
-)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use psychoscript::{
-    Clock, HostFunction, HostValue, Json, Limits, Outcome, Program, ProgramOptions, RunOutcome, Runtime,
-};
+use psychoscript::{Clock, HostFunction, HostValue, Json, Limits, Outcome, Program, ProgramOptions, RunOutcome};
 use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::caps::Caps;
+
+/// The tool VM. The type is banned everywhere else (clippy.toml); this alias is its one use.
+#[expect(
+    clippy::disallowed_types,
+    reason = "this module owns the VM: every one is built here with limits"
+)]
+type Vm = psychoscript::Runtime;
 
 /// The largest snapshot a run may save. Tokens carry it, so keep it small.
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
@@ -68,9 +69,9 @@ struct Round {
     parked: Notify,
 }
 
-fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
+fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Vm {
     #[expect(clippy::disallowed_methods, reason = "the tool VM, built with its limits")]
-    let rt = Runtime::make();
+    let rt = Vm::make();
     rt.limits(limits()).globals(move |_run| {
         let r = Arc::clone(&round);
         let elicit = HostFunction::new_async(move |args, call| {
@@ -116,7 +117,7 @@ fn runtime(round: Arc<Round>, caps: Arc<Caps>) -> Runtime {
 /// Runs a tool's `__describe()` and returns its metadata.
 pub fn describe(bundle: &str) -> Result<Json> {
     #[expect(clippy::disallowed_methods, reason = "the describe VM, with its own short limits")]
-    let rt = Runtime::make().limits(Limits {
+    let rt = Vm::make().limits(Limits {
         timeout_ms: Some(2_000),
         ..Limits::default()
     });

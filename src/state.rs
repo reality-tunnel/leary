@@ -9,17 +9,19 @@
 //! Opening checks, in order, before any VM code sees a byte: size cap, format, key id, execution digest (a token from
 //! another build is refused outright: no draining, no replay), AEAD with the caller's binding, expiry, policy epoch.
 //! Single use across replicas is the replay guard's job (`guard.rs`), not this module's.
-#![expect(clippy::disallowed_types, reason = "this module owns continuation crypto")]
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, Generate, Key, KeyInit, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+
+/// The continuation cipher. The type is banned everywhere else (clippy.toml); this alias is its one use.
+#[expect(clippy::disallowed_types, reason = "this module owns continuation crypto")]
+type Cipher = chacha20poly1305::XChaCha20Poly1305;
 
 const PREFIX: &str = "lry1.";
 const DOMAIN: &[u8] = b"leary/request-state/v1\0";
@@ -95,7 +97,7 @@ pub enum OpenError {
 
 pub struct Codec {
     /// The first key seals; all open. Keep a retired key until its tokens have expired (15 minutes).
-    keys: Vec<(u8, XChaCha20Poly1305)>,
+    keys: Vec<(u8, Cipher)>,
     /// Tokens sealed under an older epoch are refused: bump it to revoke every continuation at once.
     pub policy_epoch: u64,
 }
@@ -137,14 +139,14 @@ impl Codec {
                     let (kid, hex_key) = entry.trim().split_once(':').context("key entries are kid:hex")?;
                     let kid: u8 = kid.parse().context("kid must be 0-255")?;
                     let bytes = hex::decode(hex_key).context("key must be hex")?;
-                    let key = Key::<XChaCha20Poly1305>::try_from(bytes.as_slice())
-                        .map_err(|_| anyhow!("key {kid} must be 32 bytes"))?;
-                    Ok((kid, XChaCha20Poly1305::new(&key)))
+                    let key =
+                        Key::<Cipher>::try_from(bytes.as_slice()).map_err(|_| anyhow!("key {kid} must be 32 bytes"))?;
+                    Ok((kid, Cipher::new(&key)))
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
             tracing::warn!("LEARY_STATE_KEYS unset: using a random key, so continuations die with this process");
-            vec![(0, XChaCha20Poly1305::new(&Key::<XChaCha20Poly1305>::generate()))]
+            vec![(0, Cipher::new(&Key::<Cipher>::generate()))]
         };
         if keys.is_empty() {
             bail!("LEARY_STATE_KEYS is empty");
@@ -156,7 +158,7 @@ impl Codec {
     #[must_use]
     pub fn for_tests() -> Self {
         Self {
-            keys: vec![(7, XChaCha20Poly1305::new(&Key::<XChaCha20Poly1305>::generate()))],
+            keys: vec![(7, Cipher::new(&Key::<Cipher>::generate()))],
             policy_epoch: 0,
         }
     }

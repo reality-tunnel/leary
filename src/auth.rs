@@ -1,7 +1,7 @@
 //! Constructs caller identities at the two transport trust boundaries.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -19,6 +19,7 @@ use rmcp::transport::{IntoTransport, Transport};
 use rmcp::{RoleServer, ServiceExt};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::watch;
 use url::Url;
 
 use crate::server::Server;
@@ -236,7 +237,10 @@ impl Jwk {
                 let n = BigNum::from_slice(&jwk_bytes(self.n.as_deref())?)?;
                 let e = BigNum::from_slice(&jwk_bytes(self.e.as_deref())?)?;
                 ensure!(
-                    (2048..=8192).contains(&n.num_bits()) && e.num_bits() <= 32,
+                    (2048..=8192).contains(&n.num_bits())
+                        && n.is_odd()
+                        && (2..=32).contains(&e.num_bits())
+                        && e.is_odd(),
                     "invalid RSA key"
                 );
                 PKey::from_rsa(Rsa::from_public_components(n, e)?)?
@@ -336,6 +340,7 @@ struct KeyCache {
     keys: Keys,
     loaded_at: Instant,
     last_refresh: Option<Instant>,
+    refreshing: Option<watch::Receiver<()>>,
 }
 
 #[derive(Debug)]
@@ -352,6 +357,7 @@ impl<S: KeySource> Auth<S> {
             keys,
             loaded_at: Instant::now(),
             last_refresh: None,
+            refreshing: None,
         });
         Ok(Self { policy, source, cache })
     }
@@ -361,29 +367,56 @@ impl<S: KeySource> Auth<S> {
         &self.source
     }
 
-    async fn key(&self, kid: &str) -> Option<Key> {
-        {
+    #[cfg(test)]
+    pub(crate) fn expire_keys(&self) {
+        crate::lock(&self.cache).loaded_at = Instant::now().checked_sub(MAX_KEY_AGE).unwrap();
+    }
+
+    async fn key(self: &Arc<Self>, kid: &str) -> Option<Key> {
+        let mut refreshing = {
             let mut cache = crate::lock(&self.cache);
             if cache.loaded_at.elapsed() < MAX_KEY_AGE
                 && let Some(key) = cache.keys.get(kid)
             {
                 return Some(key.clone());
             }
-            if cache.last_refresh.is_some_and(|last| last.elapsed() < REFRESH_INTERVAL) {
-                return None;
+            if let Some(receiver) = &cache.refreshing {
+                receiver.clone()
+            } else {
+                if cache.last_refresh.is_some_and(|last| last.elapsed() < REFRESH_INTERVAL) {
+                    return None;
+                }
+                let (done, receiver) = watch::channel(());
+                cache.refreshing = Some(receiver.clone());
+                cache.last_refresh = Some(Instant::now());
+                let auth = Arc::clone(self);
+                tokio::spawn(async move {
+                    auth.refresh().await;
+                    drop(done);
+                });
+                receiver
             }
-            // Claim the refresh before I/O so concurrent unknown kids share one rate limit.
-            cache.last_refresh = Some(Instant::now());
-        }
-        let keys = parse_keys(&self.source.fetch().await.ok()?).ok()?;
-        let key = keys.get(kid).cloned();
-        let mut cache = crate::lock(&self.cache);
-        cache.keys = keys;
-        cache.loaded_at = Instant::now();
-        key
+        };
+        // The refresh runs through its own deadline even if the initiating client disconnects.
+        // The sender closes once the cache has been updated or the fetch fails.
+        let _closed = refreshing.changed().await;
+        let cache = crate::lock(&self.cache);
+        (cache.loaded_at.elapsed() < MAX_KEY_AGE)
+            .then(|| cache.keys.get(kid).cloned())
+            .flatten()
     }
 
-    pub(crate) async fn authenticate(&self, authorization: &str) -> Result<Principal, AuthError> {
+    async fn refresh(&self) {
+        let keys = self.source.fetch().await.ok().and_then(|bytes| parse_keys(&bytes).ok());
+        let mut cache = crate::lock(&self.cache);
+        if let Some(keys) = keys {
+            cache.keys = keys;
+            cache.loaded_at = Instant::now();
+        }
+        cache.refreshing = None;
+    }
+
+    pub(crate) async fn authenticate(self: &Arc<Self>, authorization: &str) -> Result<Principal, AuthError> {
         let (scheme, token) = authorization.split_once(' ').ok_or(AuthError::Invalid)?;
         let token = token.trim_start_matches(' ');
         if !scheme.eq_ignore_ascii_case("Bearer") || token.len() > MAX_BEARER_BYTES {

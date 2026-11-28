@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::auth::Principal;
 use crate::caps::Caps;
 use crate::guard::{Claim, ReplayGuard};
+use crate::http::Admission;
 use crate::sandbox::{self, Step};
 use crate::state::{Binding, CONTINUATION_TTL, Codec, Header, OpenError, now_ms};
 use crate::tools::{Registry, ToolEntry};
@@ -257,6 +258,17 @@ impl Server {
     }
 }
 
+// Dropping rmcp's request future must not release admission for an already-started round.
+fn admitted_round<T: Send + 'static>(
+    admission: Admission,
+    round: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(async move {
+        let _admission = admission;
+        round.await
+    })
+}
+
 impl ServerHandler for Server {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
@@ -288,6 +300,30 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let principal = principal(&context)?;
+        let admission = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<Admission>());
+        if principal.oauth_fields().is_some() {
+            let admission = admission.ok_or_else(|| ErrorData::internal_error("missing request admission", None))?;
+            let server = self.clone();
+            let principal = principal.clone();
+            return admitted_round(Arc::clone(admission), async move {
+                server.run_tool(request, &principal).await
+            })
+            .await
+            .map_err(|_| ErrorData::internal_error("tool round failed", None))?;
+        }
+        self.run_tool(request, principal).await
+    }
+}
+
+impl Server {
+    async fn run_tool(
+        &self,
+        request: CallToolRequestParams,
+        principal: &Principal,
+    ) -> Result<CallToolResponse, ErrorData> {
         let Some(tool) = self.registry.tools.get(request.name.as_ref()) else {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool {:?}", request.name),
@@ -302,5 +338,32 @@ impl ServerHandler for Server {
                     .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::{Semaphore, oneshot};
+
+    #[tokio::test]
+    async fn dropping_the_caller_keeps_admission_until_round_completion() {
+        let requests = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&requests).try_acquire_owned().unwrap();
+        let (started, running) = oneshot::channel();
+        let (release, finish) = oneshot::channel();
+        let caller = admitted_round(Arc::new(permit), async move {
+            started.send(()).unwrap();
+            finish.await.unwrap();
+        });
+        running.await.unwrap();
+        drop(caller);
+
+        assert!(matches!(
+            Arc::clone(&requests).try_acquire_owned(),
+            Err(tokio::sync::TryAcquireError::NoPermits)
+        ));
+        release.send(()).unwrap();
+        assert!(requests.acquire().await.is_ok());
     }
 }

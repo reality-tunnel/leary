@@ -18,7 +18,7 @@ use rmcp::transport::streamable_http_server::session::never::NeverSessionManager
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::json;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::{Position, Url};
 
 use crate::auth::{Auth, AuthError, KeySource, Policy, valid_scope};
@@ -31,6 +31,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUESTS: usize = 32;
+
+pub(crate) type Admission = Arc<OwnedSemaphorePermit>;
 
 type HttpResponse = Response<BoxBody<Bytes, Infallible>>;
 
@@ -164,14 +166,14 @@ fn exact_origin(value: &str) -> Result<String> {
 }
 
 pub(crate) struct Http<S> {
-    auth: Auth<S>,
+    auth: Arc<Auth<S>>,
     mcp: StreamableHttpService<Server, NeverSessionManager>,
     resource_path: String,
     metadata_path: String,
     metadata: Bytes,
     challenge: HeaderValue,
     scope_challenge: HeaderValue,
-    requests: Semaphore,
+    requests: Arc<Semaphore>,
 }
 
 impl<S: KeySource> Http<S> {
@@ -216,23 +218,24 @@ impl<S: KeySource> Http<S> {
         );
         let auth = Auth::new(config.policy.clone(), source).await?;
         Ok(Self {
-            auth,
+            auth: Arc::new(auth),
             mcp,
             resource_path,
             metadata_path,
             metadata: metadata.into(),
             challenge: challenge.parse()?,
             scope_challenge: scope_challenge.parse()?,
-            requests: Semaphore::new(MAX_REQUESTS),
+            requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
         })
     }
 
-    async fn handle<B>(&self, request: Request<B>) -> HttpResponse
+    async fn handle<B>(&self, mut request: Request<B>) -> HttpResponse
     where
         B: Body + Send + 'static,
         B::Error: std::fmt::Display,
     {
-        let mut response = if let Ok(_permit) = self.requests.try_acquire() {
+        let mut response = if let Ok(permit) = Arc::clone(&self.requests).try_acquire_owned() {
+            request.extensions_mut().insert(Arc::new(permit));
             tokio::time::timeout(REQUEST_TIMEOUT, self.dispatch(request))
                 .await
                 .unwrap_or_else(|_| response(StatusCode::GATEWAY_TIMEOUT, "Request timed out"))

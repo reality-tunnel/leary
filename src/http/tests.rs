@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use openssl::ec::{EcGroup, EcKey, PointConversionForm};
@@ -11,6 +12,7 @@ use openssl::rsa::Rsa;
 use openssl::sign::Signer;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::state::{Codec, now_ms};
@@ -42,12 +44,24 @@ fn tools_dir() -> &'static Path {
 struct InjectedKeys {
     jwks: Vec<u8>,
     fetches: AtomicUsize,
+    gate: Option<RefreshGate>,
+}
+
+#[derive(Debug, Default)]
+struct RefreshGate {
+    started: Notify,
+    release: Notify,
 }
 
 impl KeySource for InjectedKeys {
-    fn fetch(&self) -> impl Future<Output = Result<Vec<u8>>> {
-        self.fetches.fetch_add(1, Ordering::Relaxed);
-        std::future::ready(Ok(self.jwks.clone()))
+    async fn fetch(&self) -> Result<Vec<u8>> {
+        if self.fetches.fetch_add(1, Ordering::Relaxed) > 0
+            && let Some(gate) = &self.gate
+        {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+        Ok(self.jwks.clone())
     }
 }
 
@@ -159,6 +173,7 @@ async fn setup(keys: &[&SigningKey]) -> Http<InjectedKeys> {
     let source = InjectedKeys {
         jwks: serde_json::to_vec(&json!({ "keys": keys.iter().map(|key| &key.jwk).collect::<Vec<_>>() })).unwrap(),
         fetches: AtomicUsize::new(0),
+        gate: None,
     };
     Http::new(
         &config,
@@ -337,6 +352,56 @@ async fn unknown_kids_share_one_refresh_per_minute() {
 }
 
 #[tokio::test]
+async fn concurrent_callers_share_key_refresh_after_expiry() {
+    let key = SigningKey::ed25519();
+    let (config, _) = Config::load(env).unwrap();
+    let source = InjectedKeys {
+        jwks: serde_json::to_vec(&json!({"keys": [key.jwk]})).unwrap(),
+        fetches: AtomicUsize::new(0),
+        gate: Some(RefreshGate::default()),
+    };
+    let auth = Arc::new(Auth::new(config.policy, source).await.unwrap());
+    let barrier = auth.source().gate.as_ref().unwrap();
+    auth.expire_keys();
+
+    let token = format!("Bearer {}", key.token(&claims("demo", "ada")));
+    let mut first = std::pin::pin!(auth.authenticate(&token));
+    let mut second = std::pin::pin!(auth.authenticate(&token));
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    barrier.started.notified().await;
+    barrier.release.notify_one();
+
+    let (first, second) = tokio::join!(first, second);
+    assert!(first.is_ok());
+    assert!(second.is_ok());
+    assert_eq!(auth.source().fetches.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn initial_jwks_rejects_invalid_rsa_exponents() {
+    let key = SigningKey::rsa();
+    let (config, _) = Config::load(env).unwrap();
+    for invalid in ["AA", "AQ", "Ag"] {
+        let mut jwk = key.jwk.clone();
+        jwk["e"] = json!(invalid);
+        let source = InjectedKeys {
+            jwks: serde_json::to_vec(&json!({"keys": [jwk]})).unwrap(),
+            fetches: AtomicUsize::new(0),
+            gate: None,
+        };
+        assert_eq!(
+            Auth::new(config.policy.clone(), source).await.unwrap_err().to_string(),
+            "invalid initial JWKS"
+        );
+    }
+}
+
+#[tokio::test]
 async fn metadata_and_http_limits() {
     let key = SigningKey::ed25519();
     let http = setup(&[&key]).await;
@@ -421,26 +486,35 @@ async fn mrtr_binds_every_round_to_the_verified_caller() {
     assert!(forbidden["result"].get("inputRequests").is_none());
 
     let caps = Arc::new(crate::caps::Caps::demo());
-    let principal = http.auth.authenticate(&format!("Bearer {other_owner}")).await.unwrap();
     let direct_delete = r#"
         const __leary_tool = {default: {__run: async () => ({
             _tag: "Success", value: await __leary_call("projects.delete", ["ada", "gemini"])
         })}};
     "#;
-    let step = crate::sandbox::start(
-        direct_delete.into(),
-        Value::Null,
-        "direct-delete".into(),
-        Arc::clone(&caps),
-        principal,
-    )
-    .await
-    .unwrap();
-    let crate::sandbox::Step::Done(Err(error)) = step else {
-        panic!("capability accepted another owner's delete");
+    let mut run_direct_delete = Vec::new();
+    for caller in [&token, &other_owner] {
+        let principal = http.auth.authenticate(&format!("Bearer {caller}")).await.unwrap();
+        run_direct_delete.push(
+            crate::sandbox::start(
+                direct_delete.into(),
+                Value::Null,
+                "direct-delete".into(),
+                Arc::clone(&caps),
+                principal,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert!(matches!(
+        run_direct_delete.first(),
+        Some(crate::sandbox::Step::Done(Ok(_)))
+    ));
+    let Some(crate::sandbox::Step::Done(Err(error))) = run_direct_delete.get(1) else {
+        panic!("capability returned a cached delete to another owner");
     };
     assert!(error.message.contains("project access denied"));
-    assert_eq!(caps.projects_of("ada"), ["apollo", "gemini", "mercury"]);
+    assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
 
     let local = crate::server_with_binding(
         tools_dir(),

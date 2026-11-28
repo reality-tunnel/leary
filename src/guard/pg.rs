@@ -133,8 +133,8 @@ impl PgGuard {
         // A slow cleanup must never take a connection from a waiting claim.
         let cleanup_pool = build_pool(1)?;
 
-        let mut conn = connection(&pool).await?;
-        with_query_timeout(async {
+        let conn = connection(&pool).await?;
+        with_query_timeout(conn, CLIENT_TIMEOUT, async |conn| {
             let tx = conn.transaction().await?;
             tx.batch_execute(SCHEMA).await?;
             tx.commit().await.map_err(GuardError::from)
@@ -230,7 +230,7 @@ impl PgGuard {
     async fn finish_attempt(&self, ticket: &Ticket, sealed: Option<&[u8]>) -> Result<(), GuardError> {
         let key = &ticket.key;
         let conn = connection(&self.pool).await?;
-        let updated = with_query_timeout(async {
+        let updated = with_query_timeout(conn, CLIENT_TIMEOUT, async |conn| {
             Ok(conn
                 .execute(
                     FINISH,
@@ -261,7 +261,10 @@ impl PgGuard {
             let result = async {
                 let grace = i64::try_from(CLEANUP_GRACE_MS).map_err(|_| GuardError::Unavailable)?;
                 let conn = connection(&pool).await?;
-                with_query_timeout(async { Ok(conn.execute(CLEANUP, &[&grace]).await?) }).await
+                with_query_timeout(conn, CLIENT_TIMEOUT, async |conn| {
+                    Ok(conn.execute(CLEANUP, &[&grace]).await?)
+                })
+                .await
             }
             .await;
             if let Err(error) = result {
@@ -323,10 +326,18 @@ async fn connection(pool: &Pool) -> Result<Object, GuardError> {
         })
 }
 
-async fn with_query_timeout<T>(query: impl Future<Output = Result<T, GuardError>>) -> Result<T, GuardError> {
-    tokio::time::timeout(CLIENT_TIMEOUT, query)
-        .await
-        .map_err(|_| GuardError::Unavailable)?
+async fn with_query_timeout<T>(
+    mut conn: Object,
+    budget: Duration,
+    query: impl AsyncFnOnce(&mut Object) -> Result<T, GuardError>,
+) -> Result<T, GuardError> {
+    if let Ok(result) = tokio::time::timeout(budget, query(&mut conn)).await {
+        return result;
+    }
+    // The driver may still be waiting for the outstanding query. Abort it instead of recycling the socket.
+    drop(Object::take(conn));
+    tracing::warn!("replay database query timed out");
+    Err(GuardError::Unavailable)
 }
 
 impl ReplayGuard for PgGuard {
@@ -338,7 +349,11 @@ impl ReplayGuard for PgGuard {
     ) -> BoxFuture<'a, Result<Claim, GuardError>> {
         Box::pin(async move {
             let conn = connection(&self.pool).await?;
-            let result = with_query_timeout(self.claim_round(&conn, key, answer_digest, expires_at_ms, now_ms())).await;
+            let result = with_query_timeout(conn, CLIENT_TIMEOUT, async |conn| {
+                self.claim_round(conn, key, answer_digest, expires_at_ms, now_ms())
+                    .await
+            })
+            .await;
             self.schedule_cleanup();
             result
         })
@@ -353,6 +368,23 @@ impl ReplayGuard for PgGuard {
 mod tests {
     use super::*;
     use crate::guard::tests::TestDatabase;
+
+    #[tokio::test]
+    async fn client_query_timeout_discards_connection() {
+        let Some(db) = TestDatabase::new().await else { return };
+        let guard = db.guard(Arc::new(Codec::for_tests())).await;
+        guard.pool.resize(1);
+        let conn = connection(&guard.pool).await.unwrap();
+        let id = Object::id(&conn);
+        let result = with_query_timeout(conn, Duration::ZERO, async |_| {
+            std::future::pending::<Result<(), GuardError>>().await
+        })
+        .await;
+        assert_eq!(result, Err(GuardError::Unavailable));
+        let next = connection(&guard.pool).await.unwrap();
+        assert_ne!(Object::id(&next), id);
+        db.cleanup().await;
+    }
 
     #[tokio::test]
     async fn postgres_rejects_clock_skew_before_inserting() {

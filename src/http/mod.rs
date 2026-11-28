@@ -122,16 +122,19 @@ fn https_url(value: &str, name: &str) -> Result<Url> {
 }
 
 fn exact_origin(value: &str) -> Result<String> {
-    let url = Url::parse(value).context("LEARY_ALLOWED_ORIGINS must contain comma-separated origins")?;
+    let (scheme, authority) = value
+        .split_once("://")
+        .context("LEARY_ALLOWED_ORIGINS must contain HTTP(S) origins")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    // Check the supplied spelling before URL normalization can discard path segments.
     ensure!(
-        matches!(url.scheme(), "https" | "http")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none(),
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            && !authority.contains(['/', '\\', '@', '?', '#'])
+            && !authority.ends_with(':')
+            && !authority.chars().any(|c| c.is_whitespace() || c.is_control()),
         "LEARY_ALLOWED_ORIGINS must contain HTTP(S) origins"
     );
+    let url = Url::parse(value).context("LEARY_ALLOWED_ORIGINS must contain comma-separated origins")?;
     let host = &url[Position::BeforeHost..Position::AfterHost];
     let port = url.port_or_known_default().context("origin requires a port")?;
     Ok(format!("{}://{host}:{port}", url.scheme()))

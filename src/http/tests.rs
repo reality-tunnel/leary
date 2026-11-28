@@ -308,6 +308,21 @@ async fn validates_bearer_signature_claims_and_scope() {
         &singleton_audience,
     );
     drop(checked(&http, post(Some(&media_type), &list_message()), StatusCode::OK).await);
+    let subject_tenant = setup_with_env(&[&ed], |name| {
+        if name == "LEARY_TENANT_CLAIM" {
+            Ok(Some("sub".to_owned()))
+        } else {
+            Ok(env(name))
+        }
+    })
+    .await;
+    let token = ed.token(&claims("ignored", "demo"));
+    let principal = subject_tenant
+        .auth
+        .authenticate(&format!("Bearer {token}"))
+        .await
+        .unwrap();
+    assert_eq!(principal.oauth_fields(), Some((ISSUER, "demo", "demo")));
 
     unauthorized(&http, None).await;
     unauthorized(&http, Some("garbage")).await;
@@ -601,6 +616,7 @@ fn validates_startup_configuration() {
     for (name, invalid) in [
         ("LEARY_ALLOWED_ORIGINS", "https://client.example,"),
         ("LEARY_ALLOWED_ORIGINS", "https://client.example/path"),
+        ("LEARY_ALLOWED_ORIGINS", "https://client.example/app/.."),
         ("LEARY_TENANT_CLAIM", "tenant name"),
     ] {
         let Err(error) = Config::load(|key| {

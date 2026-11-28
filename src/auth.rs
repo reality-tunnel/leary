@@ -179,6 +179,19 @@ struct Claims {
     extra: HashMap<String, Value>,
 }
 
+impl Claims {
+    fn string_claim(&self, name: &str) -> Option<&str> {
+        match name {
+            "iss" => Some(&self.iss),
+            "sub" => Some(&self.sub),
+            "jti" => Some(&self.jti),
+            "client_id" => Some(&self.client_id),
+            "scope" => self.scope.as_deref(),
+            name => self.extra.get(name).and_then(Value::as_str),
+        }
+    }
+}
+
 fn numeric_date<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     u64::deserialize(deserializer).map(Some)
 }
@@ -492,11 +505,10 @@ impl<S: KeySource> Auth<S> {
             return Err(AuthError::Invalid);
         }
         let tenant = claims
-            .extra
-            .get(&self.policy.tenant_claim)
-            .and_then(Value::as_str)
+            .string_claim(&self.policy.tenant_claim)
             .filter(|tenant| valid_id(tenant))
-            .ok_or(AuthError::Invalid)?;
+            .ok_or(AuthError::Invalid)?
+            .to_owned();
         let mut scopes = HashSet::new();
         if let Some(scope) = claims.scope.as_deref().filter(|scope| !scope.is_empty()) {
             for scope in scope.split(' ') {
@@ -511,7 +523,7 @@ impl<S: KeySource> Auth<S> {
         }
         Ok(Principal(Identity::Oauth {
             iss: claims.iss,
-            tenant: tenant.to_owned(),
+            tenant,
             sub: claims.sub,
         }))
     }

@@ -110,7 +110,7 @@ export const Effect = {
     self: Effect<A, E>,
     tag: K,
     f: (error: Extract<E, { readonly _tag: K }>) => Effect<A1, E1>,
-  ): Effect<A | A1, Exclude<E, { readonly _tag: K }> | E1> {
+  ): Effect<A | A1, Uncaught<E, K> | E1> {
     return new CatchOp(self, tag, f as (error: unknown) => Effect<unknown, unknown>)
   },
 }
@@ -119,6 +119,8 @@ export const Effect = {
 export type Either<R, L> = { readonly _tag: "Right"; readonly right: R } | { readonly _tag: "Left"; readonly left: L }
 
 type TagOf<E> = E extends { readonly _tag: infer T extends string } ? T : never
+/** What `catchTag` leaves. Distributes over `K`: with a union tag only one is caught at run time, so each may escape. */
+type Uncaught<E, K> = K extends unknown ? Exclude<E, { readonly _tag: K }> : never
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Typed errors

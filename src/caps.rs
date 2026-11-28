@@ -269,8 +269,11 @@ impl Caps {
             return Ok(done.clone());
         }
         let reply = (entry.invoke)(self, args)?;
-        crate::lock(&self.effects).insert(key.to_owned(), reply.clone());
-        Ok(reply)
+        // A concurrent call with the same key (the replay guard prevents one) can't replace the first reply.
+        Ok(crate::lock(&self.effects)
+            .entry(key.to_owned())
+            .or_insert(reply)
+            .clone())
     }
 
     pub fn projects_of(&self, owner: &str) -> Vec<String> {
@@ -350,14 +353,21 @@ mod tests {
             "_tag": "Failure",
             "error": { "_tag": "InvalidArgument", "message": "expected (owner: string, name: string)" },
         });
-        for args in [
+        for (i, args) in [
             json!(["ada"]),
             json!(["ada", "gemini", "extra"]),
             json!(["ada", 7]),
             json!({ "owner": "ada", "name": "gemini" }),
             json!(null),
-        ] {
-            assert_eq!(caps.dispatch("projects.delete", args, "k"), Ok(invalid.clone()));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A distinct key each, so no reply comes from the idempotency cache.
+            assert_eq!(
+                caps.dispatch("projects.delete", args, &i.to_string()),
+                Ok(invalid.clone())
+            );
         }
         assert_eq!(caps.projects_of("ada"), ["apollo", "gemini", "mercury"]);
         assert_eq!(

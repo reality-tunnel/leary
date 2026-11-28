@@ -137,6 +137,11 @@ function lintTool(sf: ts.SourceFile, report: Report): void {
       const spec = node.moduleSpecifier.text
       const target = resolve(dirname(sf.fileName), spec)
       const insideTools = (spec.startsWith("./") || spec.startsWith("../")) && target.startsWith(toolsDir + sep)
+      // A namespace (`import * as sdk`, `export *`) would reach `Host` by a string key, past the check above.
+      const whole = ts.isImportDeclaration(node)
+        ? node.importClause?.namedBindings !== undefined && ts.isNamespaceImport(node.importClause.namedBindings)
+        : node.exportClause === undefined || ts.isNamespaceExport(node.exportClause)
+      if (spec === "@learyhq/sdk" && whole) report(node, "import the SDK by name, not as a namespace")
       if (spec !== "@learyhq/sdk" && !insideTools) {
         report(node, `"${spec}": tools may import only @learyhq/sdk and files under tools/ (which the tool lint covers)`)
       }

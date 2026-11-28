@@ -13,7 +13,8 @@ fmt-check:
 lint:
     cargo clippy --all-targets --locked -- -D warnings
     @# Clippy's type bans don't see through aliases; the owning modules' aliases must stay private.
-    @! grep -rEn 'pub(\([^)]*\))?[[:space:]]+type[[:space:]]+(Vm|Cipher)\b' src || (echo "the Vm/Cipher aliases must stay private" && false)
+    @# grep exits 1 for "no match"; 0 (found) and 2 (couldn't read) both fail.
+    @grep -rEn 'pub(\([^)]*\))?[[:space:]]+type[[:space:]]+(Vm|Cipher)\b' src; [ $? -eq 1 ] || { echo "the Vm/Cipher aliases must stay private"; exit 1; }
 
 deny:
     cargo deny --locked check

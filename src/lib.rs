@@ -10,6 +10,9 @@ pub mod server;
 pub mod state;
 pub mod tools;
 
+#[cfg(test)]
+mod mrtr_tests;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -36,7 +39,11 @@ fn server_with_binding(tools_dir: &Path, codec: state::Codec, audience: Arc<str>
 /// Starts the authenticated Streamable HTTP transport with startup configuration.
 pub async fn serve_http(tools_dir: &Path) -> Result<()> {
     #[expect(clippy::disallowed_methods, reason = "HTTP configuration is read only at startup")]
-    let (config, keys) = http::Config::load(|name| std::env::var(name).ok())?;
+    let (config, keys) = http::Config::load(|name| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be valid UTF-8"),
+    })?;
     let codec = state::Codec::from_required_keys(keys)?;
     let source = auth::RemoteKeys::new(config.jwks_uri.clone())?;
     http::Http::new(&config, codec, tools_dir, source)

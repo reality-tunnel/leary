@@ -64,13 +64,13 @@ has no `Symbol.for`, timers or `DataView`.
 
 | Variable | Value |
 |---|---|
-| `LEARY_RESOURCE_URL` | The canonical HTTPS URL of the MCP endpoint, for example `https://leary.example/mcp`. Use the exact URL as the access token audience. For an endpoint at the root, include the trailing slash. |
+| `LEARY_RESOURCE_URL` | The canonical HTTPS URL of the MCP endpoint, for example `https://leary.example/mcp`. Use the exact URL as the access token's sole audience. For an endpoint at the root, include the trailing slash. |
 | `LEARY_OAUTH_ISSUER` | The exact HTTPS `iss` value from the OAuth authorization server. |
-| `LEARY_JWKS_URI` | A pinned HTTPS JWKS endpoint. Leary loads signing keys at startup and refreshes the set at most once per minute. Known-key requests start an early refresh after four minutes. Cached keys expire after five minutes without a successful refresh. |
+| `LEARY_JWKS_URI` | A pinned HTTPS JWKS endpoint. Leary loads signing keys at startup and refreshes the set at most once per minute. Known-key requests start an early refresh after four minutes. Cached keys expire after one hour without a successful refresh. |
 | `LEARY_TENANT_CLAIM` | The name of an issuer-controlled immutable string claim for the caller's tenant, for example `tenant`. |
 | `LEARY_REQUIRED_SCOPES` | Space-separated scopes. Every scope is required. |
 | `LEARY_HTTP_BIND` | Private HTTP listener socket address, for example `127.0.0.1:8080`. |
-| `LEARY_ALLOWED_ORIGINS` | Comma-separated HTTP(S) browser origins, matched by scheme, host and port. Requests without an Origin are accepted. |
+| `LEARY_ALLOWED_ORIGINS` | Optional comma-separated HTTP(S) browser origins, matched by scheme, host and port. If unset or empty, every request with an Origin header is rejected. Requests without an Origin are accepted. |
 | `LEARY_STATE_KEYS` | Continuation encryption keys in the format above. HTTP requires explicit keys and uses `LEARY_RESOURCE_URL` for continuation binding. |
 
 Terminate TLS at a trusted ingress and restrict the plaintext listener to that ingress. Preserve the public

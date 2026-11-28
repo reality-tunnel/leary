@@ -30,7 +30,7 @@ const MAX_BEARER_BYTES: usize = 8 * 1024;
 const MAX_JWKS_BYTES: usize = 64 * 1024;
 const JWKS_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_mins(1);
-const MAX_KEY_AGE: Duration = Duration::from_mins(5);
+const MAX_KEY_AGE: Duration = Duration::from_hours(1);
 const SOFT_KEY_AGE: Duration = Duration::from_mins(4);
 const LEEWAY_SECS: u64 = 60;
 
@@ -82,8 +82,25 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for LocalTransport<T> {
     }
 }
 
-/// Serves a trusted local transport with the stdio caller identity.
-pub async fn serve_stdio<T, E, A>(server: Server, transport: T) -> Result<()>
+/// Serves the process's standard input and output with the local caller identity.
+///
+/// Arbitrary transports cannot acquire that identity through this entry point.
+///
+/// ```compile_fail
+/// fn use_duplex(server: leary::server::Server, stream: tokio::io::DuplexStream) {
+///     drop(leary::auth::serve_stdio(server, stream));
+/// }
+/// ```
+pub async fn serve_stdio(server: Server) -> Result<()> {
+    serve_local(server, rmcp::transport::stdio()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_test_stdio(server: Server, stream: tokio::io::DuplexStream) -> Result<()> {
+    serve_local(server, stream).await
+}
+
+async fn serve_local<T, E, A>(server: Server, transport: T) -> Result<()>
 where
     T: IntoTransport<RoleServer, E, A>,
     E: std::error::Error + Send + Sync + 'static,
@@ -137,10 +154,10 @@ enum Audience {
 }
 
 impl Audience {
-    fn contains(&self, resource: &str) -> bool {
+    fn matches(&self, resource: &str) -> bool {
         match self {
             Self::One(audience) => audience == resource,
-            Self::Many(audiences) => audiences.iter().any(|audience| audience == resource),
+            Self::Many(audiences) => audiences.as_slice() == [resource],
         }
     }
 }
@@ -375,8 +392,13 @@ impl<S: KeySource> Auth<S> {
     }
 
     #[cfg(test)]
-    pub(crate) fn expire_keys(&self) {
-        crate::lock(&self.cache).loaded_at = Instant::now().checked_sub(MAX_KEY_AGE).unwrap();
+    pub(crate) fn age_keys(&self, age: Duration) {
+        crate::lock(&self.cache).loaded_at = Instant::now().checked_sub(age).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_refresh(&self) {
+        crate::lock(&self.cache).last_refresh = Instant::now().checked_sub(REFRESH_INTERVAL);
     }
 
     async fn key(self: &Arc<Self>, kid: &str) -> Option<Key> {
@@ -403,7 +425,10 @@ impl<S: KeySource> Auth<S> {
     }
 
     fn refresh_if_due(self: &Arc<Self>, cache: &mut KeyCache) {
-        if cache.refreshing.is_some() || cache.last_refresh.is_some_and(|last| last.elapsed() < REFRESH_INTERVAL) {
+        // The sender also closes if the spawned task unwinds before updating the cache.
+        if cache.refreshing.as_ref().is_some_and(|done| done.has_changed().is_ok())
+            || cache.last_refresh.is_some_and(|last| last.elapsed() < REFRESH_INTERVAL)
+        {
             return;
         }
         let (done, receiver) = watch::channel(());
@@ -417,13 +442,17 @@ impl<S: KeySource> Auth<S> {
     }
 
     async fn refresh(&self) {
-        let keys = self.source.fetch().await.ok().and_then(|bytes| parse_keys(&bytes).ok());
+        let Ok(bytes) = self.source.fetch().await else {
+            tracing::warn!("JWKS refresh fetch failed");
+            return;
+        };
+        let Ok(keys) = parse_keys(&bytes) else {
+            tracing::warn!("JWKS refresh parse failed");
+            return;
+        };
         let mut cache = crate::lock(&self.cache);
-        if let Some(keys) = keys {
-            cache.keys = keys;
-            cache.loaded_at = Instant::now();
-        }
-        cache.refreshing = None;
+        cache.keys = keys;
+        cache.loaded_at = Instant::now();
     }
 
     pub(crate) async fn authenticate(self: &Arc<Self>, authorization: &str) -> Result<Principal, AuthError> {
@@ -453,7 +482,7 @@ impl<S: KeySource> Auth<S> {
         let claims: Claims = decode_json(payload)?;
         let now = now_ms() / 1000;
         if claims.iss != self.policy.issuer
-            || !claims.aud.contains(self.policy.resource.as_str())
+            || !claims.aud.matches(self.policy.resource.as_str())
             || now >= claims.exp.saturating_add(LEEWAY_SECS)
             || claims.nbf.is_some_and(|nbf| nbf > now.saturating_add(LEEWAY_SECS))
             || !valid_id(&claims.sub)

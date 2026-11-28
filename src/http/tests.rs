@@ -1,4 +1,6 @@
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
@@ -51,6 +53,30 @@ struct InjectedKeys {
 struct RefreshGate {
     started: Notify,
     release: Notify,
+    next: Mutex<RefreshOutcome>,
+}
+
+#[derive(Debug, Default)]
+enum RefreshOutcome {
+    #[default]
+    Keys,
+    Panic,
+    FetchFailure,
+    ParseFailure,
+}
+
+#[derive(Debug, Default)]
+struct LogBytes(Mutex<Vec<u8>>);
+
+impl Write for &LogBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        crate::lock(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl KeySource for InjectedKeys {
@@ -60,6 +86,12 @@ impl KeySource for InjectedKeys {
         {
             gate.started.notify_one();
             gate.release.notified().await;
+            match std::mem::take(&mut *crate::lock(&gate.next)) {
+                RefreshOutcome::Keys => {}
+                RefreshOutcome::Panic => panic!("simulated refresh panic"),
+                RefreshOutcome::FetchFailure => anyhow::bail!("test-only fetch detail"),
+                RefreshOutcome::ParseFailure => return Ok(b"test-only invalid response body".to_vec()),
+            }
         }
         Ok(self.jwks.clone())
     }
@@ -162,14 +194,18 @@ fn signing_input(header: &Value, claims: &Value) -> String {
 fn claims(tenant: &str, sub: &str) -> Value {
     let now = now_ms() / 1000;
     json!({
-        "iss": ISSUER, "aud": ["https://other.example/mcp", RESOURCE],
+        "iss": ISSUER, "aud": RESOURCE,
         "exp": now + 600, "iat": now, "jti": "access-1", "client_id": "test-client",
         "tenant": tenant, "sub": sub, "scope": "mcp:tools mcp:read",
     })
 }
 
 async fn setup(keys: &[&SigningKey]) -> Http<InjectedKeys> {
-    let (config, keys_spec) = Config::load(env).unwrap();
+    setup_with_env(keys, |name| Ok(env(name))).await
+}
+
+async fn setup_with_env(keys: &[&SigningKey], get: impl Fn(&str) -> Result<Option<String>>) -> Http<InjectedKeys> {
+    let (config, keys_spec) = Config::load(get).unwrap();
     let source = InjectedKeys {
         jwks: serde_json::to_vec(&json!({ "keys": keys.iter().map(|key| &key.jwk).collect::<Vec<_>>() })).unwrap(),
         fetches: AtomicUsize::new(0),
@@ -243,9 +279,11 @@ async fn body(response: HttpResponse) -> Bytes {
 
 async fn unauthorized(http: &Http<InjectedKeys>, token: Option<&str>) {
     let response = checked(http, post(token, &list_message()), StatusCode::UNAUTHORIZED).await;
+    let expected = "Bearer resource_metadata=\"https://leary.example/.well-known/oauth-protected-resource/mcp\"";
+    let suffix = token.map_or("", |_| ", error=\"invalid_token\"");
     assert_eq!(
         response.headers().get(WWW_AUTHENTICATE).unwrap(),
-        "Bearer resource_metadata=\"https://leary.example/.well-known/oauth-protected-resource/mcp\""
+        format!("{expected}{suffix}").as_str()
     );
     assert_eq!(body(response).await, "Unauthorized");
 }
@@ -263,9 +301,11 @@ async fn validates_bearer_signature_claims_and_scope() {
         let json: Value = decode_response(&body(response).await);
         assert_eq!(json["result"]["tools"][0]["name"], "delete_project");
     }
+    let mut singleton_audience = claims("demo", "ada");
+    singleton_audience["aud"] = json!([RESOURCE]);
     let media_type = ed.sign(
         &json!({ "alg": "EdDSA", "kid": "ed", "typ": "at+JWT" }),
-        &claims("demo", "ada"),
+        &singleton_audience,
     );
     drop(checked(&http, post(Some(&media_type), &list_message()), StatusCode::OK).await);
 
@@ -277,6 +317,7 @@ async fn validates_bearer_signature_claims_and_scope() {
     for (claim, invalid) in [
         ("iss", json!("https://another-issuer.example")),
         ("aud", json!(["https://leary.example/mcp/"])),
+        ("aud", json!([RESOURCE, "https://other.example/mcp"])),
         ("exp", json!(now - 61)),
         ("nbf", json!(now + 120)),
         ("nbf", json!("tomorrow")),
@@ -362,7 +403,7 @@ async fn unknown_kids_share_one_refresh_per_minute() {
 #[tokio::test]
 async fn concurrent_callers_share_key_refresh_after_expiry() {
     let key = SigningKey::ed25519();
-    let (config, _) = Config::load(env).unwrap();
+    let (config, _) = Config::load(|name| Ok(env(name))).unwrap();
     let source = InjectedKeys {
         jwks: serde_json::to_vec(&json!({"keys": [key.jwk]})).unwrap(),
         fetches: AtomicUsize::new(0),
@@ -370,9 +411,24 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
     };
     let auth = Arc::new(Auth::new(config.policy, source).await.unwrap());
     let barrier = auth.source().gate.as_ref().unwrap();
-    auth.expire_keys();
-
     let token = format!("Bearer {}", key.token(&claims("demo", "ada")));
+
+    auth.age_keys(Duration::from_mins(6));
+    *crate::lock(&barrier.next) = RefreshOutcome::Panic;
+    let mut known_key = std::pin::pin!(auth.authenticate(&token));
+    std::future::poll_fn(|cx| {
+        assert!(matches!(known_key.as_mut().poll(cx), Poll::Ready(Ok(_))));
+        Poll::Ready(())
+    })
+    .await;
+    barrier.started.notified().await;
+
+    auth.age_keys(Duration::from_hours(1));
+    barrier.release.notify_one();
+    assert_eq!(auth.authenticate(&token).await.unwrap_err(), AuthError::Invalid);
+    assert_eq!(auth.source().fetches.load(Ordering::Relaxed), 2);
+    auth.age_refresh();
+
     let mut first = Box::pin(auth.authenticate(&token));
     let mut second = std::pin::pin!(auth.authenticate(&token));
     std::future::poll_fn(|cx| {
@@ -387,13 +443,32 @@ async fn concurrent_callers_share_key_refresh_after_expiry() {
 
     assert!(second.await.is_ok());
     assert!(auth.authenticate(&token).await.is_ok());
-    assert_eq!(auth.source().fetches.load(Ordering::Relaxed), 2);
+    assert_eq!(auth.source().fetches.load(Ordering::Relaxed), 3);
+
+    let logs = Arc::new(LogBytes::default());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(Arc::clone(&logs))
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    auth.age_keys(Duration::from_hours(1));
+    for failure in [RefreshOutcome::FetchFailure, RefreshOutcome::ParseFailure] {
+        auth.age_refresh();
+        *crate::lock(&barrier.next) = failure;
+        barrier.release.notify_one();
+        assert_eq!(auth.authenticate(&token).await.unwrap_err(), AuthError::Invalid);
+    }
+    let logs = crate::lock(&logs.0);
+    let logs = std::str::from_utf8(&logs).unwrap();
+    assert!(logs.contains("JWKS refresh fetch failed"));
+    assert!(logs.contains("JWKS refresh parse failed"));
+    assert!(!logs.contains("test-only"));
 }
 
 #[tokio::test]
 async fn malformed_key_does_not_block_a_valid_sibling() {
     let key = SigningKey::ed25519();
-    let (config, _) = Config::load(env).unwrap();
+    let (config, _) = Config::load(|name| Ok(env(name))).unwrap();
     let source = InjectedKeys {
         jwks: serde_json::to_vec(&json!({"keys": [{"kid": "malformed"}, key.jwk]})).unwrap(),
         fetches: AtomicUsize::new(0),
@@ -407,7 +482,7 @@ async fn malformed_key_does_not_block_a_valid_sibling() {
 #[tokio::test]
 async fn initial_jwks_rejects_invalid_rsa_exponents() {
     let key = SigningKey::rsa();
-    let (config, _) = Config::load(env).unwrap();
+    let (config, _) = Config::load(|name| Ok(env(name))).unwrap();
     for invalid in ["AA", "AQ", "Ag"] {
         let mut jwk = key.jwk.clone();
         jwk["e"] = json!(invalid);
@@ -428,13 +503,30 @@ async fn metadata_and_http_limits() {
     let key = SigningKey::ed25519();
     let http = setup(&[&key]).await;
     for path in [METADATA_ROOT, "/.well-known/oauth-protected-resource/mcp"] {
-        let request = Request::get(path).body(Full::new(Bytes::new())).unwrap();
+        let request = Request::get(path)
+            .header(HOST, "leary.example")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
         let response = checked(&http, request, StatusCode::OK).await;
         let metadata: Value = decode_response(&body(response).await);
         assert_eq!(metadata["resource"], RESOURCE);
         assert_eq!(metadata["authorization_servers"], json!([ISSUER]));
+        for (host, origin) in [
+            ("evil.example", "https://client.example"),
+            ("leary.example", "https://evil.example"),
+        ] {
+            let request = Request::get(path)
+                .header(HOST, host)
+                .header(ORIGIN, origin)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            drop(checked(&http, request, StatusCode::FORBIDDEN).await);
+        }
     }
-    let token = key.token(&claims("demo", "ada"));
+    let unknown_key = key.sign(
+        &json!({ "alg": "EdDSA", "kid": "rotated", "typ": "at+jwt" }),
+        &claims("demo", "ada"),
+    );
     for (name, value) in [
         (HOST, "evil.example"),
         (HOST, "leary.example:444"),
@@ -442,10 +534,12 @@ async fn metadata_and_http_limits() {
         (ORIGIN, "https://client.example:444"),
         (ORIGIN, "https://client.example/path"),
     ] {
-        let mut request = post(Some(&token), &list_message());
+        let mut request = post(Some(&unknown_key), &list_message());
         request.headers_mut().insert(name, HeaderValue::from_static(value));
         drop(checked(&http, request, StatusCode::FORBIDDEN).await);
+        assert_eq!(http.auth.source().fetches.load(Ordering::Relaxed), 1);
     }
+    let token = key.token(&claims("demo", "ada"));
     let mut malformed_host = post(Some(&token), &list_message());
     malformed_host
         .headers_mut()
@@ -461,14 +555,74 @@ async fn metadata_and_http_limits() {
     drop(checked(&http, oversized, StatusCode::PAYLOAD_TOO_LARGE).await);
 }
 
+#[tokio::test]
+async fn optional_empty_origin_allowlist_allows_native_requests() {
+    let key = SigningKey::ed25519();
+    let token = key.token(&claims("demo", "ada"));
+    for origins in [None, Some("")] {
+        let http = setup_with_env(&[&key], |name| {
+            if name == "LEARY_ALLOWED_ORIGINS" {
+                Ok(origins.map(str::to_owned))
+            } else {
+                Ok(env(name))
+            }
+        })
+        .await;
+        let mut request = post(Some(&token), &list_message());
+        drop(checked(&http, request.clone(), StatusCode::FORBIDDEN).await);
+        request.headers_mut().remove(ORIGIN);
+        drop(checked(&http, request, StatusCode::OK).await);
+    }
+}
+
+#[tokio::test]
+async fn idle_listener_keeps_connection_permits_available() {
+    let key = SigningKey::ed25519();
+    let http = Arc::new(setup(&[&key]).await);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let connections = Arc::new(Semaphore::new(1));
+    let mut server = std::pin::pin!(http.serve_listener(listener, &connections));
+    std::future::poll_fn(|cx| {
+        assert!(server.as_mut().poll(cx).is_pending());
+        assert_eq!(connections.available_permits(), 1);
+        Poll::Ready(())
+    })
+    .await;
+}
+
 #[test]
-fn refuses_missing_startup_configuration() {
-    for (missing, _) in ENV {
-        let Err(error) = Config::load(|name| (name != missing).then(|| env(name)).flatten()) else {
+fn validates_startup_configuration() {
+    for (missing, _) in ENV.into_iter().filter(|(name, _)| *name != "LEARY_ALLOWED_ORIGINS") {
+        let Err(error) = Config::load(|name| if name == missing { Ok(None) } else { Ok(env(name)) }) else {
             panic!("accepted missing {missing}");
         };
         assert!(error.to_string().starts_with(missing));
     }
+    for (name, invalid) in [
+        ("LEARY_ALLOWED_ORIGINS", "https://client.example,"),
+        ("LEARY_ALLOWED_ORIGINS", "https://client.example/path"),
+        ("LEARY_TENANT_CLAIM", "tenant name"),
+    ] {
+        let Err(error) = Config::load(|key| {
+            if key == name {
+                Ok(Some(invalid.to_owned()))
+            } else {
+                Ok(env(key))
+            }
+        }) else {
+            panic!("accepted malformed {name}");
+        };
+        assert!(error.to_string().starts_with(name));
+    }
+    let (config, _) = Config::load(|key| {
+        if key == "LEARY_TENANT_CLAIM" {
+            Ok(Some("profile".to_owned()))
+        } else {
+            Ok(env(key))
+        }
+    })
+    .unwrap();
+    assert_eq!(config.policy.tenant_claim, "profile");
 }
 
 fn tool_message(owner: &str) -> Value {
@@ -557,7 +711,7 @@ async fn mrtr_binds_every_round_to_the_verified_caller() {
     )
     .unwrap();
     let (input, transport) = tokio::io::duplex(512 * 1024);
-    let local = tokio::spawn(crate::auth::serve_stdio(local, transport));
+    let local = tokio::spawn(crate::auth::serve_test_stdio(local, transport));
     let mut input = BufReader::new(input);
     let discover = json!({
         "jsonrpc": "2.0", "id": 0, "method": "server/discover", "params": {"_meta": request_meta()}

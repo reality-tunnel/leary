@@ -1,21 +1,15 @@
 //! End to end: an rmcp client talks to the server over an in-memory pipe and drives the MRTR rounds by hand.
 //! Needs the bundles: run `npm run build` first.
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test helpers fail loudly; clippy's in-test allowances don't reach helpers in an integration test crate"
-)]
 
 use std::path::Path;
 use std::sync::Arc;
 
-use leary::server::Server;
 use rmcp::model::*;
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RunningService};
 use rmcp::{ClientHandler, RoleClient};
 use serde_json::{Value as Json, json};
+
+use crate::server::Server;
 
 #[derive(Clone, Default)]
 struct TestClient;
@@ -33,7 +27,7 @@ impl ClientHandler for TestClient {
 async fn connect(server: Server) -> RunningService<RoleClient, TestClient> {
     let (a, b) = tokio::io::duplex(1 << 20);
     tokio::spawn(async move {
-        leary::auth::serve_stdio(server, a).await.expect("server starts");
+        crate::auth::serve_test_stdio(server, a).await.expect("server starts");
     });
     // 2026-07-28 has no `initialize`: the client discovers the server and sends its version with every request.
     let lifecycle = ClientLifecycleMode::Discover {
@@ -46,7 +40,7 @@ async fn connect(server: Server) -> RunningService<RoleClient, TestClient> {
 }
 
 fn server() -> Server {
-    leary::build_server(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"))).expect("bundles built")
+    crate::build_server(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"))).expect("bundles built")
 }
 
 fn call(owner: &str) -> CallToolRequestParams {
@@ -199,7 +193,7 @@ async fn a_new_build_refuses_old_continuations() {
 
     // The same keys, but a different execution digest, as after any deploy.
     let mut registry =
-        leary::tools::Registry::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools")), [9; 32]).unwrap();
+        crate::tools::Registry::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools")), [9; 32]).unwrap();
     for t in registry.tools.values_mut() {
         t.exec_digest[0] ^= 1;
     }

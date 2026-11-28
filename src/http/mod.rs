@@ -46,9 +46,9 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    pub(crate) fn load(get: impl Fn(&str) -> Option<String>) -> Result<(Self, String)> {
+    pub(crate) fn load(get: impl Fn(&str) -> Result<Option<String>>) -> Result<(Self, String)> {
         let required = |name: &str| {
-            get(name)
+            get(name)?
                 .filter(|value| !value.trim().is_empty())
                 .with_context(|| format!("{name} is required for serve-http"))
         };
@@ -69,40 +69,8 @@ impl Config {
         let jwks_uri = https_url(&required("LEARY_JWKS_URI")?, "LEARY_JWKS_URI")?;
         let tenant_claim = required("LEARY_TENANT_CLAIM")?;
         ensure!(
-            tenant_claim.len() <= 256
-                && !tenant_claim.chars().any(|c| c.is_whitespace() || c.is_control())
-                && !matches!(
-                    tenant_claim.as_str(),
-                    "iss"
-                        | "sub"
-                        | "aud"
-                        | "exp"
-                        | "nbf"
-                        | "iat"
-                        | "jti"
-                        | "client_id"
-                        | "scope"
-                        | "email"
-                        | "email_verified"
-                        | "name"
-                        | "given_name"
-                        | "family_name"
-                        | "middle_name"
-                        | "nickname"
-                        | "preferred_username"
-                        | "profile"
-                        | "picture"
-                        | "website"
-                        | "gender"
-                        | "birthdate"
-                        | "zoneinfo"
-                        | "locale"
-                        | "phone_number"
-                        | "phone_number_verified"
-                        | "address"
-                        | "updated_at"
-                ),
-            "LEARY_TENANT_CLAIM must name an immutable custom claim"
+            tenant_claim.len() <= 256 && !tenant_claim.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "LEARY_TENANT_CLAIM must be a claim name without whitespace or control characters"
         );
 
         let scopes: Vec<_> = required("LEARY_REQUIRED_SCOPES")?
@@ -116,8 +84,10 @@ impl Config {
         let bind_addr = required("LEARY_HTTP_BIND")?
             .parse()
             .context("LEARY_HTTP_BIND must be a socket address")?;
-        let origins = required("LEARY_ALLOWED_ORIGINS")?
-            .split(',')
+        let origins = get("LEARY_ALLOWED_ORIGINS")?.filter(|value| !value.trim().is_empty());
+        let origins = origins
+            .iter()
+            .flat_map(|value| value.split(','))
             .map(|origin| exact_origin(origin.trim()))
             .collect::<Result<Vec<_>>>()?;
         let policy = Policy {
@@ -178,28 +148,39 @@ fn authority_port(authority: &Authority, default: u16) -> Option<u16> {
     }
 }
 
-fn valid_origin_header(value: &HeaderValue) -> bool {
-    value
-        .to_str()
-        .ok()
-        .and_then(|origin| origin.split_once("://"))
-        .is_some_and(|(scheme, authority)| {
-            (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-                && Authority::try_from(authority)
-                    .ok()
-                    .and_then(|authority| authority_port(&authority, 0))
-                    .is_some()
-        })
+fn origin_is_allowed(value: &HeaderValue, allowed: &[String]) -> bool {
+    let Some((scheme, host)) = value.to_str().ok().and_then(|origin| origin.split_once("://")) else {
+        return false;
+    };
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return false;
+    };
+    // Parse only an authority so a path, userinfo (@), or query (?) accepted by rmcp's URI parser is rejected.
+    let Ok(authority) = Authority::try_from(host) else {
+        return false;
+    };
+    let Some(port) = authority_port(&authority, default) else {
+        return false;
+    };
+    let origin = format!("{scheme}://{}:{port}", authority.host());
+    allowed.iter().any(|allowed| allowed.eq_ignore_ascii_case(&origin))
 }
 
 pub(crate) struct Http<S> {
     auth: Arc<Auth<S>>,
     mcp: StreamableHttpService<Server, NeverSessionManager>,
     resource_path: String,
+    resource_host: String,
+    origins: Vec<String>,
     resource_port: u16,
     metadata_path: String,
     metadata: Bytes,
     challenge: HeaderValue,
+    invalid_token_challenge: HeaderValue,
     scope_challenge: HeaderValue,
     requests: Arc<Semaphore>,
 }
@@ -250,10 +231,13 @@ impl<S: KeySource> Http<S> {
             auth: Arc::new(auth),
             mcp,
             resource_path,
+            resource_host: resource.host_str().context("resource requires a host")?.to_owned(),
+            origins: config.origins.clone(),
             resource_port,
             metadata_path,
             metadata: metadata.into(),
             challenge: challenge.parse()?,
+            invalid_token_challenge: format!("{challenge}, error=\"invalid_token\"").parse()?,
             scope_challenge: scope_challenge.parse()?,
             requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
         })
@@ -283,6 +267,16 @@ impl<S: KeySource> Http<S> {
         B: Body + Send + 'static,
         B::Error: std::fmt::Display,
     {
+        if let Err(status) = self.check_request_headers(&request) {
+            return response(
+                status,
+                if status == StatusCode::FORBIDDEN {
+                    "Forbidden"
+                } else {
+                    "Bad request"
+                },
+            );
+        }
         let path = request.uri().path();
         if path == METADATA_ROOT || path == self.metadata_path {
             if request.method() != Method::GET {
@@ -297,25 +291,14 @@ impl<S: KeySource> Http<S> {
         if path != self.resource_path {
             return response(StatusCode::NOT_FOUND, "Not found");
         }
-        let headers = request.headers();
-        if [HOST, ORIGIN]
-            .iter()
-            .any(|name| headers.get_all(name).iter().count() > 1)
-        {
-            return response(StatusCode::BAD_REQUEST, "Bad request");
-        }
-        // rmcp pins the hostname but treats a portless allowlist entry as any port.
-        let authority = headers.get(HOST).map_or_else(
-            || request.uri().authority().cloned(),
-            |host| Authority::try_from(host.as_bytes()).ok(),
-        );
-        let Some(port) = authority.as_ref().and_then(|host| authority_port(host, 443)) else {
-            return response(StatusCode::BAD_REQUEST, "Bad request");
-        };
-        if port != self.resource_port || headers.get(ORIGIN).is_some_and(|origin| !valid_origin_header(origin)) {
-            return response(StatusCode::FORBIDDEN, "Forbidden");
-        }
         let headers = request.headers_mut();
+        let bearer_present = headers.get_all(AUTHORIZATION).iter().any(|value| {
+            value
+                .as_bytes()
+                .split(u8::is_ascii_whitespace)
+                .next()
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"Bearer"))
+        });
         let caller = if headers.get_all(AUTHORIZATION).iter().count() == 1 {
             match headers
                 .remove(AUTHORIZATION)
@@ -332,7 +315,12 @@ impl<S: KeySource> Http<S> {
             Ok(principal) => principal,
             Err(AuthError::Invalid) => {
                 let mut denied = response(StatusCode::UNAUTHORIZED, "Unauthorized");
-                denied.headers_mut().insert(WWW_AUTHENTICATE, self.challenge.clone());
+                let challenge = if bearer_present {
+                    &self.invalid_token_challenge
+                } else {
+                    &self.challenge
+                };
+                denied.headers_mut().insert(WWW_AUTHENTICATE, challenge.clone());
                 return denied;
             }
             Err(AuthError::InsufficientScope) => {
@@ -347,18 +335,44 @@ impl<S: KeySource> Http<S> {
         self.mcp.handle(request).await
     }
 
+    fn check_request_headers<B>(&self, request: &Request<B>) -> Result<(), StatusCode> {
+        let headers = request.headers();
+        if [HOST, ORIGIN]
+            .iter()
+            .any(|name| headers.get_all(name).iter().count() > 1)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let authority = headers.get(HOST).map_or_else(
+            || request.uri().authority().cloned(),
+            |host| Authority::try_from(host.as_bytes()).ok(),
+        );
+        let authority = authority.ok_or(StatusCode::BAD_REQUEST)?;
+        let port = authority_port(&authority, 443).ok_or(StatusCode::BAD_REQUEST)?;
+        if port != self.resource_port
+            || !authority.host().eq_ignore_ascii_case(&self.resource_host)
+            || headers
+                .get(ORIGIN)
+                .is_some_and(|origin| !origin_is_allowed(origin, &self.origins))
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn serve(self, bind_addr: SocketAddr) -> Result<()> {
         let listener = TcpListener::bind(bind_addr).await?;
-        let http = Arc::new(self);
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         tracing::info!(%bind_addr, "serving MCP over HTTP");
+        Arc::new(self).serve_listener(listener, &connections).await
+    }
+
+    async fn serve_listener(self: Arc<Self>, listener: TcpListener, connections: &Arc<Semaphore>) -> Result<()> {
         loop {
-            let permit = Arc::clone(&connections).acquire_owned().await?;
             let stream = match listener.accept().await {
                 Ok((stream, _)) => stream,
                 Err(error) => {
                     tracing::warn!(%error, "HTTP accept failed");
-                    drop(permit);
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "production listener backoff bounds transient accept retries"
@@ -367,7 +381,8 @@ impl<S: KeySource> Http<S> {
                     continue;
                 }
             };
-            let http = Arc::clone(&http);
+            let permit = Arc::clone(connections).acquire_owned().await?;
+            let http = Arc::clone(&self);
             tokio::spawn(async move {
                 let _permit = permit;
                 let service = service_fn(|request| async { Ok::<_, Infallible>(http.handle(request).await) });

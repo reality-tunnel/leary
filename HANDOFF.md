@@ -42,7 +42,7 @@ the SDK is `@learyhq/sdk`. Agents don't publish.
 | `sdk/index.ts` | `@learyhq/sdk`: `defineTool`, `Effect.gen`, `Data.TaggedError`, `Schema`, `Elicit`, `Host.call`, and the one-effect-at-a-time driver |
 | `scripts/build.ts` | AST lint, then `tsc` strict, then esbuild IIFE bundles (`globalName: __leary_tool`) |
 | `tools/` | The example tool `delete_project.ts` and the typed service wrapper `services/projects.ts` |
-| `tests/mrtr.rs` | rmcp client over an in-memory pipe: happy path, replay and fork attempts, a tampered token, an off-schema answer, changed args, and a resume on a new build |
+| `src/mrtr_tests.rs` | rmcp client over an in-memory pipe: happy path, replay and fork attempts, a tampered token, an off-schema answer, changed args, and a resume on a new build |
 
 ## Decisions already made (don't relitigate without the user)
 

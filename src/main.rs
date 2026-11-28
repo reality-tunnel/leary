@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
         "serve" => {
             let server = leary::build_server(&dir)?;
             tracing::info!(tools = server.registry.tools.len(), "serving over stdio");
-            leary::auth::serve_stdio(server, rmcp::transport::stdio()).await?;
+            leary::auth::serve_stdio(server).await?;
         }
         "serve-http" => leary::serve_http(&dir).await?,
         "check" => {

@@ -304,8 +304,7 @@ impl ServerHandler for Server {
             .extensions
             .get::<http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<Admission>());
-        if principal.oauth_fields().is_some() {
-            let admission = admission.ok_or_else(|| ErrorData::internal_error("missing request admission", None))?;
+        if let Some(admission) = admission {
             let server = self.clone();
             let principal = principal.clone();
             return admitted_round(Arc::clone(admission), async move {
@@ -344,7 +343,32 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::model::NumberOrString;
+    use rmcp::service::serve_directly;
     use tokio::sync::{Semaphore, oneshot};
+
+    #[tokio::test]
+    async fn local_round_with_admission_is_also_spawned() {
+        let server =
+            crate::build_server(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/tools"))).unwrap();
+        let (transport, _client) = tokio::io::duplex(1024);
+        let service = serve_directly(server.clone(), transport, None);
+        let mut context = RequestContext::new(NumberOrString::Number(1), service.peer().clone());
+        let (mut parts, ()) = http::Request::new(()).into_parts();
+        parts.extensions.insert(crate::auth::TEST_LOCAL);
+        let requests = Arc::new(Semaphore::new(1));
+        parts
+            .extensions
+            .insert(Arc::new(Arc::clone(&requests).try_acquire_owned().unwrap()));
+        context.extensions.insert(parts);
+        let mut round = std::pin::pin!(server.call_tool(CallToolRequestParams::new("unknown"), context));
+        std::future::poll_fn(|cx| {
+            assert!(round.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(round.await.unwrap_err().message, "unknown tool \"unknown\"");
+    }
 
     #[tokio::test]
     async fn dropping_the_caller_keeps_admission_until_round_completion() {

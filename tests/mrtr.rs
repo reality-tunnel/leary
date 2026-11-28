@@ -111,6 +111,15 @@ async fn pick_confirm_delete_across_two_round_trips() {
         "nothing deleted before the confirmation"
     );
 
+    // A second call picks the same project and waits on its confirmation while the first one deletes it.
+    let (rk1, _, rs1) = pending(client.call_tool_once(call("ada")).await.unwrap());
+    let (rk2, _, rs2) = pending(
+        client
+            .call_tool_once(retry("ada", &rs1, &rk1, accept(&json!({ "project": "gemini" }))))
+            .await
+            .unwrap(),
+    );
+
     let done = complete(
         client
             .call_tool_once(retry("ada", &s2, &k2, accept(&json!({ "confirm": true }))))
@@ -134,6 +143,20 @@ async fn pick_confirm_delete_across_two_round_trips() {
     assert_eq!(again.structured_content, done.structured_content);
     assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
 
+    // The host's NotFound reaches the second call's `Effect.either` as a typed `Left`, not a thrown defect.
+    let raced = complete(
+        client
+            .call_tool_once(retry("ada", &rs2, &rk2, accept(&json!({ "confirm": true }))))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(raced.is_error, Some(true));
+    assert_eq!(
+        raced.structured_content.unwrap()["error"]["detail"],
+        json!({ "_tag": "NotDeleted", "name": "NotDeleted", "message": "NotDeleted", "project": "gemini", "reason": "NotFound" })
+    );
+    assert_eq!(caps.projects_of("ada"), ["apollo", "mercury"]);
+
     // A different answer to a round that was already answered: refused, so the run can't be forked.
     let fork = client
         .call_tool_once(retry("ada", &s1, &k1, accept(&json!({ "project": "apollo" }))))
@@ -149,6 +172,10 @@ async fn typed_failures_and_declines() {
     let none = complete(client.call_tool_once(call("grace")).await.unwrap());
     assert_eq!(none.is_error, Some(true));
     assert_eq!(none.structured_content.unwrap()["error"]["tag"], "NoProjects");
+
+    // The host fails `projects.list` with NotFound for an unknown owner; the tool's `Effect.catchTag` recovers.
+    let unknown = complete(client.call_tool_once(call("nobody")).await.unwrap());
+    assert_eq!(unknown.structured_content.unwrap()["error"]["tag"], "NoProjects");
 
     let (k, _, s) = pending(client.call_tool_once(call("ada")).await.unwrap());
     let declined = complete(

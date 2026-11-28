@@ -4,7 +4,8 @@ use anyhow::{Result, bail};
 use rmcp::ServiceExt;
 
 const USAGE: &str = "usage: leary serve [TOOLS_DIR]   run the MCP server over stdio (default dist/tools)
-       leary check [TOOLS_DIR]   load every bundle in the VM and print its description";
+       leary check [TOOLS_DIR]   load every bundle in the VM and print its description
+       leary codegen OUT_FILE    write the TS capability wrappers declared in src/caps.rs";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -16,7 +17,8 @@ async fn main() -> Result<()> {
 
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".into());
-    let dir = PathBuf::from(args.next().unwrap_or_else(|| "dist/tools".into()));
+    let operand = args.next();
+    let dir = PathBuf::from(operand.clone().unwrap_or_else(|| "dist/tools".into()));
 
     match command.as_str() {
         "serve" => {
@@ -37,6 +39,10 @@ async fn main() -> Result<()> {
                     t.description
                 ));
             }
+        }
+        "codegen" => {
+            let Some(out) = operand else { bail!("{USAGE}") };
+            std::fs::write(out, leary::caps::typescript())?;
         }
         _ => bail!("{USAGE}"),
     }

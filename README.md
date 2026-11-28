@@ -24,24 +24,34 @@ export default defineTool({
   description: "...",
   input: Schema.Struct({ owner: Schema.String }),
   *run({ owner }) {
-    const projects = yield* Projects.list(owner)                  // host capability
+    const projects = yield* Projects.list(owner)                  // host capability (generated wrapper)
     const pick = yield* Elicit.form("Which?", { project: Schema.Literal(...projects) })
     if (pick.action !== "accept") return yield* new Cancelled({})  // typed failure
     if (!(yield* Elicit.confirm(`Delete ${pick.content.project}?`))) return yield* new Cancelled({})
-    return yield* Projects.remove(owner, pick.content.project)    // mutate last
+    return yield* Effect.catchTag(                                // mutate last; host failures are typed
+      Projects.delete(owner, pick.content.project),
+      "NotFound",
+      () => new AlreadyGone({}),
+    )
   },
 })
 ```
 
-The SDK (`sdk/index.ts`) mirrors Effect's shapes: `yield*`, `Effect.gen`, `Data.TaggedError`, `Schema.Struct`.
-It uses only what the VM supports. Real Effect can't run in psychoscript: the VM only allows `new` on classes, and it
+The SDK (`sdk/index.ts`) mirrors Effect's shapes: `yield*`, `Effect.gen`, `Effect.either`, `Effect.catchTag`,
+`Data.TaggedError`, `Schema.Struct`. It uses only what the VM supports.
+
+Capabilities are declared once, in `src/caps.rs`: path, argument and result types, typed failures, side effects. The
+host checks arguments against that declaration, and `just codegen` writes the typed wrappers tools import
+(`tools/services/capabilities.ts`, e.g. `Projects.delete(owner, name): Effect<Deleted, HostError<"NotFound"> | ...>`).
+`just check` fails when the wrappers are stale, and the lint rejects calling `Host` anywhere else. Real Effect can't run in psychoscript: the VM only allows `new` on classes, and it
 has no `Symbol.for`, timers or `DataView`.
 
 ## What makes the wrong thing hard
 
 | Risk | Guard |
 |---|---|
-| A side effect re-runs on resume | Tools can't hold promises: the build rejects `Promise`, `async` and `await`. The SDK driver runs one effect at a time, so nothing is in flight when a run suspends. Completed host calls are never re-run: their results live in the snapshot. Capability calls aren't idempotent, so the VM refuses to suspend during one. Side-effecting capabilities also take `call.key()` as an idempotency key. |
+| A side effect re-runs on resume | Tools can't hold promises: the build rejects `Promise`, `async` and `await`. The SDK driver runs one effect at a time, so nothing is in flight when a run suspends. Completed host calls are never re-run: their results live in the snapshot. Capability calls aren't idempotent, so the VM refuses to suspend during one. A side-effecting capability runs at most once per `call.key()`. |
+| The tool and the host disagree about a capability | One declaration in `src/caps.rs`. The host decodes arguments from it, the TS wrappers are generated from it (`just check` fails when they're stale), and tools can't call `Host` around them. |
 | Reading an answer the user declined | `ElicitResult` is a union: strict TS won't let a tool read `.content` before it checks `action === "accept"`. |
 | Code the VM can't run | The lint (`scripts/build.ts`) rejects it at build time, and `leary check` loads every bundle in the real VM. |
 | Tampered or forged `requestState` | XChaCha20-Poly1305 is checked before the snapshot is decoded. The associated data binds the key id, the execution digest, the audience, the principal and the tool. |
@@ -61,6 +71,4 @@ has no `Symbol.for`, timers or `DataView`.
 
 - A shared replay-guard store (Redis or SQL) for running more than one replica. Today's guard is in-memory.
 - The principal comes from HTTP auth. stdio is always `"local"` (`server.rs::principal`).
-- Generating the TS capability types (`tools/services/`) from the Rust registry (`caps.rs`).
-- Typed errors from capabilities. Today a failed host call is thrown into the generator.
 - A `requestState` is about 22 KB for the example. It grows with the tool's heap and is capped at 256 KB.

@@ -29,3 +29,7 @@ vm-check: build
 
 fmt:
     cargo fmt --all
+
+# Regenerate the TS capability wrappers from src/caps.rs. `cargo test` fails while they're stale.
+codegen:
+    cargo run --quiet --locked -- codegen tools/services/capabilities.ts

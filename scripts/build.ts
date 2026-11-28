@@ -16,6 +16,8 @@ import ts from "typescript"
 const root = resolve(import.meta.dirname, "..")
 const toolsDir = join(root, "tools")
 const outDir = join(root, "dist", "tools")
+/** Generated from src/caps.rs (`just codegen`): the only tool file that may call `Host`. */
+const capabilitiesFile = join(toolsDir, "services", "capabilities.ts")
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Lint
@@ -101,6 +103,12 @@ function lintTool(sf: ts.SourceFile, report: Report): void {
       if (/\bthis\b/.test(body) && !node.asteriskToken) {
         report(node, "functions that use `this` look like constructors; the VM only constructs classes")
       }
+    }
+
+    // Capabilities are reached only through the generated wrappers, whose types come from the host's declaration.
+    // Any mention counts (an import, an alias, a property), so the name can't be smuggled in.
+    if (ts.isIdentifier(node) && node.text === "Host" && sf.fileName !== capabilitiesFile) {
+      report(node, "Host is reserved for the generated wrappers: import them from tools/services/capabilities.ts")
     }
 
     if (ts.isIdentifier(node)) {

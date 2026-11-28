@@ -17,7 +17,8 @@ reviewer who finds a mistake that a lint could have caught should propose the li
 | `Debug` on every type; types holding secrets or snapshots implement it by hand without them (`Codec`) or opt out with a reason (`Sealed`) | `missing_debug_implementations` |
 | Supply chain: RustSec advisories, licenses, crates.io only, no wildcard versions | `deny.toml` |
 | Toolchain pinned so lints can't shift under us | `rust-toolchain.toml` |
-| Tools: no `async`/`await`/`Promise`, `yield*` only, no `#private`/`Symbol`/`globalThis`/timers/`console`, no `throw` or `try/catch`, no `as` (except `as const`) or `!`, imports only `@learyhq/sdk` and `tools/` | `scripts/build.ts` lint |
+| Tools: no `async`/`await`/`Promise`, `yield*` only, no `#private`/`Symbol`/`globalThis`/timers/`console`, no `throw` or `try/catch`, no `as` (except `as const`) or `!`, imports only `@learyhq/sdk` and `tools/`, `Host` only in the generated wrappers | `scripts/build.ts` lint |
+| Capabilities are declared once (`src/caps.rs`); arguments are decoded from the declaration, and the TS wrappers are generated from it and must be fresh | `caps::tests`, `just codegen` |
 | Everywhere in TS: no `any`, no `@ts-ignore`/`@ts-expect-error`/`@ts-nocheck`; `tsc` strict for tools, SDK and scripts | `scripts/build.ts`, `tsconfig.json`, `scripts/tsconfig.json` |
 | Actions pinned by SHA, read-only token | `.github/workflows/check.yml` |
 

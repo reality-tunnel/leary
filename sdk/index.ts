@@ -15,7 +15,7 @@
 
 /** A description of work: performing it yields an `A`, or fails with an `E`. Run it with `yield*`. */
 export interface Effect<A, E = never> {
-  readonly _op: "Call" | "Elicit" | "Fail" | "Gen" | "Succeed"
+  readonly _op: "Call" | "Catch" | "Either" | "Elicit" | "Fail" | "Gen" | "Succeed"
   /** Phantom fields, for type inference only. */
   readonly _A?: () => A
   readonly _E?: () => E
@@ -26,7 +26,7 @@ export interface Effect<A, E = never> {
 export type ErrorOf<Y> = Y extends Effect<unknown, infer E> ? E : never
 
 abstract class Op<A, E> implements Effect<A, E> {
-  abstract readonly _op: "Call" | "Elicit" | "Fail" | "Succeed"
+  abstract readonly _op: "Call" | "Catch" | "Either" | "Elicit" | "Fail" | "Succeed"
   *[Symbol.iterator](): Generator<Effect<unknown, E>, A, unknown> {
     return (yield this) as A
   }
@@ -63,6 +63,24 @@ class FailOp<E> extends Op<never, E> {
   }
 }
 
+class EitherOp<A, E> extends Op<Either<A, E>, never> {
+  readonly _op = "Either" as const
+  constructor(readonly effect: Effect<A, E>) {
+    super()
+  }
+}
+
+class CatchOp<A, E> extends Op<A, E> {
+  readonly _op = "Catch" as const
+  constructor(
+    readonly effect: Effect<unknown, unknown>,
+    readonly tag: string,
+    readonly handler: (error: unknown) => Effect<unknown, unknown>,
+  ) {
+    super()
+  }
+}
+
 class GenOp<A, E> implements Effect<A, E> {
   readonly _op = "Gen" as const
   constructor(private readonly body: () => Generator<Effect<unknown, E>, A, unknown>) {}
@@ -83,7 +101,24 @@ export const Effect = {
   fail<E>(error: E): Effect<never, E> {
     return new FailOp(error)
   },
+  /** Never fails: a failure becomes `Left`, a success `Right`. */
+  either<A, E>(self: Effect<A, E>): Effect<Either<A, E>> {
+    return new EitherOp(self)
+  },
+  /** Recovers from the failures tagged `tag`; every other failure passes through. */
+  catchTag<A, E, K extends TagOf<E>, A1, E1>(
+    self: Effect<A, E>,
+    tag: K,
+    f: (error: Extract<E, { readonly _tag: K }>) => Effect<A1, E1>,
+  ): Effect<A | A1, Exclude<E, { readonly _tag: K }> | E1> {
+    return new CatchOp(self, tag, f as (error: unknown) => Effect<unknown, unknown>)
+  },
 }
+
+/** `Effect.either`'s result, shaped like Effect's `Either`. */
+export type Either<R, L> = { readonly _tag: "Right"; readonly right: R } | { readonly _tag: "Left"; readonly left: L }
+
+type TagOf<E> = E extends { readonly _tag: infer T extends string } ? T : never
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Typed errors
@@ -168,7 +203,16 @@ export const Schema = {
 // ---------------------------------------------------------------------------------------------------------------------
 // Host capabilities and elicitation
 
-/** Call a capability the server provides. Prefer the typed wrappers in a service module over calling this directly. */
+/** A capability's typed failure, as the host reports it. */
+export interface HostError<Tag extends string> {
+  readonly _tag: Tag
+  readonly message: string
+}
+
+/**
+ * Call a capability the server provides. Only the generated wrappers (`tools/services/capabilities.ts`, from
+ * `src/caps.rs`) use this; the build's lint rejects it anywhere else in tools.
+ */
 export const Host = {
   call<A, E = never>(path: string, ...args: readonly unknown[]): Effect<A, E> {
     return new CallOp<A, E>(path, args)
@@ -228,40 +272,104 @@ export function defineTool<I, Y extends Effect<unknown, unknown>, O>(spec: ToolS
 }
 
 // Provided by the Rust host. Tools must not reference these (the build's lint rejects it).
-declare function __leary_call(path: string, args: readonly unknown[]): Promise<unknown>
+// A capability's typed failure arrives as a reply; only a defect rejects, and that ends the run.
+declare function __leary_call(path: string, args: readonly unknown[]): Promise<HostReply>
 declare function __leary_elicit(request: ElicitRequest): Promise<unknown>
 
-type Op_ = CallOp<unknown, unknown> | ElicitOp<unknown> | SucceedOp<unknown> | FailOp<unknown> | Tagged
-type Tagged = YieldableError & { readonly _op: "Fail" }
-type Input = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }
+type HostReply =
+  | { readonly _tag: "Success"; readonly value: unknown }
+  | { readonly _tag: "Failure"; readonly error: HostError<string> }
 
-/** Performs a tool's effects strictly one at a time. Never two host calls in flight, so suspending is always safe. */
-async function drive(gen: Generator<unknown, unknown, unknown>): Promise<Exit> {
-  let input: Input = { ok: true, value: undefined }
+type AnyOp =
+  | CallOp<unknown, unknown>
+  | CatchOp<unknown, unknown>
+  | EitherOp<unknown, unknown>
+  | ElicitOp<unknown>
+  | SucceedOp<unknown>
+  | FailOp<unknown>
+  | Tagged
+type Tagged = YieldableError & { readonly _op: "Fail" }
+type Outcome = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown }
+
+/** A running generator. `op` is set when it is the body of an `either` or `catchTag`, which settles its outcome. */
+interface Frame {
+  readonly gen: Generator<unknown, unknown, unknown>
+  readonly op?: CatchOp<unknown, unknown> | EitherOp<unknown, unknown>
+}
+
+/**
+ * Performs a tool's effects strictly one at a time. Never two host calls in flight, so suspending is always safe.
+ *
+ * `either` and `catchTag` run their effect in a new frame on a stack. A failure ends the current frame and unwinds
+ * frame by frame until an `either` or `catchTag` settles it; nothing is ever thrown into a tool's generator.
+ */
+async function drive(root: Generator<unknown, unknown, unknown>): Promise<Exit> {
+  const stack: Frame[] = []
+  let frame: Frame = { gen: root }
+  let input: unknown = undefined
+  let ended: Outcome | undefined
   for (;;) {
-    const step = input.ok ? gen.next(input.value) : gen.throw(input.error)
-    if (step.done) return { _tag: "Success", value: step.value }
-    const op = step.value as Op_ | null | undefined
-    switch (op?._op) {
-      case "Call":
-        try {
-          input = { ok: true, value: await __leary_call(op.path, op.args) }
-        } catch (error) {
-          input = { ok: false, error }
+    if (ended === undefined) {
+      const step = frame.gen.next(input)
+      if (step.done) {
+        ended = { ok: true, value: step.value }
+        continue
+      }
+      const op = step.value as AnyOp | null | undefined
+      switch (op?._op) {
+        case "Call": {
+          const reply = await __leary_call(op.path, op.args)
+          if (reply._tag === "Success") input = reply.value
+          else ended = { ok: false, error: reply.error }
+          break
         }
-        break
-      case "Elicit":
-        input = { ok: true, value: await __leary_elicit(op.request) }
-        break
-      case "Succeed":
-        input = { ok: true, value: op.value }
-        break
-      case "Fail":
-        return { _tag: "Failure", error: toFailure("_tag" in op ? op : op.error) }
-      default:
-        input = { ok: false, error: new TypeError("A tool yielded something that isn't an Effect: use `yield*`.") }
+        case "Elicit":
+          input = await __leary_elicit(op.request)
+          break
+        case "Succeed":
+          input = op.value
+          break
+        case "Fail":
+          ended = { ok: false, error: "_tag" in op ? op : op.error }
+          break
+        case "Either":
+        case "Catch":
+          stack.push(frame)
+          frame = { gen: op.effect[Symbol.iterator](), op }
+          input = undefined
+          break
+        default:
+          throw new TypeError("A tool yielded something that isn't an Effect: use `yield*`.")
+      }
+      continue
     }
+
+    // The frame ended. Its `either` or `catchTag` settles the outcome, then the frame below gets it.
+    const op = frame.op
+    if (op?._op === "Either") {
+      ended = { ok: true, value: ended.ok ? { _tag: "Right", right: ended.value } : { _tag: "Left", left: ended.error } }
+    } else if (op?._op === "Catch" && !ended.ok && tagOf(ended.error) === op.tag) {
+      // The handler's effect takes the frame's place: its outcome is the catchTag's.
+      frame = { gen: op.handler(ended.error)[Symbol.iterator]() }
+      input = undefined
+      ended = undefined
+      continue
+    }
+    const below = stack.pop()
+    if (below === undefined) {
+      return ended.ok ? { _tag: "Success", value: ended.value } : { _tag: "Failure", error: toFailure(ended.error) }
+    }
+    frame = below
+    if (ended.ok) {
+      input = ended.value
+      ended = undefined
+    }
+    // A failure keeps unwinding: the frame below ends with it, unresumed.
   }
+}
+
+function tagOf(error: unknown): unknown {
+  return typeof error === "object" && error !== null && "_tag" in error ? error._tag : undefined
 }
 
 function toFailure(error: unknown): { _tag: string; message: string } {

@@ -1,13 +1,6 @@
 {
-  "name": "leary-tools",
-  "private": true,
+  "name": "@learyhq/sdk",
+  "version": "0.1.0",
   "type": "module",
-  "scripts": {
-    "build": "node scripts/build.ts",
-    "check": "node scripts/build.ts && cargo run --quiet -- check dist/tools"
-  },
-  "devDependencies": {
-    "esbuild": "0.28.2",
-    "typescript": "6.0.3"
-  }
+  "license": "MIT OR Apache-2.0"
 }

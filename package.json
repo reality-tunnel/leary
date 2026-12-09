@@ -24,11 +24,14 @@
     "build:wasm": "cargo build -p leary-wasm --target wasm32-wasip1 --release",
     "build:ts": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('target/wasm32-wasip1/release/leary_wasm.wasm','dist/leary.wasm')\"",
     "build": "npm run build:wasm && npm run build:ts",
-    "fmt": "oxfmt js",
-    "fmt:check": "oxfmt --check js",
+    "fmt": "oxfmt js examples",
+    "fmt:check": "oxfmt --check js examples",
     "lint": "oxlint --type-aware --tsconfig tsconfig.test.json --deny-warnings js",
+    "lint:examples": "oxlint --type-aware --tsconfig examples/pagerduty/tsconfig.json --deny-warnings examples/pagerduty",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "test": "node --test dist-test/leary.test.js"
+    "build:examples": "tsc -p examples/pagerduty/tsconfig.json",
+    "test": "node --test dist-test/leary.test.js",
+    "test:examples": "node --test dist-examples/pagerduty/pagerduty.test.js"
   },
   "devDependencies": {
     "@types/node": "24.19.4",

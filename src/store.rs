@@ -103,6 +103,8 @@ pub struct TaskRecord {
     pub claimed_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_id: Option<String>,
     pub round: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -214,7 +216,7 @@ struct StoredEvent {
 struct InnerStore {
     tasks: BTreeMap<String, TaskRecord>,
     events: Vec<StoredEvent>,
-    emitted_by_key: HashMap<String, (String, String)>,
+    emitted_by_key: HashMap<String, (String, String, String)>,
     next_seq: u64,
 }
 
@@ -314,7 +316,7 @@ impl InMemoryStore {
         created_at_ms: u64,
         data: Value,
         idempotency_key: Option<&str>,
-    ) -> (String, String) {
+    ) -> (String, String, String) {
         let mut guard = self.lock();
         if let Some(key) = idempotency_key
             && let Some(existing) = guard.emitted_by_key.get(key)
@@ -328,7 +330,7 @@ impl InMemoryStore {
         let record = EventRecord {
             event_id: event_id.clone(),
             name,
-            timestamp,
+            timestamp: timestamp.clone(),
             data,
         };
         guard.events.push(StoredEvent {
@@ -338,11 +340,12 @@ impl InMemoryStore {
             record,
         });
         if let Some(key) = idempotency_key {
-            guard
-                .emitted_by_key
-                .insert(key.to_owned(), (event_id.clone(), cursor.clone()));
+            guard.emitted_by_key.insert(
+                key.to_owned(),
+                (event_id.clone(), cursor.clone(), timestamp.clone()),
+            );
         }
-        (event_id, cursor)
+        (event_id, cursor, timestamp)
     }
 
     pub fn event_poll(&self, query: &EventPollQuery<'_>) -> PollPage {

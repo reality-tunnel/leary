@@ -57,6 +57,7 @@ export interface TaskRecord {
   snapshotB64?: string;
   claimedUntilMs?: number;
   claimedInput?: unknown;
+  lastEventId?: string;
   round: number;
   result?: unknown;
   error?: unknown;
@@ -98,7 +99,9 @@ export interface LearyStore {
     createdAtMs: number;
     data: unknown;
     idempotencyKey?: string | null;
-  }): Promise<{ eventId: string; cursor: string }> | { eventId: string; cursor: string };
+  }):
+    | Promise<{ eventId: string; cursor: string; timestamp?: string }>
+    | { eventId: string; cursor: string; timestamp?: string };
   eventPoll(input: {
     scope: EventScope;
     name: string;
@@ -274,7 +277,10 @@ export class InMemoryStore implements LearyStore {
     scope: EventScope;
     record: EventRecord;
   }> = [];
-  private readonly emittedByKey = new Map<string, { eventId: string; cursor: string }>();
+  private readonly emittedByKey = new Map<
+    string,
+    { eventId: string; cursor: string; timestamp: string }
+  >();
   private nextSeq = 0;
 
   taskGet(taskId: string): TaskRecord | null {
@@ -329,7 +335,7 @@ export class InMemoryStore implements LearyStore {
     createdAtMs: number;
     data: unknown;
     idempotencyKey?: string | null;
-  }): { eventId: string; cursor: string } {
+  }): { eventId: string; cursor: string; timestamp: string } {
     if (input.idempotencyKey) {
       const existing = this.emittedByKey.get(input.idempotencyKey);
       if (existing) {
@@ -352,9 +358,13 @@ export class InMemoryStore implements LearyStore {
       },
     });
     if (input.idempotencyKey) {
-      this.emittedByKey.set(input.idempotencyKey, { eventId, cursor });
+      this.emittedByKey.set(input.idempotencyKey, {
+        eventId,
+        cursor,
+        timestamp: input.timestamp,
+      });
     }
-    return { eventId, cursor };
+    return { eventId, cursor, timestamp: input.timestamp };
   }
 
   eventPoll(input: {
@@ -507,12 +517,30 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
   }
 
   let bridge = await bootBridge();
+  let rebootPromise: Promise<WasmBridge> | null = null;
   const store = options.store ?? new InMemoryStore();
   const now = options.now ?? (() => Date.now());
 
+  async function recoverBridge(failedBridge: WasmBridge): Promise<WasmBridge> {
+    if (bridge !== failedBridge && !bridge.isPoisoned()) {
+      return bridge;
+    }
+    if (rebootPromise === null) {
+      rebootPromise = bootBridge()
+        .then((fresh) => {
+          bridge = fresh;
+          return fresh;
+        })
+        .finally(() => {
+          rebootPromise = null;
+        });
+    }
+    return rebootPromise;
+  }
+
   async function ensureHealthyBridge(): Promise<WasmBridge> {
     if (bridge.isPoisoned()) {
-      bridge = await bootBridge();
+      return recoverBridge(bridge);
     }
     return bridge;
   }
@@ -538,10 +566,14 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
           result: compResult,
         });
       } catch {
-        if (!activeBridge.isPoisoned()) {
-          activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: compStepId });
+        if (activeBridge.isPoisoned()) {
+          return;
         }
-        return;
+        reply = activeBridge.call<WasmReply>({
+          cmd: "abort_step",
+          stepId: compStepId,
+          nowMs: now(),
+        });
       }
     }
   }
@@ -599,9 +631,7 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
       return step.response;
     } catch (err) {
       if (activeBridge.isPoisoned()) {
-        if (bridge === activeBridge) {
-          bridge = await bootBridge();
-        }
+        await recoverBridge(activeBridge);
       } else if (activeStepId !== null) {
         await abortActiveStep(activeBridge, activeStepId);
       }
@@ -712,7 +742,7 @@ async function executeEffect(
       return { kind: "tasks", tasks: found.tasks, hasMore: found.hasMore ?? false };
     }
     case "event_append": {
-      const { eventId, cursor } = await store.eventAppend({
+      const { eventId, cursor, timestamp } = await store.eventAppend({
         scope: effect.scope,
         name: effect.name,
         timestamp: effect.timestamp,
@@ -720,7 +750,12 @@ async function executeEffect(
         data: effect.data,
         ...(effect.idempotencyKey !== undefined ? { idempotencyKey: effect.idempotencyKey } : {}),
       });
-      return { kind: "event_appended", eventId, cursor };
+      return {
+        kind: "event_appended",
+        eventId,
+        cursor,
+        ...(timestamp !== undefined ? { timestamp } : {}),
+      };
     }
     case "event_poll": {
       const polled = await store.eventPoll({

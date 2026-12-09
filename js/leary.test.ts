@@ -499,6 +499,94 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
     /invalid command JSON/,
   );
   assert.equal(malformedStoreLeary.activeSteps(), 0);
+
+  const nestedStore = new InMemoryStore();
+  let childIdToFailWrite = "";
+  const origPut = nestedStore.taskPutIfVersion.bind(nestedStore);
+  nestedStore.taskPutIfVersion = (expectedVersion, task) => {
+    if (task.taskId === childIdToFailWrite && task.status === "failed") {
+      throw new Error("transient child write failure");
+    }
+    return origPut(expectedVersion, task);
+  };
+  const nestedAbort = new AbortController();
+  const nestedLeary = await createLeary({
+    name: "nested-abort-test",
+    version: "0.1.0",
+    wasm,
+    store: nestedStore,
+    tools: [
+      {
+        name: "child_waiter",
+        kind: "workflow",
+        source: `
+          await leary.waitEvent("ping");
+          return await leary.call("hang.child", {});
+        `,
+      },
+      {
+        name: "parent_emitter",
+        kind: "workflow",
+        source: `
+          await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
+          await leary.emitEvent("ping", {});
+          return { done: true };
+        `,
+      },
+    ],
+    capabilities: [
+      {
+        name: "hang.child",
+        handler: async () => {
+          nestedAbort.abort(new Error("parent aborted"));
+          return new Promise(() => {});
+        },
+      },
+    ],
+    events: [{ name: "ping" }],
+  });
+
+  const childStart = requireResponse(
+    await nestedLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: { name: "child_waiter", arguments: {}, _meta: TASKS_META },
+    }),
+  );
+  childIdToFailWrite = (childStart["result"] as Record<string, unknown>)["taskId"] as string;
+
+  const emitterStart = requireResponse(
+    await nestedLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: { name: "parent_emitter", arguments: {}, _meta: TASKS_META },
+    }),
+  );
+  const emitterId = (emitterStart["result"] as Record<string, unknown>)["taskId"] as string;
+
+  await assert.rejects(
+    nestedLeary.handleRequest(
+      alice,
+      {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tasks/update",
+        params: {
+          taskId: emitterId,
+          inputResponses: { req_1: { action: "accept", content: { ok: true } } },
+        },
+      },
+      { signal: nestedAbort.signal },
+    ),
+    /parent aborted/,
+  );
+  assert.equal(nestedLeary.activeSteps(), 0);
+  const emitterAfter = nestedStore.taskGet(emitterId);
+  assert.ok(emitterAfter);
+  assert.equal(emitterAfter.status, "failed");
+  assert.equal(emitterAfter.claimedUntilMs, undefined);
 });
 
 test("WASI shim rejects out-of-bounds pointers with EFAULT/EINVAL and shared filter fixtures pass", async () => {

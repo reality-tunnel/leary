@@ -263,6 +263,9 @@ pub(crate) fn validate_workflow_source(
     let standalone = format!("{ENTRY_PREFIX}{source}{ENTRY_SUFFIX}");
     rt.compile_with(&standalone, &opts)
         .map_err(|diag| format!("invalid workflow source: {}", diag.message))?;
+    let expr_wrapped = format!("void(async function(input, leary) {{\n{source}\n}});\n");
+    rt.compile_with(&expr_wrapped, &opts)
+        .map_err(|diag| format!("invalid workflow source: {}", diag.message))?;
     let class_wrapped =
         format!("class __LearyCheck {{ async m(input, leary) {{\n{source}\n}} }}\n");
     rt.compile_with(&class_wrapped, &opts)
@@ -505,6 +508,12 @@ mod tests {
 
         let balanced_breakout = "return 1; }; return { start() { return { status: 'done', value: 'hijacked' }; }, resume() { return { status: 'done', value: null }; } }; const __z = async function() {";
         assert!(validate_workflow_source(balanced_breakout, false, &limits).is_err());
+
+        let asi_class_breakout = "return 1;\n}\nObject()\n{ return { start() { return { status: 'done', value: 'hijacked' }; }, resume() { return { status: 'done', value: null }; } }; }\nzz()\n{";
+        assert!(validate_workflow_source(asi_class_breakout, false, &limits).is_err());
+
+        let comma_breakout = "return 1; }, __x = async function() {";
+        assert!(validate_workflow_source(comma_breakout, false, &limits).is_err());
 
         let tamper = r#"
             let sawPending = typeof pending !== "undefined";

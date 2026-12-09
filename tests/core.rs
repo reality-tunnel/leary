@@ -750,6 +750,7 @@ fn event_scope_isolation_and_workflow_emit_wakeups() -> Result<(), Box<dyn std::
         EffectResult::EventAppended {
             event_id: "evt_x".to_owned(),
             cursor: "99".to_owned(),
+            timestamp: None,
         },
     ) else {
         return Err("expected TaskFindWaiters".into());
@@ -1080,7 +1081,22 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         const rec = await leary.call("projects.record", { project: pick.content.project, status: "ok" });
         return { project: pick.content.project, rec };
     "#;
-    let mut replay_engine = new_engine(replay_src)?;
+    let mut replay_cfg = test_config(replay_src);
+    replay_cfg.tools.push(ToolConfig {
+        name: "two_waits".to_owned(),
+        description: None,
+        input_schema: json!({ "type": "object" }),
+        handler: ToolKind::Workflow {
+            source: r#"
+                const e1 = await leary.waitEvent("deploy.requested");
+                const e2 = await leary.waitEvent("deploy.requested");
+                return { e1: e1.eventId, ts1: e1.timestamp, e2: e2.eventId };
+            "#
+            .to_owned(),
+            typescript: false,
+        },
+    });
+    let mut replay_engine = Engine::new(replay_cfg)?;
     let replay_store = InMemoryStore::new();
     let boot_poll_step = replay_engine.start_request(
         bob(),
@@ -1095,6 +1111,17 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     )["result"]["cursor"]
         .as_str()
         .ok_or("missing replay cursor")?
+        .to_owned();
+    let step = replay_engine.start_request(
+        alice(),
+        call_with_caps(2001, "two_waits", json!({}), true, true),
+        t0,
+    );
+    let two_wait_tid = run_in_memory(&mut replay_engine, step, &replay_store, |_, _, _, _| {
+        Ok(json!({}))
+    })["result"]["taskId"]
+        .as_str()
+        .ok_or("missing two_wait task")?
         .to_owned();
     let step = replay_engine.start_request(
         alice(),
@@ -1140,7 +1167,7 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
                 data,
                 idempotency_key,
             } => {
-                let (event_id, cursor) = replay_store.event_append(
+                let (event_id, cursor, stored_ts) = replay_store.event_append(
                     scope,
                     name,
                     timestamp,
@@ -1148,7 +1175,11 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
                     data,
                     idempotency_key.as_deref(),
                 );
-                EffectResult::EventAppended { event_id, cursor }
+                EffectResult::EventAppended {
+                    event_id,
+                    cursor,
+                    timestamp: Some(stored_ts),
+                }
             }
             Effect::TaskFindWaiters {
                 event_name,
@@ -1178,6 +1209,71 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         cur = replay_engine.resume_step(step_id, res);
     }
     let (first_args, first_key) = first_cap.ok_or("expected first capability call")?;
+    assert_eq!(
+        replay_store.task_get(&two_wait_tid).map(|t| t.status),
+        Some(TaskStatus::Working)
+    );
+
+    let mut aborted_recovery_step = None;
+    let mut rec_cur = replay_engine.start_request(
+        alice(),
+        rpc(
+            2025,
+            "tasks/update",
+            json!({
+                "taskId": replay_tid,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "project": "first" } } }
+            }),
+        ),
+        t0 + 8_000,
+    );
+    while let StepOutput::NeedEffect { step_id, effect } = rec_cur {
+        let res = match effect {
+            Effect::TaskGet { task_id: tid } => {
+                if replay_store
+                    .task_get(&tid)
+                    .is_some_and(|t| t.is_claim_active(t0 + 8_000))
+                {
+                    aborted_recovery_step = Some(step_id);
+                    break;
+                }
+                EffectResult::Task {
+                    task: replay_store.task_get(&tid).map(Box::new),
+                }
+            }
+            Effect::TaskPutIfVersion {
+                expected_version,
+                task,
+            } => EffectResult::Cas {
+                ok: replay_store.task_put_if_version(expected_version, *task),
+            },
+            _ => return Err("unexpected interrupted recovery effect".into()),
+        };
+        rec_cur = replay_engine.resume_step(step_id, res);
+    }
+    let rec_fence_id = aborted_recovery_step.ok_or("expected recovery fence")?;
+    let rec_abort = replay_engine.abort_step(rec_fence_id, t0 + 8_010);
+    let _ = run_in_memory(
+        &mut replay_engine,
+        rec_abort,
+        &replay_store,
+        |_, _, _, _| Ok(json!({})),
+    );
+    let after_interrupted_rec = replay_store.task_get(&replay_tid).ok_or("missing task")?;
+    assert_eq!(after_interrupted_rec.claimed_until_ms, Some(0));
+    assert!(after_interrupted_rec.claimed_input.is_some());
+
+    let step = replay_engine.start_request(
+        alice(),
+        call_with_caps(2002, "two_waits", json!({}), true, true),
+        t0 + 9_000,
+    );
+    let late_waiter_tid = run_in_memory(&mut replay_engine, step, &replay_store, |_, _, _, _| {
+        Ok(json!({}))
+    })["result"]["taskId"]
+        .as_str()
+        .ok_or("missing late waiter")?
+        .to_owned();
 
     let mut second_cap: Option<(Value, String)> = None;
     let step = replay_engine.start_request(
@@ -1204,6 +1300,16 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     let (second_args, second_key) = second_cap.ok_or("expected recovered capability call")?;
     assert_eq!(second_args, first_args);
     assert_eq!(second_key, first_key);
+    assert_eq!(
+        replay_store.task_get(&two_wait_tid).map(|t| t.status),
+        Some(TaskStatus::Working)
+    );
+    let late_after = replay_store
+        .task_get(&late_waiter_tid)
+        .ok_or("missing late waiter")?;
+    assert_eq!(late_after.status, TaskStatus::Working);
+    assert!(late_after.last_event_id.is_some());
+
     let polled_step = replay_engine.start_request(
         bob(),
         rpc(
@@ -1223,6 +1329,110 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         polled_events["result"]["events"].as_array().map(Vec::len),
         Some(1)
     );
+    let orig_ts = polled_events["result"]["events"][0]["timestamp"]
+        .as_str()
+        .ok_or("missing orig ts")?
+        .to_owned();
+
+    let step = replay_engine.start_ingest_event(
+        EventScope {
+            tenant: Some("acme".to_owned()),
+            subject: None,
+        },
+        "deploy.requested".to_owned(),
+        json!({ "project": "second" }),
+        t0 + 11_000,
+    );
+    let _ = run_in_memory(&mut replay_engine, step, &replay_store, |_, _, _, _| {
+        Ok(json!({}))
+    });
+    let late_done = replay_store
+        .task_get(&late_waiter_tid)
+        .ok_or("missing late done")?;
+    assert_eq!(late_done.status, TaskStatus::Completed);
+    assert_eq!(
+        late_done
+            .result
+            .as_ref()
+            .and_then(|r| r["structuredContent"]["ts1"].as_str()),
+        Some(orig_ts.as_str())
+    );
+    let two_wait_done = replay_store
+        .task_get(&two_wait_tid)
+        .ok_or("missing two_wait done")?;
+    assert_eq!(two_wait_done.status, TaskStatus::Completed);
+    assert_ne!(
+        two_wait_done
+            .result
+            .as_ref()
+            .map(|r| &r["structuredContent"]["e1"]),
+        two_wait_done
+            .result
+            .as_ref()
+            .map(|r| &r["structuredContent"]["e2"])
+    );
+
+    let mut dual_cfg =
+        test_config(r#"await leary.waitEvent("deploy.requested"); return { ok: true };"#);
+    dual_cfg.max_wake_batch = 1;
+    dual_cfg.tools.push(ToolConfig {
+        name: "emit_twice".to_owned(),
+        description: None,
+        input_schema: json!({ "type": "object" }),
+        handler: ToolKind::Workflow {
+            source: r#"
+                await leary.emitEvent("deploy.requested", { project: "a" });
+                await leary.emitEvent("deploy.requested", { project: "b" });
+                return { ok: true };
+            "#
+            .to_owned(),
+            typescript: false,
+        },
+    });
+    let mut dual_engine = Engine::new(dual_cfg)?;
+    let dual_store = InMemoryStore::new();
+    let mut dual_waiters = Vec::new();
+    for i in 0..2 {
+        let step = dual_engine.start_request(
+            alice(),
+            call_with_caps(
+                250 + i,
+                "deploy_project",
+                json!({ "owner": "a" }),
+                true,
+                true,
+            ),
+            t0,
+        );
+        let tid = run_in_memory(&mut dual_engine, step, &dual_store, |_, _, _, _| {
+            Ok(json!({}))
+        })["result"]["taskId"]
+            .as_str()
+            .ok_or("missing dual waiter")?
+            .to_owned();
+        dual_waiters.push(tid);
+    }
+    let step = dual_engine.start_request(
+        alice(),
+        call_with_caps(260, "emit_twice", json!({}), true, true),
+        t0 + 10,
+    );
+    let dual_res = run_in_memory(&mut dual_engine, step, &dual_store, |_, _, _, _| {
+        Ok(json!({}))
+    });
+    assert_eq!(
+        dual_res["result"]["structuredContent"],
+        json!({ "ok": true })
+    );
+    let completed_count = dual_waiters
+        .iter()
+        .filter(|id| {
+            dual_store
+                .task_get(id)
+                .is_some_and(|t| t.status == TaskStatus::Completed)
+        })
+        .count();
+    assert_eq!(completed_count, 1);
 
     let nested_waiter_src = r#"
         await leary.waitEvent("deploy.finished");
@@ -1300,7 +1510,7 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
                 data,
                 idempotency_key,
             } => {
-                let (event_id, cursor) = nested_store.event_append(
+                let (event_id, cursor, stored_ts) = nested_store.event_append(
                     scope,
                     name,
                     timestamp,
@@ -1308,7 +1518,11 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
                     data,
                     idempotency_key.as_deref(),
                 );
-                EffectResult::EventAppended { event_id, cursor }
+                EffectResult::EventAppended {
+                    event_id,
+                    cursor,
+                    timestamp: Some(stored_ts),
+                }
             }
             Effect::TaskFindWaiters {
                 event_name,

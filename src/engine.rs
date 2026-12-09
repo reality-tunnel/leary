@@ -250,6 +250,8 @@ pub enum EffectResult {
         #[serde(rename = "eventId")]
         event_id: String,
         cursor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
     },
     EventsPolled {
         events: Vec<EventRecord>,
@@ -500,8 +502,6 @@ impl Engine {
         let mut abort = remaining.remove(0);
         abort.task.version = abort.task.version.saturating_add(1);
         abort.task.last_updated_at = format_iso8601(now_ms);
-        abort.task.claimed_until_ms = None;
-        abort.task.claimed_input = None;
 
         if abort.side_effects_started {
             let msg = "task interrupted during execution".to_owned();
@@ -509,9 +509,16 @@ impl Engine {
             abort.task.status_message = Some(msg.clone());
             abort.task.wait = None;
             abort.task.snapshot_b64 = None;
+            abort.task.claimed_until_ms = None;
+            abort.task.claimed_input = None;
             abort.task.error = Some(error_object(ERR_INTERNAL, msg));
+        } else if abort.recovered {
+            abort.task.status = TaskStatus::Working;
+            abort.task.claimed_until_ms = Some(0);
         } else {
             abort.task.status = abort.prior_status;
+            abort.task.claimed_until_ms = None;
+            abort.task.claimed_input = None;
         }
 
         let effect = Effect::TaskPutIfVersion {
@@ -879,11 +886,15 @@ impl Engine {
                 timestamp,
                 now_ms,
             } => match result {
-                EffectResult::EventAppended { event_id, cursor } => {
+                EffectResult::EventAppended {
+                    event_id,
+                    cursor,
+                    timestamp: stored_ts,
+                } => {
                     let event = EventRecord {
                         event_id,
                         name: name.clone(),
-                        timestamp,
+                        timestamp: stored_ts.unwrap_or(timestamp),
                         data,
                     };
                     let effect = Effect::TaskFindWaiters {
@@ -936,6 +947,7 @@ impl Engine {
                         .filter(|task| {
                             !task.is_expired(now_ms)
                                 && !task.is_claim_active(now_ms)
+                                && task.last_event_id.as_deref() != Some(event.event_id.as_str())
                                 && scope.matches_caller(&task.caller)
                                 && matches!(
                                     &task.wait,
@@ -968,8 +980,16 @@ impl Engine {
                 task,
                 snapshot_b64,
                 resume_value,
+                recovered,
                 wake,
-            } => self.handle_waiter_claimed(*task, snapshot_b64, resume_value, *wake, result),
+            } => self.handle_waiter_claimed(
+                *task,
+                snapshot_b64,
+                resume_value,
+                recovered,
+                *wake,
+                result,
+            ),
         }
     }
 
@@ -1048,6 +1068,9 @@ impl Engine {
                             now_ms,
                             turns: 0,
                             wake_depth: 0,
+                            wake_budget_left: self.max_wake_batch,
+                            consumed_event_id: None,
+                            recovered: false,
                             side_effects_started: false,
                             mode: WorkflowMode::Fresh {
                                 rpc_id,
@@ -1402,6 +1425,7 @@ impl Engine {
                 prior_status: TaskStatus::InputRequired,
                 snapshot_b64,
                 resume_value,
+                recovered: reuse_round,
                 now_ms,
             })),
             effect,
@@ -1419,6 +1443,7 @@ impl Engine {
             prior_status,
             snapshot_b64,
             resume_value,
+            recovered,
             now_ms,
         } = claim;
         match result {
@@ -1444,6 +1469,8 @@ impl Engine {
             task,
             snapshot_b64,
             resume_value,
+            consumed_event_id: None,
+            recovered,
             now_ms,
             wake_depth: 0,
             mode: ResumeMode::UpdateTask {
@@ -1499,6 +1526,7 @@ impl Engine {
                     task: Box::new(claimed),
                     snapshot_b64,
                     resume_value,
+                    recovered: reuse_round,
                     wake: Box::new(wake),
                 },
                 effect,
@@ -1518,7 +1546,7 @@ impl Engine {
                 }),
             },
             WakeFinish::ResumeEmitter {
-                emitting_state,
+                mut emitting_state,
                 emitted_receipt,
                 wake_budget,
                 pages_left,
@@ -1553,6 +1581,7 @@ impl Engine {
                         effect,
                     );
                 }
+                emitting_state.wake_budget_left = remaining_budget;
                 self.resume_workflow_ok(*emitting_state, &emitted_receipt)
             }
         }
@@ -1574,6 +1603,7 @@ impl Engine {
         task: TaskRecord,
         snapshot_b64: String,
         resume_value: Value,
+        recovered: bool,
         wake: WakeLoop,
         result: EffectResult,
     ) -> StepOutput {
@@ -1586,11 +1616,17 @@ impl Engine {
         let now_ms = wake.now_ms;
         let task_id = task.task_id.clone();
         let expected_version = task.version;
+        let consumed_event_id = resume_value
+            .get("eventId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
 
         self.restore_and_resume_task(ResumeTaskRequest {
             task,
             snapshot_b64,
             resume_value,
+            consumed_event_id,
+            recovered,
             now_ms,
             wake_depth: 1,
             mode: ResumeMode::WakeTask { expected_version },
@@ -1607,6 +1643,8 @@ impl Engine {
             task,
             snapshot_b64,
             resume_value,
+            consumed_event_id,
+            recovered,
             now_ms,
             wake_depth,
             mode,
@@ -1723,6 +1761,9 @@ impl Engine {
             now_ms,
             turns: 0,
             wake_depth,
+            wake_budget_left: self.max_wake_batch,
+            consumed_event_id,
+            recovered,
             side_effects_started: false,
             mode: workflow_mode,
         };
@@ -2020,14 +2061,19 @@ impl Engine {
                     timestamp,
                     data,
                 },
-                EffectResult::EventAppended { event_id, cursor },
+                EffectResult::EventAppended {
+                    event_id,
+                    cursor,
+                    timestamp: stored_ts,
+                },
             ) => {
                 let receipt = json!({ "eventId": event_id, "cursor": cursor });
-                if state.wake_depth == 0 {
+                let wake_budget = state.wake_budget_left;
+                if state.wake_depth == 0 && wake_budget > 0 {
                     let event = EventRecord {
                         event_id,
                         name: name.clone(),
-                        timestamp,
+                        timestamp: stored_ts.unwrap_or(timestamp),
                         data,
                     };
                     let now_ms = state.now_ms;
@@ -2035,7 +2081,7 @@ impl Engine {
                         event_name: name,
                         scope: scope.clone(),
                         after_task_id: None,
-                        limit: self.max_wake_batch,
+                        limit: wake_budget,
                     };
                     return self.park(
                         PendingStep::IngestFindWaiters {
@@ -2047,7 +2093,7 @@ impl Engine {
                             on_done: WakeFinish::ResumeEmitter {
                                 emitting_state: Box::new(state),
                                 emitted_receipt: receipt,
-                                wake_budget: self.max_wake_batch,
+                                wake_budget,
                                 pages_left: MAX_EMITTER_WAKE_PAGES,
                             },
                         },
@@ -2088,6 +2134,7 @@ impl Engine {
                     snapshot_b64: Some(snapshot_b64),
                     claimed_until_ms: None,
                     claimed_input: None,
+                    last_event_id: None,
                     round: state.round,
                     result: None,
                     error: None,
@@ -2109,13 +2156,18 @@ impl Engine {
             }
             other => {
                 let side_effects = state.side_effects_started;
-                self.persist_resumed_task(other, now_iso, false, side_effects, |task| {
+                let recovered = state.recovered;
+                let consumed_event_id = state.consumed_event_id;
+                self.persist_resumed_task(other, now_iso, false, side_effects, recovered, |task| {
                     task.status = status;
                     task.status_message = status_message;
                     task.wait = Some(wait);
                     task.snapshot_b64 = Some(snapshot_b64);
                     task.claimed_until_ms = None;
                     task.claimed_input = None;
+                    if let Some(eid) = consumed_event_id {
+                        task.last_event_id = Some(eid);
+                    }
                 })
             }
         }
@@ -2130,19 +2182,26 @@ impl Engine {
         let tool_result = call_tool_result(value, is_error);
         let now_iso = format_iso8601(state.now_ms);
         let side_effects = state.side_effects_started;
+        let recovered = state.recovered;
+        let consumed_event_id = state.consumed_event_id;
         match state.mode {
             WorkflowMode::Fresh { rpc_id, .. } => StepOutput::Done {
                 response: json_rpc_result(rpc_id, tool_result),
             },
-            other => self.persist_resumed_task(other, now_iso, false, side_effects, |task| {
-                task.status = TaskStatus::Completed;
-                task.status_message = None;
-                task.wait = None;
-                task.snapshot_b64 = None;
-                task.claimed_until_ms = None;
-                task.claimed_input = None;
-                task.result = Some(tool_result);
-            }),
+            other => {
+                self.persist_resumed_task(other, now_iso, false, side_effects, recovered, |task| {
+                    task.status = TaskStatus::Completed;
+                    task.status_message = None;
+                    task.wait = None;
+                    task.snapshot_b64 = None;
+                    task.claimed_until_ms = None;
+                    task.claimed_input = None;
+                    if let Some(eid) = consumed_event_id {
+                        task.last_event_id = Some(eid);
+                    }
+                    task.result = Some(tool_result);
+                })
+            }
         }
     }
 
@@ -2150,19 +2209,22 @@ impl Engine {
         let safe = sanitize_error(message);
         let now_iso = format_iso8601(state.now_ms);
         let side_effects = state.side_effects_started;
+        let recovered = state.recovered;
         match state.mode {
             WorkflowMode::Fresh { rpc_id, .. } => StepOutput::Done {
                 response: json_rpc_result(rpc_id, call_tool_result(Value::String(safe), true)),
             },
-            other => self.persist_resumed_task(other, now_iso, true, side_effects, |task| {
-                task.status = TaskStatus::Failed;
-                task.status_message = Some(safe.clone());
-                task.wait = None;
-                task.snapshot_b64 = None;
-                task.claimed_until_ms = None;
-                task.claimed_input = None;
-                task.error = Some(error_object(ERR_INTERNAL, safe));
-            }),
+            other => {
+                self.persist_resumed_task(other, now_iso, true, side_effects, recovered, |task| {
+                    task.status = TaskStatus::Failed;
+                    task.status_message = Some(safe.clone());
+                    task.wait = None;
+                    task.snapshot_b64 = None;
+                    task.claimed_until_ms = None;
+                    task.claimed_input = None;
+                    task.error = Some(error_object(ERR_INTERNAL, safe));
+                })
+            }
         }
     }
 
@@ -2172,6 +2234,7 @@ impl Engine {
         now_iso: String,
         failed: bool,
         side_effects_started: bool,
+        recovered: bool,
         mutate: impl FnOnce(&mut TaskRecord),
     ) -> StepOutput {
         match mode {
@@ -2185,6 +2248,7 @@ impl Engine {
                     expected_version,
                     task: (*base_task).clone(),
                     prior_status,
+                    recovered,
                     side_effects_started: side_effects_started || failed,
                 };
                 base_task.version = base_task.version.saturating_add(1);
@@ -2213,6 +2277,7 @@ impl Engine {
                     expected_version,
                     task: (*base_task).clone(),
                     prior_status: TaskStatus::Working,
+                    recovered,
                     side_effects_started: side_effects_started || failed,
                 };
                 let task_id = base_task.task_id.clone();
@@ -2253,6 +2318,7 @@ impl Engine {
             expected_version,
             task: task.clone(),
             prior_status: TaskStatus::Working,
+            recovered: false,
             side_effects_started: true,
         };
         task.version = task.version.saturating_add(1);
@@ -2441,7 +2507,7 @@ pub fn run_in_memory(
                 data,
                 idempotency_key,
             } => {
-                let (event_id, cursor) = store.event_append(
+                let (event_id, cursor, stored_ts) = store.event_append(
                     scope,
                     name,
                     timestamp,
@@ -2449,7 +2515,11 @@ pub fn run_in_memory(
                     data,
                     idempotency_key.as_deref(),
                 );
-                EffectResult::EventAppended { event_id, cursor }
+                EffectResult::EventAppended {
+                    event_id,
+                    cursor,
+                    timestamp: Some(stored_ts),
+                }
             }
             Effect::EventPoll {
                 scope,
@@ -2572,6 +2642,7 @@ enum PendingStep {
         task: Box<TaskRecord>,
         snapshot_b64: String,
         resume_value: Value,
+        recovered: bool,
         wake: Box<WakeLoop>,
     },
 }
@@ -2682,6 +2753,7 @@ struct TaskUpdateClaim {
     prior_status: TaskStatus,
     snapshot_b64: String,
     resume_value: Value,
+    recovered: bool,
     now_ms: u64,
 }
 
@@ -2700,6 +2772,8 @@ struct ResumeTaskRequest {
     task: TaskRecord,
     snapshot_b64: String,
     resume_value: Value,
+    consumed_event_id: Option<String>,
+    recovered: bool,
     now_ms: u64,
     wake_depth: u8,
     mode: ResumeMode,
@@ -2724,6 +2798,7 @@ struct ClaimedAbort {
     expected_version: u64,
     task: TaskRecord,
     prior_status: TaskStatus,
+    recovered: bool,
     side_effects_started: bool,
 }
 
@@ -2739,6 +2814,9 @@ struct WorkflowState {
     now_ms: u64,
     turns: u32,
     wake_depth: u8,
+    wake_budget_left: usize,
+    consumed_event_id: Option<String>,
+    recovered: bool,
     side_effects_started: bool,
     mode: WorkflowMode,
 }
@@ -2782,6 +2860,7 @@ impl WorkflowState {
 
     fn into_claimed_aborts(self) -> Vec<ClaimedAbort> {
         let side_effects_started = self.side_effects_started;
+        let recovered = self.recovered;
         match self.mode {
             WorkflowMode::UpdateTask {
                 expected_version,
@@ -2792,6 +2871,7 @@ impl WorkflowState {
                 expected_version,
                 task: *base_task,
                 prior_status,
+                recovered,
                 side_effects_started,
             }],
             WorkflowMode::WakeTask {
@@ -2803,6 +2883,7 @@ impl WorkflowState {
                     expected_version,
                     task: *base_task,
                     prior_status: TaskStatus::Working,
+                    recovered,
                     side_effects_started,
                 }];
                 out.extend(wake.on_done.into_claimed_aborts());

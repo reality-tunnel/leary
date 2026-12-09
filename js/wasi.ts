@@ -79,12 +79,7 @@ export function createWasiImports(getMemory: () => WebAssembly.Memory): WebAssem
         return ESUCCESS;
       },
 
-      fd_write(
-        fd: number,
-        rawIovsPtr: number,
-        rawIovsLen: number,
-        rawNwrittenPtr: number,
-      ): number {
+      fd_write(fd: number, rawIovsPtr: number, rawIovsLen: number, rawNwrittenPtr: number): number {
         if (fd !== 1 && fd !== 2) {
           return EBADF;
         }

@@ -32,8 +32,5 @@ export interface LearyGuestContext {
     eventName: string,
     filter?: Record<string, unknown>,
   ): Promise<EventOccurrence<TData>>;
-  emitEvent(
-    eventName: string,
-    payload: Record<string, unknown>,
-  ): Promise<EmittedEventReceipt>;
+  emitEvent(eventName: string, payload: Record<string, unknown>): Promise<EmittedEventReceipt>;
 }

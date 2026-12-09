@@ -24,11 +24,17 @@
     "build:wasm": "cargo build -p leary-wasm --target wasm32-wasip1 --release",
     "build:ts": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('target/wasm32-wasip1/release/leary_wasm.wasm','dist/leary.wasm')\"",
     "build": "npm run build:wasm && npm run build:ts",
+    "fmt": "oxfmt js",
+    "fmt:check": "oxfmt --check js",
+    "lint": "oxlint --type-aware --tsconfig tsconfig.test.json --deny-warnings js",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "node --test dist-test/leary.test.js"
   },
   "devDependencies": {
     "@types/node": "24.19.4",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
     "typescript": "6.0.3"
   }
 }

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import {
   InMemoryStore,
   LearyError,
+  createHttpHandler,
   createLeary,
   matchesFilter,
   type Caller,
@@ -618,4 +621,416 @@ test("WASI shim rejects out-of-bounds pointers with EFAULT/EINVAL and shared fil
   for (const c of cases) {
     assert.equal(matchesFilter(c.filter, c.data), c.expected, `filter case failed: ${c.name}`);
   }
+});
+
+test("createHttpHandler serves MCP 2026-07-28 over real HTTP loopback and enforces security boundaries", async () => {
+  const wasm = await loadTestWasm();
+  const store = new InMemoryStore();
+  const clock = { now: 1_700_000_000_000 };
+  const recorded: Array<{ cap: string; caller: Caller; key: string }> = [];
+  const leary = await createLeary(makeOptions(wasm, store, clock, recorded));
+
+  assert.throws(
+    () => createHttpHandler(leary, { authenticate: () => null, allowedOrigins: ["*"] }),
+    /invalid allowed origin/,
+  );
+  assert.throws(
+    () =>
+      createHttpHandler(leary, {
+        authenticate: () => null,
+        allowedOrigins: ["https://app.example.com/path"],
+      }),
+    /invalid allowed origin/,
+  );
+  assert.throws(
+    () => createHttpHandler(leary, { authenticate: () => null, maxBodyBytes: 0 }),
+    /maxBodyBytes/,
+  );
+
+  const tokens = new Map<string, Caller>([
+    ["Bearer tok-alice", { subject: "alice", tenant: "acme" }],
+    ["Bearer tok-bob", { subject: "bob", tenant: "acme" }],
+  ]);
+
+  const handle = createHttpHandler(leary, {
+    authenticate: (req) => {
+      const auth = req.headers.get("authorization");
+      if (auth === "Bearer explode") {
+        throw new Error("postgres://secret:pw@internal:5432/auth");
+      }
+      if (auth === "Bearer banned") {
+        return new Response("account suspended", { status: 403 });
+      }
+      if (auth === "Bearer empty-sub") {
+        return { subject: "" };
+      }
+      return auth !== null ? (tokens.get(auth) ?? null) : null;
+    },
+    wwwAuthenticate: 'Bearer realm="leary"',
+  });
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      const origin = `http://${req.headers.host ?? "127.0.0.1"}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else if (v !== undefined) {
+          headers.set(k, v);
+        }
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+      const method = req.method ?? "GET";
+      const init: RequestInit = { method, headers };
+      if (method !== "GET" && method !== "HEAD" && chunks.length > 0) {
+        init.body = Buffer.concat(chunks);
+      }
+      const webRes = await handle(new Request(`${origin}${req.url ?? "/mcp"}`, init));
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const buf = Buffer.from(await webRes.arrayBuffer());
+      res.end(buf);
+    })();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const endpoint = `http://127.0.0.1:${port}/mcp`;
+
+  try {
+    const discoverRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }),
+    });
+    assert.equal(discoverRes.status, 200);
+    assert.equal(discoverRes.headers.get("cache-control"), "no-store");
+    const discoverJson = (await discoverRes.json()) as Record<string, unknown>;
+    assert.deepEqual((discoverJson["result"] as Record<string, unknown>)["supportedVersions"], [
+      "2026-07-28",
+    ]);
+
+    const notifRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.equal(await notifRes.text(), "");
+
+    const startRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json; charset=utf-8",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "deploy_project", arguments: { owner: "ada" }, _meta: TASKS_META },
+      }),
+    });
+    assert.equal(startRes.status, 200);
+    const startJson = (await startRes.json()) as Record<string, unknown>;
+    const taskId = (startJson["result"] as Record<string, unknown>)["taskId"] as string;
+    assert.ok(taskId);
+
+    const bobGet = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-bob",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tasks/get", params: { taskId } }),
+    });
+    assert.equal(bobGet.status, 200);
+    const bobJson = (await bobGet.json()) as Record<string, unknown>;
+    assert.equal((bobJson["error"] as Record<string, unknown>)["code"], -32602);
+
+    const updateRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tasks/update",
+        params: {
+          taskId,
+          inputResponses: { req_1: { action: "accept", content: { project: "beta" } } },
+        },
+      }),
+    });
+    assert.equal(updateRes.status, 200);
+
+    await leary.ingestEvent({ tenant: "acme" }, "deploy.finished", {
+      project: "beta",
+      status: "live",
+    });
+
+    const doneRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tasks/get", params: { taskId } }),
+    });
+    const doneJson = (await doneRes.json()) as Record<string, unknown>;
+    const doneResult = doneJson["result"] as Record<string, unknown>;
+    assert.equal(doneResult["status"], "completed");
+    assert.deepEqual((doneResult["result"] as Record<string, unknown>)["structuredContent"], {
+      project: "beta",
+      status: "live",
+      receipt: { saved: true, project: "beta", status: "live" },
+    });
+
+    const getRes = await fetch(endpoint, { method: "GET" });
+    assert.equal(getRes.status, 405);
+    assert.equal(getRes.headers.get("allow"), "POST");
+
+    const delRes = await fetch(endpoint, { method: "DELETE" });
+    assert.equal(delRes.status, 405);
+
+    const noAuth = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(noAuth.status, 401);
+    assert.equal(noAuth.headers.get("www-authenticate"), 'Bearer realm="leary"');
+
+    const custom403 = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer banned", "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(custom403.status, 403);
+    assert.equal(custom403.headers.get("cache-control"), "no-store");
+
+    const explodeAuth = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer explode", "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(explodeAuth.status, 500);
+    assert.equal(await explodeAuth.text(), "authentication failed");
+
+    const emptySub = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer empty-sub", "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(emptySub.status, 401);
+
+    const badCt = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "text/plain" },
+      body: "{}",
+    });
+    assert.equal(badCt.status, 415);
+
+    const badAccept = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+        Accept: "application/json;q=0, */*;q=0.9",
+      },
+      body: "{}",
+    });
+    assert.equal(badAccept.status, 406);
+
+    const badVersion = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-03-26",
+      },
+      body: "{}",
+    });
+    assert.equal(badVersion.status, 400);
+
+    const badJson = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: "{not-json",
+    });
+    assert.equal(badJson.status, 400);
+    const badJsonBody = (await badJson.json()) as Record<string, unknown>;
+    assert.equal((badJsonBody["error"] as Record<string, unknown>)["code"], -32700);
+
+    const batchJson = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]),
+    });
+    assert.equal(batchJson.status, 400);
+    const batchBody = (await batchJson.json()) as Record<string, unknown>;
+    assert.equal((batchBody["error"] as Record<string, unknown>)["code"], -32600);
+
+    const blockedOrigin = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Origin: "https://evil.example",
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }),
+    });
+    assert.equal(blockedOrigin.status, 403);
+    assert.equal(blockedOrigin.headers.get("access-control-allow-origin"), null);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  const corsHandle = createHttpHandler(leary, {
+    authenticate: () => ({ subject: "alice", tenant: "acme" }),
+    allowedOrigins: ["https://app.example.com"],
+    maxBodyBytes: 64,
+  });
+
+  const preflightOk = await corsHandle(
+    new Request("https://api.example.com/mcp", {
+      method: "OPTIONS",
+      headers: { Origin: "https://app.example.com" },
+    }),
+  );
+  assert.equal(preflightOk.status, 204);
+  assert.equal(preflightOk.headers.get("access-control-allow-origin"), "https://app.example.com");
+  assert.equal(preflightOk.headers.get("vary"), "Origin");
+
+  const preflightBad = await corsHandle(
+    new Request("https://api.example.com/mcp", {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    }),
+  );
+  assert.equal(preflightBad.status, 403);
+
+  const corsPost = await corsHandle(
+    new Request("https://api.example.com/mcp", {
+      method: "POST",
+      headers: {
+        Origin: "https://app.example.com",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    }),
+  );
+  assert.equal(corsPost.status, 200);
+  assert.equal(corsPost.headers.get("access-control-allow-origin"), "https://app.example.com");
+
+  const bigStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("x".repeat(40)));
+      controller.enqueue(new TextEncoder().encode("y".repeat(40)));
+      controller.close();
+    },
+  });
+  const tooLargeStream = await corsHandle(
+    new Request("https://api.example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bigStream,
+      duplex: "half",
+    } as RequestInit),
+  );
+  assert.equal(tooLargeStream.status, 413);
+
+  const abortStore = new InMemoryStore();
+  const reqAbort = new AbortController();
+  const abortLeary = await createLeary({
+    name: "http-abort-test",
+    version: "0.1.0",
+    wasm,
+    store: abortStore,
+    tools: [
+      {
+        name: "hang_task",
+        kind: "workflow",
+        source: `
+          await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
+          return await leary.call("hang.http", {});
+        `,
+      },
+    ],
+    capabilities: [
+      {
+        name: "hang.http",
+        handler: async () => {
+          reqAbort.abort(new Error("client hung up"));
+          return new Promise(() => {});
+        },
+      },
+    ],
+  });
+  const abortHandle = createHttpHandler(abortLeary, {
+    authenticate: () => ({ subject: "alice", tenant: "acme" }),
+  });
+
+  const startedRes = await abortHandle(
+    new Request("https://api.example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "hang_task", arguments: {}, _meta: TASKS_META },
+      }),
+    }),
+  );
+  const startedJson = (await startedRes.json()) as Record<string, unknown>;
+  const abortTaskId = (startedJson["result"] as Record<string, unknown>)["taskId"] as string;
+
+  const abortedRes = await abortHandle(
+    new Request("https://api.example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: reqAbort.signal,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tasks/update",
+        params: {
+          taskId: abortTaskId,
+          inputResponses: { req_1: { action: "accept", content: { ok: true } } },
+        },
+      }),
+    }),
+  );
+  assert.equal(abortedRes.status, 408);
+  assert.equal(abortLeary.activeSteps(), 0);
+  const abortedTask = abortStore.taskGet(abortTaskId);
+  assert.ok(abortedTask);
+  assert.equal(abortedTask.status, "failed");
 });

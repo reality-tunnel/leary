@@ -1,5 +1,6 @@
 import { WasmBridge } from "./wasm.js";
 
+export { createHttpHandler, type HttpHandlerOptions } from "./http.js";
 export type {
   ElicitResult,
   EmittedEventReceipt,

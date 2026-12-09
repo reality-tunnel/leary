@@ -271,11 +271,10 @@ test("leary.wasm runs direct tools, tasks across Wasm instances, SEP-3415 events
   assert.equal((updateRes["result"] as Record<string, unknown>)["resultType"], "complete");
 
   clock.now += 100;
-  const ingested = await instanceA.ingestEvent(
-    { tenant: "acme" },
-    "deploy.finished",
-    { project: "beta", status: "live" },
-  );
+  const ingested = await instanceA.ingestEvent({ tenant: "acme" }, "deploy.finished", {
+    project: "beta",
+    status: "live",
+  });
   assert.equal(ingested.ok, true);
   assert.deepEqual(ingested.resumedTaskIds, [taskId]);
 
@@ -592,16 +591,24 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
 test("WASI shim rejects out-of-bounds pointers with EFAULT/EINVAL and shared filter fixtures pass", async () => {
   const mem = new WebAssembly.Memory({ initial: 1 });
   const imports = createWasiImports(() => mem);
-  const wasi = imports["wasi_snapshot_preview1"] as Record<string, (...args: unknown[]) => number>;
+  const wasi = imports["wasi_snapshot_preview1"] as {
+    clock_time_get: (clockId: number, precision: bigint, outPtr: number) => number;
+    random_get: (bufPtr: number, bufLen: number) => number;
+    environ_sizes_get: (countPtr: number, sizePtr: number) => number;
+    fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => number;
+  };
   const size = mem.buffer.byteLength;
 
-  assert.equal(wasi["clock_time_get"]!(0, 0n, size - 4), 21);
-  assert.equal(wasi["random_get"]!(size - 4, 16), 21);
-  assert.equal(wasi["environ_sizes_get"]!(size - 2, 0), 21);
-  assert.equal(wasi["fd_write"]!(1, 0, 2000, 0), 28);
-  assert.equal(wasi["fd_write"]!(1, size - 4, 1, 0), 21);
+  assert.equal(wasi.clock_time_get(0, 0n, size - 4), 21);
+  assert.equal(wasi.random_get(size - 4, 16), 21);
+  assert.equal(wasi.environ_sizes_get(size - 2, 0), 21);
+  assert.equal(wasi.fd_write(1, 0, 2000, 0), 28);
+  assert.equal(wasi.fd_write(1, size - 4, 1, 0), 21);
 
-  const raw = await readFile(new URL("../tests/fixtures/filter_cases.json", import.meta.url), "utf8");
+  const raw = await readFile(
+    new URL("../tests/fixtures/filter_cases.json", import.meta.url),
+    "utf8",
+  );
   const cases = JSON.parse(raw) as Array<{
     name: string;
     filter: unknown;

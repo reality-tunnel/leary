@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use leary::{
-    Caller, CapabilityConfig, Engine, EventConfig, EventScope, InMemoryStore, ServerConfig,
-    ToolConfig, ToolKind, VmLimits, run_in_memory,
+    Caller, CapabilityConfig, CapabilityError, Engine, EventConfig, EventScope, InMemoryStore,
+    ServerConfig, ToolConfig, ToolKind, VmLimits, run_in_memory,
 };
+use rmcp::ServiceError;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, GetTaskParams,
-    ProtocolVersion, TaskPayload, TaskStatus, UpdateTaskParams,
+    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ErrorCode,
+    GetTaskParams, ProtocolVersion, TaskPayload, TaskStatus, UpdateTaskParams,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
 use serde_json::{Value, json};
@@ -79,17 +80,64 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
         limits: VmLimits::default(),
         task_ttl_ms: Some(60_000),
         poll_interval_ms: Some(100),
+        claim_lease_ms: 30_000,
         max_event_poll_limit: 50,
+        max_event_poll_bytes: 1024 * 1024,
         max_step_turns: 64,
+        max_wake_batch: 16,
+        max_active_steps: 64,
     })
 }
 
-fn handle_cap(cap: &str, _caller: &Caller, args: Value, _key: &str) -> Result<Value, String> {
+fn handle_cap(
+    cap: &str,
+    _caller: &Caller,
+    args: Value,
+    _key: &str,
+) -> Result<Value, CapabilityError> {
     match cap {
         "host.echo" => Ok(json!({ "echoed": args["msg"] })),
         "projects.list" => Ok(json!(["alpha", "beta"])),
-        _ => Err("unknown capability".to_owned()),
+        _ => Err(CapabilityError::Internal),
     }
+}
+
+fn spawn_pipe_server(
+    engine: Arc<Mutex<Engine>>,
+    store: Arc<InMemoryStore>,
+    caller: Caller,
+    now_ms: u64,
+    server_io: tokio::io::DuplexStream,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (read_half, mut write_half) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read_half).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let response = {
+                let mut eng = engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let step = eng.start_request(caller.clone(), req, now_ms);
+                run_in_memory(&mut eng, step, &store, handle_cap)
+            };
+            if response.is_null() {
+                continue;
+            }
+            if let Ok(mut encoded) = serde_json::to_vec(&response) {
+                encoded.push(b'\n');
+                if write_half.write_all(&encoded).await.is_err() {
+                    break;
+                }
+                let _ = write_half.flush().await;
+            }
+        }
+    })
 }
 
 #[tokio::test]
@@ -104,40 +152,13 @@ async fn real_rmcp_2026_07_28_client_drives_leary_tools_and_tasks()
     let now_ms = 1_700_000_000_000u64;
 
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-
-    let srv_engine = Arc::clone(&engine);
-    let srv_store = Arc::clone(&store);
-    let srv_caller = caller.clone();
-    let server_task = tokio::spawn(async move {
-        let (read_half, mut write_half) = tokio::io::split(server_io);
-        let mut lines = BufReader::new(read_half).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(req) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            // Notifications have no "id" and expect no JSON-RPC response.
-            if req.get("id").is_none() {
-                continue;
-            }
-            let response = {
-                let mut eng = srv_engine
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let step = eng.start_request(srv_caller.clone(), req, now_ms);
-                run_in_memory(&mut eng, step, &srv_store, handle_cap)
-            };
-            if let Ok(mut encoded) = serde_json::to_vec(&response) {
-                encoded.push(b'\n');
-                if write_half.write_all(&encoded).await.is_err() {
-                    break;
-                }
-                let _ = write_half.flush().await;
-            }
-        }
-    });
+    let server_task = spawn_pipe_server(
+        Arc::clone(&engine),
+        Arc::clone(&store),
+        caller.clone(),
+        now_ms,
+        server_io,
+    );
 
     let caps = ClientCapabilities::builder()
         .enable_elicitation()
@@ -235,5 +256,40 @@ async fn real_rmcp_2026_07_28_client_drives_leary_tools_and_tasks()
 
     client.cancel().await?;
     let _ = server_task.await;
+
+    let (client2_io, server2_io) = tokio::io::duplex(64 * 1024);
+    let server2_task = spawn_pipe_server(engine, store, caller, now_ms, server2_io);
+    let no_tasks_client = ClientConfig::new(
+        ClientCapabilities::builder().enable_elicitation().build(),
+        rmcp::model::Implementation::new("no-tasks-client", "0.1.0"),
+    )
+    .serve_with_lifecycle(
+        client2_io,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await?;
+
+    let mut deploy_args = serde_json::Map::new();
+    deploy_args.insert("owner".to_owned(), json!("ada"));
+    let err = no_tasks_client
+        .call_tool_once(CallToolRequestParams::new("deploy_project").with_arguments(deploy_args))
+        .await;
+    match err {
+        Err(ServiceError::McpError(err_data)) => {
+            assert_eq!(err_data.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
+            let req_caps = err_data
+                .data
+                .as_ref()
+                .and_then(|d| d.get("requiredCapabilities"))
+                .ok_or("missing requiredCapabilities")?;
+            assert!(req_caps["extensions"]["io.modelcontextprotocol/tasks"].is_object());
+        }
+        other => return Err(format!("expected -32021 MCP error, got {other:?}").into()),
+    }
+
+    no_tasks_client.cancel().await?;
+    let _ = server2_task.await;
     Ok(())
 }

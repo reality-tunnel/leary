@@ -16,11 +16,8 @@ pub struct Caller {
 }
 
 impl Caller {
-    pub fn local() -> Self {
-        Self {
-            subject: "local".to_owned(),
-            tenant: None,
-        }
+    pub fn is_valid(&self) -> bool {
+        !self.subject.is_empty() && !matches!(self.tenant.as_deref(), Some(""))
     }
 
     pub fn event_scope(&self) -> EventScope {
@@ -37,7 +34,7 @@ impl Caller {
     }
 }
 
-/// Partition scope for event storage and matching.
+/// Partition scope for event storage and matching. Exactly one of `tenant` or `subject` must be set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventScope {
@@ -48,18 +45,18 @@ pub struct EventScope {
 }
 
 impl EventScope {
+    pub fn is_valid(&self) -> bool {
+        matches!(
+            (self.tenant.as_deref(), self.subject.as_deref()),
+            (Some(t), None) if !t.is_empty()
+        ) || matches!(
+            (self.tenant.as_deref(), self.subject.as_deref()),
+            (None, Some(s)) if !s.is_empty()
+        )
+    }
+
     pub fn matches_caller(&self, caller: &Caller) -> bool {
-        if let Some(tenant) = &self.tenant
-            && caller.tenant.as_deref() != Some(tenant.as_str())
-        {
-            return false;
-        }
-        if let Some(subject) = &self.subject
-            && caller.subject != *subject
-        {
-            return false;
-        }
-        true
+        self.is_valid() && caller.is_valid() && *self == caller.event_scope()
     }
 }
 
@@ -102,6 +99,8 @@ pub struct TaskRecord {
     pub wait: Option<WaitCondition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_until_ms: Option<u64>,
     pub round: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -115,16 +114,23 @@ impl TaskRecord {
             .is_some_and(|ttl| now_ms > self.created_at_ms.saturating_add(ttl))
     }
 
-    pub fn to_create_task_result(&self) -> Value {
-        let mut map = self.base_wire_fields();
-        map.insert("resultType".to_owned(), json!("task"));
-        Value::Object(map)
+    pub fn is_claim_active(&self, now_ms: u64) -> bool {
+        self.claimed_until_ms.is_some_and(|until| now_ms < until)
     }
 
-    pub fn to_get_task_result(&self) -> Value {
-        let mut map = self.base_wire_fields();
+    pub fn to_get_task_result(&self, now_ms: u64) -> Value {
+        let effective_status = if self.status == TaskStatus::Working
+            && self.claimed_until_ms.is_some()
+            && !self.is_claim_active(now_ms)
+            && matches!(&self.wait, Some(WaitCondition::InputRequired { .. }))
+        {
+            TaskStatus::InputRequired
+        } else {
+            self.status
+        };
+        let mut map = self.base_wire_fields(effective_status);
         map.insert("resultType".to_owned(), json!("complete"));
-        match self.status {
+        match effective_status {
             TaskStatus::Working | TaskStatus::Cancelled => {}
             TaskStatus::InputRequired => {
                 if let Some(WaitCondition::InputRequired {
@@ -152,12 +158,18 @@ impl TaskRecord {
         Value::Object(map)
     }
 
-    fn base_wire_fields(&self) -> serde_json::Map<String, Value> {
+    pub fn to_create_task_result(&self) -> Value {
+        let mut map = self.base_wire_fields(self.status);
+        map.insert("resultType".to_owned(), json!("task"));
+        Value::Object(map)
+    }
+
+    fn base_wire_fields(&self, status: TaskStatus) -> serde_json::Map<String, Value> {
         let mut map = serde_json::Map::new();
         map.insert("taskId".to_owned(), json!(self.task_id));
         map.insert(
             "status".to_owned(),
-            serde_json::to_value(self.status).unwrap_or_else(|_| json!("working")),
+            serde_json::to_value(status).unwrap_or_else(|_| json!("working")),
         );
         if let Some(msg) = &self.status_message {
             map.insert("statusMessage".to_owned(), json!(msg));
@@ -186,12 +198,12 @@ pub struct EventRecord {
     pub name: String,
     pub timestamp: String,
     pub data: Value,
-    pub cursor: String,
 }
 
 #[derive(Debug, Clone)]
 struct StoredEvent {
     seq: u64,
+    created_at_ms: u64,
     scope: EventScope,
     record: EventRecord,
 }
@@ -207,6 +219,24 @@ struct InnerStore {
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
     inner: Mutex<InnerStore>,
+}
+
+pub struct EventPollQuery<'a> {
+    pub scope: &'a EventScope,
+    pub name: &'a str,
+    pub arguments: Option<&'a Value>,
+    pub after_cursor: Option<&'a str>,
+    pub max_age_ms: Option<u64>,
+    pub now_ms: u64,
+    pub limit: usize,
+    pub max_bytes: usize,
+}
+
+pub struct PollPage {
+    pub events: Vec<EventRecord>,
+    pub cursor: String,
+    pub truncated: bool,
+    pub has_more: bool,
 }
 
 impl InMemoryStore {
@@ -234,21 +264,42 @@ impl InMemoryStore {
         }
     }
 
-    pub fn task_find_waiters(&self, event_name: &str, scope: &EventScope) -> Vec<TaskRecord> {
+    pub fn task_find_waiters(
+        &self,
+        event_name: &str,
+        scope: &EventScope,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> (Vec<TaskRecord>, bool) {
+        if !scope.is_valid() || limit == 0 {
+            return (Vec::new(), false);
+        }
         let guard = self.lock();
-        guard
-            .tasks
-            .values()
-            .filter(|task| {
-                task.status == TaskStatus::Working
-                    && matches!(
-                        &task.wait,
-                        Some(WaitCondition::Event { event_name: wanted, .. }) if wanted == event_name
-                    )
-                    && scope.matches_caller(&task.caller)
-            })
-            .cloned()
-            .collect()
+        let mut matched = Vec::new();
+        let mut has_more = false;
+        for task in guard.tasks.values() {
+            if after_task_id.is_some_and(|after| task.task_id.as_str() <= after) {
+                continue;
+            }
+            if task.status != TaskStatus::Working {
+                continue;
+            }
+            if !matches!(
+                &task.wait,
+                Some(WaitCondition::Event { event_name: wanted, .. }) if wanted == event_name
+            ) {
+                continue;
+            }
+            if !scope.matches_caller(&task.caller) {
+                continue;
+            }
+            if matched.len() >= limit {
+                has_more = true;
+                break;
+            }
+            matched.push(task.clone());
+        }
+        (matched, has_more)
     }
 
     pub fn event_append(
@@ -256,6 +307,7 @@ impl InMemoryStore {
         scope: EventScope,
         name: String,
         timestamp: String,
+        created_at_ms: u64,
         data: Value,
     ) -> (String, String) {
         let mut guard = self.lock();
@@ -268,50 +320,79 @@ impl InMemoryStore {
             name,
             timestamp,
             data,
-            cursor: cursor.clone(),
         };
-        guard.events.push(StoredEvent { seq, scope, record });
+        guard.events.push(StoredEvent {
+            seq,
+            created_at_ms,
+            scope,
+            record,
+        });
         (event_id, cursor)
     }
 
-    pub fn event_poll(
-        &self,
-        scope: &EventScope,
-        name: &str,
-        arguments: Option<&Value>,
-        after_cursor: Option<&str>,
-        limit: usize,
-    ) -> (Vec<EventRecord>, Option<String>, bool) {
+    pub fn event_poll(&self, query: &EventPollQuery<'_>) -> PollPage {
         let guard = self.lock();
-        let after_seq = after_cursor
-            .and_then(|c| c.parse::<u64>().ok())
-            .unwrap_or(0);
+        let Some(raw_cursor) = query.after_cursor else {
+            return PollPage {
+                events: Vec::new(),
+                cursor: guard.next_seq.to_string(),
+                truncated: false,
+                has_more: false,
+            };
+        };
+
+        let after_seq = raw_cursor.parse::<u64>().unwrap_or(u64::MAX);
+        let min_ts = query.max_age_ms.map(|age| query.now_ms.saturating_sub(age));
+
         let mut matched = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut last_seq = after_seq;
+        let mut truncated = false;
+        let mut has_more = false;
+
         for stored in &guard.events {
             if stored.seq <= after_seq {
                 continue;
             }
-            if stored.record.name != name {
+            if stored.record.name != query.name || stored.scope != *query.scope {
                 continue;
             }
-            if stored.scope != *scope {
-                continue;
-            }
-            if let Some(filter) = arguments
+            if let Some(filter) = query.arguments
                 && !matches_filter(filter, &stored.record.data)
             {
                 continue;
             }
-            matched.push(stored.record.clone());
-            if matched.len() >= limit {
+            if min_ts.is_some_and(|min| stored.created_at_ms < min) {
+                truncated = true;
+                last_seq = stored.seq;
+                continue;
+            }
+            let item_bytes = serde_json::to_vec(&stored.record)
+                .map(|b| b.len())
+                .unwrap_or(0);
+            if matched.len() >= query.limit
+                || (!matched.is_empty() && total_bytes.saturating_add(item_bytes) > query.max_bytes)
+            {
+                has_more = true;
                 break;
             }
+            total_bytes = total_bytes.saturating_add(item_bytes);
+            last_seq = stored.seq;
+            matched.push(stored.record.clone());
         }
-        let next_cursor = matched
-            .last()
-            .map(|e| e.cursor.clone())
-            .or_else(|| after_cursor.map(str::to_owned));
-        (matched, next_cursor, false)
+
+        let cursor = if has_more {
+            last_seq.to_string()
+        } else {
+            guard.next_seq.max(last_seq).to_string()
+        };
+
+        PollPage {
+            events: matched,
+            cursor,
+            truncated,
+            has_more,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, InnerStore> {
@@ -327,6 +408,13 @@ pub fn matches_filter(filter: &Value, data: &Value) -> bool {
         (Value::Object(f_map), Value::Object(d_map)) => f_map
             .iter()
             .all(|(k, fv)| d_map.get(k).is_some_and(|dv| matches_filter(fv, dv))),
+        (Value::Array(f_arr), Value::Array(d_arr)) => {
+            f_arr.len() == d_arr.len()
+                && f_arr
+                    .iter()
+                    .zip(d_arr.iter())
+                    .all(|(a, b)| matches_filter(a, b))
+        }
         (f, d) => f == d,
     }
 }

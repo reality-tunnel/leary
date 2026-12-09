@@ -1,6 +1,8 @@
-use psychoscript::{Data, Limits, ProgramOptions, Runtime, Session, from_bytes, to_bytes};
+use psychoscript::{
+    Data, DiagnosticKind, Limits, ProgramOptions, Runtime, Session, from_bytes, to_bytes,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,9 +52,34 @@ impl Default for VmLimits {
     }
 }
 
+impl VmLimits {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_steps == 0 {
+            return Err("limits.maxSteps must be >= 1".to_owned());
+        }
+        if self.max_heap_bytes == 0 {
+            return Err("limits.maxHeapBytes must be >= 1".to_owned());
+        }
+        if self.max_output_bytes == 0 {
+            return Err("limits.maxOutputBytes must be >= 1".to_owned());
+        }
+        if self.max_snapshot_bytes == 0 {
+            return Err("limits.maxSnapshotBytes must be >= 1".to_owned());
+        }
+        if self.timeout_ms == 0 {
+            return Err("limits.timeoutMs must be >= 1".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn max_snapshot_base64_len(&self) -> usize {
+        self.max_snapshot_bytes.div_ceil(3).saturating_mul(4)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum VmTurn {
+pub(crate) enum VmTurn {
     Done {
         value: Value,
     },
@@ -86,6 +113,7 @@ pub enum VmTurn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmError {
     Compile(String),
+    Limit(String),
     Runtime(String),
     SnapshotTooLarge { bytes: usize, max: usize },
     Snapshot(String),
@@ -94,7 +122,9 @@ pub enum VmError {
 impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Compile(msg) | Self::Runtime(msg) | Self::Snapshot(msg) => f.write_str(msg),
+            Self::Compile(msg) | Self::Limit(msg) | Self::Runtime(msg) | Self::Snapshot(msg) => {
+                f.write_str(msg)
+            }
             Self::SnapshotTooLarge { bytes, max } => {
                 write!(f, "snapshot size {bytes} exceeds limit {max}")
             }
@@ -102,111 +132,130 @@ impl std::fmt::Display for VmError {
     }
 }
 
-pub struct WorkflowSession {
+pub(crate) struct WorkflowSession {
     session: Session,
     max_snapshot_bytes: usize,
 }
 
-const HARNESS_PREFIX: &str = r#"
-let __leary_pending = null;
-let __leary_outcome = null;
+const ENTRY_PREFIX: &str = "const __leary_entry = async function(input, leary) {\n";
+const ENTRY_SUFFIX: &str = "\n};\n";
 
-function __leary_pause(status, payload) {
-  if (__leary_pending !== null) {
-    return Promise.reject(new Error("concurrent leary operations are not supported"));
+const HARNESS_BODY: &str = r#"
+return (function(entry) {
+  const $Promise = Promise;
+  const $resolve = $Promise.resolve.bind($Promise);
+  const $reject = $Promise.reject.bind($Promise);
+  const $assign = Object.assign;
+  const $freeze = Object.freeze;
+  const $Error = Error;
+  let pending = null;
+  let outcome = null;
+
+  function pause(status, payload) {
+    if (pending !== null) {
+      return $reject(new $Error("concurrent leary operations are not supported"));
+    }
+    return new $Promise((resolve, reject) => {
+      pending = { status, payload, resolve, reject };
+    });
   }
-  return new Promise((resolve, reject) => {
-    __leary_pending = { status, payload, resolve, reject };
+
+  const ctx = $freeze({
+    call(name, args) {
+      return pause("call", { name, args: args === undefined ? {} : args });
+    },
+    elicit(message, requestedSchema) {
+      return pause("elicit", { message, requestedSchema });
+    },
+    waitEvent(eventName, filter) {
+      return pause("wait_event", {
+        eventName,
+        filter: filter === undefined ? null : filter,
+      });
+    },
+    emitEvent(eventName, payload) {
+      return pause("emit_event", {
+        eventName,
+        payload: payload === undefined ? {} : payload,
+      });
+    },
   });
-}
 
-const __leary_ctx = Object.freeze({
-  call(name, args) {
-    return __leary_pause("call", { name, args: args === undefined ? {} : args });
-  },
-  elicit(message, requestedSchema) {
-    return __leary_pause("elicit", { message, requestedSchema });
-  },
-  waitEvent(eventName, filter) {
-    return __leary_pause("wait_event", {
-      eventName,
-      filter: filter === undefined ? null : filter,
-    });
-  },
-  emitEvent(eventName, payload) {
-    return __leary_pause("emit_event", {
-      eventName,
-      payload: payload === undefined ? {} : payload,
-    });
-  },
-});
-
-function __leary_poll_state() {
-  if (__leary_outcome !== null) {
-    return __leary_outcome;
+  function pollState() {
+    if (outcome !== null) {
+      return outcome;
+    }
+    if (pending !== null) {
+      return $assign({ status: pending.status }, pending.payload);
+    }
+    return { status: "error", message: "workflow stalled without settling" };
   }
-  if (__leary_pending !== null) {
-    return Object.assign({ status: __leary_pending.status }, __leary_pending.payload);
-  }
-  return { status: "error", message: "workflow stalled without settling" };
-}
 
-async function __leary_drain() {
-  for (let i = 0; i < 64 && __leary_pending === null && __leary_outcome === null; i++) {
-    await Promise.resolve();
+  async function drain() {
+    while (pending === null && outcome === null) {
+      await $resolve();
+    }
+    return pollState();
   }
-  return __leary_poll_state();
-}
 
-const __leary_entry = (async function(input, leary) {
+  return {
+    async start(input) {
+      $resolve()
+        .then(() => entry(input, ctx))
+        .then(
+          (value) => { outcome = { status: "done", value: value === undefined ? null : value }; },
+          (err) => { outcome = { status: "error", message: String(err && err.message ? err.message : err) }; },
+        );
+      return drain();
+    },
+    async resume(ok, value) {
+      const cur = pending;
+      if (cur === null) {
+        return { status: "error", message: "workflow is not paused" };
+      }
+      pending = null;
+      if (ok) {
+        cur.resolve(value);
+      } else {
+        cur.reject(new $Error(String(value)));
+      }
+      return drain();
+    },
+  };
+})(__leary_entry);
 "#;
 
-const HARNESS_SUFFIX: &str = r#"
-});
+pub(crate) fn wrap_source(source: &str) -> String {
+    let mut out = String::with_capacity(
+        ENTRY_PREFIX.len() + source.len() + ENTRY_SUFFIX.len() + HARNESS_BODY.len(),
+    );
+    out.push_str(ENTRY_PREFIX);
+    out.push_str(source);
+    out.push_str(ENTRY_SUFFIX);
+    out.push_str(HARNESS_BODY);
+    out
+}
 
-return {
-  async start(input) {
-    Promise.resolve()
-      .then(() => __leary_entry(input, __leary_ctx))
-      .then(
-        (value) => { __leary_outcome = { status: "done", value: value === undefined ? null : value }; },
-        (err) => { __leary_outcome = { status: "error", message: String(err && err.message ? err.message : err) }; },
-      );
-    return __leary_drain();
-  },
-  async resume(ok, value) {
-    const cur = __leary_pending;
-    if (cur === null) {
-      return { status: "error", message: "workflow is not paused" };
-    }
-    __leary_pending = null;
-    if (ok) {
-      cur.resolve(value);
-    } else {
-      cur.reject(new Error(String(value)));
-    }
-    return __leary_drain();
-  },
-};
-"#;
-
-pub fn build_tag(source: &str, typescript: bool) -> String {
+pub(crate) fn build_tag(wrapped_source: &str, typescript: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b":");
     hasher.update(if typescript { b"ts:" } else { b"js:" });
-    hasher.update(HARNESS_PREFIX.as_bytes());
-    hasher.update(source.as_bytes());
-    hasher.update(HARNESS_SUFFIX.as_bytes());
+    hasher.update(wrapped_source.as_bytes());
     hex::encode(hasher.finalize())
 }
 
-fn wrap_source(source: &str) -> String {
-    let mut out = String::with_capacity(HARNESS_PREFIX.len() + source.len() + HARNESS_SUFFIX.len());
-    out.push_str(HARNESS_PREFIX);
-    out.push_str(source);
-    out.push_str(HARNESS_SUFFIX);
-    out
+pub(crate) fn validate_workflow_source(
+    source: &str,
+    typescript: bool,
+    limits: &VmLimits,
+) -> Result<String, String> {
+    let standalone = format!("{ENTRY_PREFIX}{source}{ENTRY_SUFFIX}");
+    let rt = make_runtime(limits);
+    let opts = psychoscript::CompileOptions::new().typescript(typescript);
+    rt.compile_with(&standalone, &opts)
+        .map_err(|diag| format!("invalid workflow source: {}", diag.message))?;
+    Ok(wrap_source(source))
 }
 
 fn make_runtime(limits: &VmLimits) -> Runtime {
@@ -220,16 +269,15 @@ fn make_runtime(limits: &VmLimits) -> Runtime {
 }
 
 impl WorkflowSession {
-    pub fn start(
-        source: &str,
+    pub(crate) fn start(
+        wrapped_source: &str,
         typescript: bool,
         input: &Value,
         limits: &VmLimits,
     ) -> Result<(Self, VmTurn), VmError> {
         let rt = make_runtime(limits);
-        let wrapped = wrap_source(source);
         let options = ProgramOptions::new().typescript(typescript);
-        let (mut session, boot) = rt.session(wrapped.as_str(), &options);
+        let (mut session, boot) = rt.session(wrapped_source, &options);
         if let Err(diag) = boot.json() {
             return Err(VmError::Compile(diag.message.to_string()));
         }
@@ -244,14 +292,14 @@ impl WorkflowSession {
         ))
     }
 
-    pub fn resume(&mut self, ok: bool, value: &Value) -> Result<VmTurn, VmError> {
+    pub(crate) fn resume(&mut self, ok: bool, value: &Value) -> Result<VmTurn, VmError> {
         let outcome = self
             .session
             .call("resume", &[Data::Bool(ok), Data::from_json(value)]);
         parse_turn(outcome)
     }
 
-    pub fn save(&self) -> Result<Vec<u8>, VmError> {
+    pub(crate) fn save(&self) -> Result<Vec<u8>, VmError> {
         let snapshot = self
             .session
             .save()
@@ -266,15 +314,26 @@ impl WorkflowSession {
         Ok(bytes)
     }
 
-    pub fn restore(bytes: &[u8], limits: &VmLimits) -> Result<Self, VmError> {
+    pub(crate) fn restore(
+        bytes: &[u8],
+        expected_wrapped_source: &str,
+        expected_typescript: bool,
+        limits: &VmLimits,
+    ) -> Result<Self, VmError> {
         if bytes.len() > limits.max_snapshot_bytes {
             return Err(VmError::SnapshotTooLarge {
                 bytes: bytes.len(),
                 max: limits.max_snapshot_bytes,
             });
         }
+        let mut snapshot = from_bytes(bytes).map_err(|err| VmError::Snapshot(err.message))?;
+        verify_and_harden_snapshot(
+            &mut snapshot.0,
+            expected_wrapped_source,
+            expected_typescript,
+            limits,
+        )?;
         let rt = make_runtime(limits);
-        let snapshot = from_bytes(bytes).map_err(|err| VmError::Snapshot(err.message))?;
         let session = rt
             .restore_session(&snapshot)
             .map_err(|err| VmError::Snapshot(err.message))?;
@@ -285,10 +344,56 @@ impl WorkflowSession {
     }
 }
 
+fn verify_and_harden_snapshot(
+    root: &mut Value,
+    expected_wrapped_source: &str,
+    expected_typescript: bool,
+    limits: &VmLimits,
+) -> Result<(), VmError> {
+    let header = root
+        .get_mut("header")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| VmError::Snapshot("snapshot missing header".to_owned()))?;
+    let source = header
+        .get("source")
+        .and_then(Value::as_object)
+        .ok_or_else(|| VmError::Snapshot("snapshot missing source header".to_owned()))?;
+    let code = source
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| VmError::Snapshot("snapshot missing source code".to_owned()))?;
+    let ts = source
+        .get("typescript")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if code != expected_wrapped_source || ts != expected_typescript {
+        return Err(VmError::Snapshot(
+            "snapshot source does not match workflow".to_owned(),
+        ));
+    }
+
+    let limits_obj = header
+        .get_mut("limits")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| VmError::Snapshot("snapshot missing limits header".to_owned()))?;
+    limits_obj.insert("timeoutMs".to_owned(), json!(limits.timeout_ms));
+    limits_obj.insert("maxOutputBytes".to_owned(), json!(limits.max_output_bytes));
+    limits_obj.insert("maxHeapBytes".to_owned(), json!(limits.max_heap_bytes));
+    limits_obj.insert("maxSteps".to_owned(), json!(limits.max_steps));
+    Ok(())
+}
+
 fn parse_turn(outcome: psychoscript::Outcome) -> Result<VmTurn, VmError> {
-    let json = outcome
-        .json()
-        .map_err(|diag| VmError::Runtime(diag.message.to_string()))?;
+    let json = outcome.json().map_err(|diag| match diag.kind {
+        DiagnosticKind::StepExceeded => VmError::Limit("workflow exceeded step limit".to_owned()),
+        DiagnosticKind::MemoryLimitExceeded => {
+            VmError::Limit("workflow exceeded memory limit".to_owned())
+        }
+        DiagnosticKind::TimeoutExceeded | DiagnosticKind::SliceExceeded => {
+            VmError::Limit("workflow timed out".to_owned())
+        }
+        _ => VmError::Runtime(diag.message.to_string()),
+    })?;
     serde_json::from_value(json)
         .map_err(|err| VmError::Runtime(format!("invalid workflow yield payload: {err}")))
 }
@@ -312,8 +417,9 @@ mod tests {
             return { items, chosen: pick.content.project, status: ev.data.status };
         "#;
         let limits = VmLimits::default();
+        let wrapped = validate_workflow_source(source, false, &limits).map_err(VmError::Compile)?;
         let (mut s1, t1) =
-            WorkflowSession::start(source, false, &json!({ "owner": "ada" }), &limits)?;
+            WorkflowSession::start(&wrapped, false, &json!({ "owner": "ada" }), &limits)?;
         assert_eq!(
             t1,
             VmTurn::Call {
@@ -338,7 +444,7 @@ mod tests {
         let bytes = s1.save()?;
         drop(s1);
 
-        let mut s2 = WorkflowSession::restore(&bytes, &limits)?;
+        let mut s2 = WorkflowSession::restore(&bytes, &wrapped, false, &limits)?;
         let t3 = s2.resume(
             true,
             &json!({ "action": "accept", "content": { "project": "beta" } }),
@@ -354,7 +460,7 @@ mod tests {
         let bytes2 = s2.save()?;
         drop(s2);
 
-        let mut s3 = WorkflowSession::restore(&bytes2, &limits)?;
+        let mut s3 = WorkflowSession::restore(&bytes2, &wrapped, false, &limits)?;
         let t4 = s3.resume(
             true,
             &json!({ "name": "deploy.finished", "data": { "status": "ok" } }),
@@ -373,12 +479,77 @@ mod tests {
     }
 
     #[test]
-    fn infinite_loop_hits_step_limit() {
+    fn harness_isolation_microtasks_and_tighter_resume_limits() -> Result<(), VmError> {
+        let limits = VmLimits::default();
+
+        let breakout = "return 1; }); return { start() { return { status: 'call', name: 'x' }; } }; (async function() {";
+        assert!(validate_workflow_source(breakout, false, &limits).is_err());
+
+        let tamper = r#"
+            let sawPending = typeof pending !== "undefined";
+            let sawOutcome = typeof outcome !== "undefined";
+            return { sawPending, sawOutcome };
+        "#;
+        let wrapped = validate_workflow_source(tamper, false, &limits).map_err(VmError::Compile)?;
+        let (_s, turn) = WorkflowSession::start(&wrapped, false, &json!({}), &limits)?;
+        assert_eq!(
+            turn,
+            VmTurn::Done {
+                value: json!({ "sawPending": false, "sawOutcome": false }),
+            }
+        );
+
+        let deep_microtasks = r#"
+            for (let i = 0; i < 80; i++) {
+              await Promise.resolve();
+            }
+            return { ok: true };
+        "#;
+        let wrapped =
+            validate_workflow_source(deep_microtasks, false, &limits).map_err(VmError::Compile)?;
+        let (_s, turn) = WorkflowSession::start(&wrapped, false, &json!({}), &limits)?;
+        assert_eq!(
+            turn,
+            VmTurn::Done {
+                value: json!({ "ok": true })
+            }
+        );
+
+        let loop_after_pause = r#"
+            await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } } });
+            let n = 0;
+            for (let i = 0; i < 2000; i++) { n += i; }
+            return n;
+        "#;
+        let wrapped =
+            validate_workflow_source(loop_after_pause, false, &limits).map_err(VmError::Compile)?;
+        let (s1, _t1) = WorkflowSession::start(&wrapped, false, &json!({}), &limits)?;
+        let bytes = s1.save()?;
+        assert!(WorkflowSession::restore(&bytes, "const x = 1;", false, &limits).is_err());
+
+        let tight = VmLimits {
+            max_steps: 100,
+            ..VmLimits::default()
+        };
+        let mut s2 = WorkflowSession::restore(&bytes, &wrapped, false, &tight)?;
+        let err = s2.resume(
+            true,
+            &json!({ "action": "accept", "content": { "ok": true } }),
+        );
+        assert!(matches!(err, Err(VmError::Limit(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn infinite_loop_hits_step_limit() -> Result<(), VmError> {
         let limits = VmLimits {
             max_steps: 500,
             ..VmLimits::default()
         };
-        let err = WorkflowSession::start("while (true) {}", false, &json!({}), &limits);
-        assert!(matches!(err, Err(VmError::Runtime(_))));
+        let wrapped = validate_workflow_source("while (true) {}", false, &limits)
+            .map_err(VmError::Compile)?;
+        let err = WorkflowSession::start(&wrapped, false, &json!({}), &limits);
+        assert!(matches!(err, Err(VmError::Limit(_))));
+        Ok(())
     }
 }

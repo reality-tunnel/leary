@@ -1,5 +1,8 @@
 /**
  * Types for workflow scripts running inside Leary's Psychoscript sandbox.
+ *
+ * Operations on `LearyGuestContext` must be awaited sequentially; invoking a second
+ * operation while an earlier one is still pending rejects with an error.
  */
 
 export type ElicitResult<T = Record<string, unknown>> =
@@ -12,7 +15,6 @@ export interface EventOccurrence<T = Record<string, unknown>> {
   name: string;
   timestamp: string;
   data: T;
-  cursor: string;
 }
 
 export interface EmittedEventReceipt {

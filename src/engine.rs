@@ -8,19 +8,23 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::mcp::{
-    CallToolParams, CancelTaskParams, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
-    ERR_METHOD_NOT_FOUND, ElicitAction, ElicitResponse, EventWire, GetTaskParams, JsonRpcRequest,
-    PollEventsParams, TaskStatus, ToolWire, UpdateTaskParams, call_tool_result, discover_result,
-    error_object, json_rpc_error, json_rpc_result, task_ack_result,
+    CallToolParams, CancelTaskParams, ClientCapabilities, ERR_INTERNAL, ERR_INVALID_PARAMS,
+    ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_MISSING_CLIENT_CAPABILITY, ElicitAction,
+    ElicitResponse, EventWire, GetTaskParams, IncomingMessage, PollEventsParams,
+    TASKS_EXTENSION_ID, TaskStatus, ToolWire, UpdateTaskParams, call_tool_result, discover_result,
+    error_object, json_rpc_error, json_rpc_error_with_data, json_rpc_result,
+    parse_incoming_message, task_ack_result, validate_elicit_schema,
 };
 use crate::store::{
-    Caller, EventRecord, EventScope, InMemoryStore, TaskRecord, WaitCondition, matches_filter,
+    Caller, EventPollQuery, EventRecord, EventScope, InMemoryStore, TaskRecord, WaitCondition,
+    matches_filter,
 };
 use crate::time::format_iso8601;
-use crate::vm::{VmError, VmLimits, VmTurn, WorkflowSession, build_tag};
+use crate::vm::{VmError, VmLimits, VmTurn, WorkflowSession, build_tag, validate_workflow_source};
 
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const MAX_ELICIT_MESSAGE_CHARS: usize = 2_048;
+const MAX_EMITTER_WAKE_PAGES: u8 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -85,10 +89,18 @@ pub struct ServerConfig {
     pub task_ttl_ms: Option<u64>,
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: Option<u64>,
+    #[serde(default = "default_claim_lease_ms")]
+    pub claim_lease_ms: u64,
     #[serde(default = "default_max_event_poll_limit")]
     pub max_event_poll_limit: usize,
+    #[serde(default = "default_max_event_poll_bytes")]
+    pub max_event_poll_bytes: usize,
     #[serde(default = "default_max_step_turns")]
     pub max_step_turns: u32,
+    #[serde(default = "default_max_wake_batch")]
+    pub max_wake_batch: usize,
+    #[serde(default = "default_max_active_steps")]
+    pub max_active_steps: usize,
 }
 
 fn default_object_schema() -> Value {
@@ -103,11 +115,27 @@ fn default_poll_interval_ms() -> Option<u64> {
     Some(1_000)
 }
 
+fn default_claim_lease_ms() -> u64 {
+    30_000
+}
+
 fn default_max_event_poll_limit() -> usize {
     100
 }
 
+fn default_max_event_poll_bytes() -> usize {
+    1024 * 1024
+}
+
 fn default_max_step_turns() -> u32 {
+    64
+}
+
+fn default_max_wake_batch() -> usize {
+    16
+}
+
+fn default_max_active_steps() -> usize {
     64
 }
 
@@ -121,6 +149,13 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// Capability failure classification so internal host exceptions never leak across the boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityError {
+    Public(String),
+    Internal,
+}
 
 /// A single I/O operation that `leary` asks the host to perform.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,11 +174,20 @@ pub enum Effect {
         #[serde(rename = "eventName")]
         event_name: String,
         scope: EventScope,
+        #[serde(
+            rename = "afterTaskId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        after_task_id: Option<String>,
+        limit: usize,
     },
     EventAppend {
         scope: EventScope,
         name: String,
         timestamp: String,
+        #[serde(rename = "createdAtMs")]
+        created_at_ms: u64,
         data: Value,
     },
     EventPoll {
@@ -157,7 +201,13 @@ pub enum Effect {
             skip_serializing_if = "Option::is_none"
         )]
         after_cursor: Option<String>,
+        #[serde(rename = "maxAgeMs", default, skip_serializing_if = "Option::is_none")]
+        max_age_ms: Option<u64>,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
         limit: usize,
+        #[serde(rename = "maxBytes")]
+        max_bytes: usize,
     },
     CallCapability {
         capability: String,
@@ -180,6 +230,8 @@ pub enum EffectResult {
     },
     Tasks {
         tasks: Vec<TaskRecord>,
+        #[serde(rename = "hasMore", default)]
+        has_more: bool,
     },
     EventAppended {
         #[serde(rename = "eventId")]
@@ -188,10 +240,11 @@ pub enum EffectResult {
     },
     EventsPolled {
         events: Vec<EventRecord>,
-        #[serde(rename = "nextCursor", default)]
-        next_cursor: Option<String>,
+        cursor: String,
         #[serde(default)]
         truncated: bool,
+        #[serde(rename = "hasMore", default)]
+        has_more: bool,
     },
     Capability {
         ok: bool,
@@ -224,7 +277,7 @@ enum CompiledToolKind {
         capability: String,
     },
     Workflow {
-        source: String,
+        wrapped_source: String,
         typescript: bool,
         build_tag: String,
     },
@@ -240,7 +293,7 @@ struct CompiledCapability {
     input_validator: Option<Validator>,
 }
 
-/// Sans-IO MCP `2026-07-28` + Tasks + Events + Psychoscript state machine.
+/// Sans-IO MCP server state machine for tools, tasks, events, and Psychoscript workflows.
 pub struct Engine {
     name: String,
     version: String,
@@ -248,8 +301,12 @@ pub struct Engine {
     limits: VmLimits,
     task_ttl_ms: Option<u64>,
     poll_interval_ms: Option<u64>,
+    claim_lease_ms: u64,
     max_event_poll_limit: usize,
+    max_event_poll_bytes: usize,
     max_step_turns: u32,
+    max_wake_batch: usize,
+    max_active_steps: usize,
     tools: BTreeMap<String, CompiledTool>,
     capabilities: HashMap<String, CompiledCapability>,
     events: BTreeMap<String, CompiledEvent>,
@@ -259,11 +316,24 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: ServerConfig) -> Result<Self, ConfigError> {
+        config.limits.validate().map_err(ConfigError)?;
         if config.max_step_turns == 0 {
             return Err(ConfigError("maxStepTurns must be >= 1".to_owned()));
         }
         if config.max_event_poll_limit == 0 {
             return Err(ConfigError("maxEventPollLimit must be >= 1".to_owned()));
+        }
+        if config.max_event_poll_bytes == 0 {
+            return Err(ConfigError("maxEventPollBytes must be >= 1".to_owned()));
+        }
+        if config.claim_lease_ms == 0 {
+            return Err(ConfigError("claimLeaseMs must be >= 1".to_owned()));
+        }
+        if config.max_wake_batch == 0 {
+            return Err(ConfigError("maxWakeBatch must be >= 1".to_owned()));
+        }
+        if config.max_active_steps == 0 {
+            return Err(ConfigError("maxActiveSteps must be >= 1".to_owned()));
         }
 
         let mut capabilities = HashMap::new();
@@ -289,18 +359,14 @@ impl Engine {
             let input_validator =
                 compile_schema(&tool.input_schema, &format!("tool {}", tool.name))?;
             let kind = match tool.handler {
-                ToolKind::Direct { capability } => {
-                    capabilities
-                        .entry(capability.clone())
-                        .or_insert(CompiledCapability {
-                            input_validator: None,
-                        });
-                    CompiledToolKind::Direct { capability }
-                }
+                ToolKind::Direct { capability } => CompiledToolKind::Direct { capability },
                 ToolKind::Workflow { source, typescript } => {
-                    let tag = build_tag(&source, typescript);
+                    let wrapped_source =
+                        validate_workflow_source(&source, typescript, &config.limits)
+                            .map_err(ConfigError)?;
+                    let tag = build_tag(&wrapped_source, typescript);
                     CompiledToolKind::Workflow {
-                        source,
+                        wrapped_source,
                         typescript,
                         build_tag: tag,
                     }
@@ -333,9 +399,9 @@ impl Engine {
             let wire = EventWire {
                 name: ev.name.clone(),
                 description: ev.description,
+                delivery: vec!["poll".to_owned()],
                 input_schema: ev.input_schema,
                 payload_schema: ev.payload_schema,
-                delivery_modes: vec!["poll".to_owned()],
             };
             events.insert(
                 ev.name,
@@ -354,8 +420,12 @@ impl Engine {
             limits: config.limits,
             task_ttl_ms: config.task_ttl_ms,
             poll_interval_ms: config.poll_interval_ms,
+            claim_lease_ms: config.claim_lease_ms,
             max_event_poll_limit: config.max_event_poll_limit,
+            max_event_poll_bytes: config.max_event_poll_bytes,
             max_step_turns: config.max_step_turns,
+            max_wake_batch: config.max_wake_batch,
+            max_active_steps: config.max_active_steps,
             tools,
             capabilities,
             events,
@@ -368,40 +438,107 @@ impl Engine {
         self.pending.len()
     }
 
+    pub fn max_host_step_turns(&self) -> u32 {
+        let batch = u32::try_from(self.max_wake_batch).unwrap_or(16);
+        self.max_step_turns
+            .saturating_mul(batch.saturating_add(4))
+            .saturating_add(32)
+    }
+
     pub fn cancel_step(&mut self, step_id: u64) {
         self.pending.remove(&step_id);
     }
 
-    pub fn start_request(&mut self, caller: Caller, request: Value, now_ms: u64) -> StepOutput {
-        let req: JsonRpcRequest = match serde_json::from_value(request) {
-            Ok(req) => req,
-            Err(_) => {
-                return StepOutput::Done {
-                    response: json_rpc_error(
-                        Value::Null,
-                        ERR_INVALID_REQUEST,
-                        "invalid JSON-RPC request",
-                    ),
-                };
-            }
+    /// Compensates a claimed task when the host aborts a step mid-flight.
+    pub fn abort_step(&mut self, step_id: u64, now_ms: u64) -> StepOutput {
+        let Some(step) = self.pending.remove(&step_id) else {
+            return StepOutput::Done {
+                response: json!({ "ok": true }),
+            };
         };
-        if req.jsonrpc != "2.0" {
+
+        let claimed = match step {
+            PendingStep::WorkflowEffect { state, .. }
+            | PendingStep::WorkflowFence { state, .. } => state.into_claimed_abort(),
+            PendingStep::WorkflowPersist { abort, .. } => abort.map(|a| *a),
+            PendingStep::IngestFindWaiters {
+                on_done: WakeFinish::ResumeEmitter { emitting_state, .. },
+                ..
+            } => emitting_state.into_claimed_abort(),
+            PendingStep::TaskUpdateClaim(claim) => Some(ClaimedAbort {
+                expected_version: claim.task.version,
+                task: claim.task,
+                prior_status: claim.prior_status,
+                side_effects_started: false,
+            }),
+            PendingStep::IngestClaimWaiter { task, .. } => Some(ClaimedAbort {
+                expected_version: task.version,
+                task: *task,
+                prior_status: TaskStatus::Working,
+                side_effects_started: false,
+            }),
+            _ => None,
+        };
+
+        let Some(mut abort) = claimed else {
+            return StepOutput::Done {
+                response: json!({ "ok": true }),
+            };
+        };
+
+        abort.task.version = abort.task.version.saturating_add(1);
+        abort.task.last_updated_at = format_iso8601(now_ms);
+        abort.task.claimed_until_ms = None;
+
+        if abort.side_effects_started {
+            let msg = "task interrupted during execution".to_owned();
+            abort.task.status = TaskStatus::Failed;
+            abort.task.status_message = Some(msg.clone());
+            abort.task.wait = None;
+            abort.task.snapshot_b64 = None;
+            abort.task.error = Some(error_object(ERR_INTERNAL, msg));
+        } else {
+            abort.task.status = abort.prior_status;
+        }
+
+        let effect = Effect::TaskPutIfVersion {
+            expected_version: abort.expected_version,
+            task: Box::new(abort.task),
+        };
+        self.park(PendingStep::AbortPersist, effect)
+    }
+
+    pub fn start_request(&mut self, caller: Caller, request: Value, now_ms: u64) -> StepOutput {
+        if !caller.is_valid() {
             return StepOutput::Done {
                 response: json_rpc_error(
-                    req.id,
+                    Value::Null,
                     ERR_INVALID_REQUEST,
-                    "jsonrpc version must be 2.0",
+                    "caller subject and tenant must be non-empty",
                 ),
             };
         }
+        let (rpc_id, method, params) = match parse_incoming_message(request) {
+            Ok(IncomingMessage::Notification) => {
+                return StepOutput::Done {
+                    response: Value::Null,
+                };
+            }
+            Ok(IncomingMessage::Request { id, method, params }) => (id, method, params),
+            Err(msg) => {
+                return StepOutput::Done {
+                    response: json_rpc_error(Value::Null, ERR_INVALID_REQUEST, msg),
+                };
+            }
+        };
 
-        match req.method.as_str() {
+        match method.as_str() {
             "ping" => StepOutput::Done {
-                response: json_rpc_result(req.id, json!({ "resultType": "complete" })),
+                response: json_rpc_result(rpc_id, json!({ "resultType": "complete" })),
             },
             "server/discover" => StepOutput::Done {
                 response: json_rpc_result(
-                    req.id,
+                    rpc_id,
                     discover_result(
                         &self.name,
                         &self.version,
@@ -414,7 +551,7 @@ impl Engine {
                 let list: Vec<&ToolWire> = self.tools.values().map(|t| &t.wire).collect();
                 StepOutput::Done {
                     response: json_rpc_result(
-                        req.id,
+                        rpc_id,
                         json!({
                             "resultType": "complete",
                             "ttlMs": 60_000,
@@ -424,15 +561,20 @@ impl Engine {
                     ),
                 }
             }
-            "tools/call" => self.start_tool_call(req.id, caller, req.params, now_ms),
-            "tasks/get" => self.start_task_get(req.id, caller, req.params, now_ms),
-            "tasks/update" => self.start_task_update(req.id, caller, req.params, now_ms),
-            "tasks/cancel" => self.start_task_cancel(req.id, caller, req.params, now_ms),
+            "tools/call" => self.start_tool_call(rpc_id, caller, params, now_ms),
+            "tasks/get" => self.start_task_get(rpc_id, caller, params, now_ms),
+            "tasks/update" => self.start_task_update(rpc_id, caller, params, now_ms),
+            "tasks/cancel" => self.start_task_cancel(rpc_id, caller, params, now_ms),
             "events/list" => {
+                if self.events.is_empty() {
+                    return StepOutput::Done {
+                        response: json_rpc_error(rpc_id, ERR_METHOD_NOT_FOUND, "method not found"),
+                    };
+                }
                 let list: Vec<&EventWire> = self.events.values().map(|e| &e.wire).collect();
                 StepOutput::Done {
                     response: json_rpc_result(
-                        req.id,
+                        rpc_id,
                         json!({
                             "resultType": "complete",
                             "events": list,
@@ -440,9 +582,16 @@ impl Engine {
                     ),
                 }
             }
-            "events/poll" => self.start_event_poll(req.id, caller, req.params),
+            "events/poll" => {
+                if self.events.is_empty() {
+                    return StepOutput::Done {
+                        response: json_rpc_error(rpc_id, ERR_METHOD_NOT_FOUND, "method not found"),
+                    };
+                }
+                self.start_event_poll(rpc_id, caller, params, now_ms)
+            }
             _ => StepOutput::Done {
-                response: json_rpc_error(req.id, ERR_METHOD_NOT_FOUND, "method not found"),
+                response: json_rpc_error(rpc_id, ERR_METHOD_NOT_FOUND, "method not found"),
             },
         }
     }
@@ -455,6 +604,14 @@ impl Engine {
         data: Value,
         now_ms: u64,
     ) -> StepOutput {
+        if !scope.is_valid() {
+            return StepOutput::Done {
+                response: json!({
+                    "ok": false,
+                    "error": "event scope must specify exactly one non-empty tenant or subject",
+                }),
+            };
+        }
         let Some(event_def) = self.events.get(&name) else {
             return StepOutput::Done {
                 response: json!({ "ok": false, "error": "unknown event type" }),
@@ -470,6 +627,7 @@ impl Engine {
             scope: scope.clone(),
             name: name.clone(),
             timestamp: timestamp.clone(),
+            created_at_ms: now_ms,
             data: data.clone(),
         };
         self.park(
@@ -479,7 +637,52 @@ impl Engine {
                 data,
                 timestamp,
                 now_ms,
-                turns: 1,
+            },
+            effect,
+        )
+    }
+
+    /// Continues waking remaining waiting tasks for an already-appended event when `hasMore` was `true`.
+    pub fn start_wake_event(
+        &mut self,
+        scope: EventScope,
+        event: EventRecord,
+        cursor: String,
+        after_task_id: Option<String>,
+        now_ms: u64,
+    ) -> StepOutput {
+        if !scope.is_valid() {
+            return StepOutput::Done {
+                response: json!({
+                    "ok": false,
+                    "error": "event scope must specify exactly one non-empty tenant or subject",
+                }),
+            };
+        }
+        let Some(event_def) = self.events.get(&event.name) else {
+            return StepOutput::Done {
+                response: json!({ "ok": false, "error": "unknown event type" }),
+            };
+        };
+        if !event_def.payload_validator.is_valid(&event.data) {
+            return StepOutput::Done {
+                response: json!({ "ok": false, "error": "event payload does not match schema" }),
+            };
+        }
+        let effect = Effect::TaskFindWaiters {
+            event_name: event.name.clone(),
+            scope: scope.clone(),
+            after_task_id: after_task_id.clone(),
+            limit: self.max_wake_batch,
+        };
+        self.park(
+            PendingStep::IngestFindWaiters {
+                scope,
+                event,
+                cursor,
+                after_task_id,
+                now_ms,
+                on_done: WakeFinish::ReturnIngest,
             },
             effect,
         )
@@ -493,6 +696,10 @@ impl Engine {
         };
 
         match step {
+            PendingStep::AbortPersist => StepOutput::Done {
+                response: json!({ "ok": true }),
+            },
+
             PendingStep::DirectTool { rpc_id } => match result {
                 EffectResult::Capability { ok, value } => {
                     let payload = if ok {
@@ -518,7 +725,7 @@ impl Engine {
                     if task.caller == caller && !task.is_expired(now_ms) =>
                 {
                     StepOutput::Done {
-                        response: json_rpc_result(rpc_id, task.to_get_task_result()),
+                        response: json_rpc_result(rpc_id, task.to_get_task_result(now_ms)),
                     }
                 }
                 EffectResult::Task { .. } => StepOutput::Done {
@@ -549,6 +756,7 @@ impl Engine {
                     task.last_updated_at = format_iso8601(now_ms);
                     task.wait = None;
                     task.snapshot_b64 = None;
+                    task.claimed_until_ms = None;
                     let effect = Effect::TaskPutIfVersion {
                         expected_version,
                         task,
@@ -584,24 +792,26 @@ impl Engine {
                 caller,
                 params,
                 now_ms,
-                turns,
-            } => self.handle_task_update_loaded(rpc_id, caller, params, now_ms, turns, result),
+            } => self.handle_task_update_loaded(rpc_id, caller, params, now_ms, result),
 
             PendingStep::TaskUpdateClaim(claim) => self.handle_task_update_claimed(*claim, result),
 
             PendingStep::EventPoll { rpc_id } => match result {
                 EffectResult::EventsPolled {
                     events,
-                    next_cursor,
+                    cursor,
                     truncated,
+                    has_more,
                 } => StepOutput::Done {
                     response: json_rpc_result(
                         rpc_id,
                         json!({
                             "resultType": "complete",
                             "events": events,
-                            "nextCursor": next_cursor,
+                            "cursor": cursor,
                             "truncated": truncated,
+                            "hasMore": has_more,
+                            "nextPollMs": self.poll_interval_ms.unwrap_or(1_000),
                         }),
                     ),
                 },
@@ -609,6 +819,10 @@ impl Engine {
                     response: json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected effect result"),
                 },
             },
+
+            PendingStep::WorkflowFence { state, pending } => {
+                self.handle_workflow_fence(*state, pending, result)
+            }
 
             PendingStep::WorkflowEffect { state, expected } => {
                 self.handle_workflow_effect_result(*state, expected, result)
@@ -618,6 +832,7 @@ impl Engine {
                 finish,
                 created_task,
                 wake,
+                ..
             } => self.handle_workflow_persisted(finish, created_task, wake.map(|w| *w), result),
 
             PendingStep::IngestAppend {
@@ -626,7 +841,6 @@ impl Engine {
                 data,
                 timestamp,
                 now_ms,
-                turns,
             } => match result {
                 EffectResult::EventAppended { event_id, cursor } => {
                     let event = EventRecord {
@@ -634,17 +848,21 @@ impl Engine {
                         name: name.clone(),
                         timestamp,
                         data,
-                        cursor,
                     };
                     let effect = Effect::TaskFindWaiters {
                         event_name: name,
-                        scope,
+                        scope: scope.clone(),
+                        after_task_id: None,
+                        limit: self.max_wake_batch,
                     };
                     self.park(
                         PendingStep::IngestFindWaiters {
+                            scope,
                             event,
+                            cursor,
+                            after_task_id: None,
                             now_ms,
-                            turns: turns.saturating_add(1),
+                            on_done: WakeFinish::ReturnIngest,
                         },
                         effect,
                     )
@@ -655,15 +873,33 @@ impl Engine {
             },
 
             PendingStep::IngestFindWaiters {
+                scope,
                 event,
+                cursor,
+                after_task_id,
                 now_ms,
-                turns,
+                on_done,
             } => match result {
-                EffectResult::Tasks { tasks } => {
-                    let matching: Vec<TaskRecord> = tasks
+                EffectResult::Tasks { tasks, has_more } => {
+                    let page_limit = match &on_done {
+                        WakeFinish::ResumeEmitter { wake_budget, .. } => {
+                            (*wake_budget).min(self.max_wake_batch)
+                        }
+                        WakeFinish::ReturnIngest => self.max_wake_batch,
+                    };
+                    let page_truncated = tasks.len() > page_limit;
+                    let page: Vec<TaskRecord> = tasks.into_iter().take(page_limit).collect();
+                    let last_seen = page.last().map(|t| t.task_id.clone());
+                    let advanced = last_seen.is_some() && last_seen != after_task_id;
+                    let more = (has_more || page_truncated) && advanced;
+                    let next_after_task_id = if more { last_seen } else { None };
+
+                    let matching: Vec<TaskRecord> = page
                         .into_iter()
                         .filter(|task| {
                             !task.is_expired(now_ms)
+                                && !task.is_claim_active(now_ms)
+                                && scope.matches_caller(&task.caller)
                                 && matches!(
                                     &task.wait,
                                     Some(WaitCondition::Event { event_name, filter })
@@ -675,17 +911,20 @@ impl Engine {
                         })
                         .collect();
                     let wake = WakeLoop {
+                        scope,
                         event,
+                        cursor,
                         remaining: matching,
                         resumed_ids: Vec::new(),
+                        failed_ids: Vec::new(),
+                        has_more: more,
+                        next_after_task_id,
                         now_ms,
-                        turns: turns.saturating_add(1),
+                        on_done,
                     };
                     self.advance_wake_loop(wake)
                 }
-                _ => StepOutput::Done {
-                    response: json!({ "ok": false, "error": "unexpected effect result" }),
-                },
+                _ => self.finish_wake_error(on_done, "unexpected effect result"),
             },
 
             PendingStep::IngestClaimWaiter {
@@ -703,6 +942,7 @@ impl Engine {
         params: Option<Value>,
         now_ms: u64,
     ) -> StepOutput {
+        let client_caps = ClientCapabilities::from_params(params.as_ref());
         let params: CallToolParams = match params.and_then(|v| serde_json::from_value(v).ok()) {
             Some(p) => p,
             None => {
@@ -733,6 +973,11 @@ impl Engine {
 
         match &tool.kind {
             CompiledToolKind::Direct { capability } => {
+                if let Err(msg) = self.validate_capability_args(capability, &args, true) {
+                    return StepOutput::Done {
+                        response: json_rpc_error(rpc_id, ERR_INVALID_PARAMS, msg),
+                    };
+                }
                 let effect = Effect::CallCapability {
                     capability: capability.clone(),
                     caller,
@@ -742,14 +987,14 @@ impl Engine {
                 self.park(PendingStep::DirectTool { rpc_id }, effect)
             }
             CompiledToolKind::Workflow {
-                source,
+                wrapped_source,
                 typescript,
                 build_tag,
             } => {
-                let source = source.clone();
+                let wrapped_source = wrapped_source.clone();
                 let typescript = *typescript;
                 let build_tag = build_tag.clone();
-                match WorkflowSession::start(&source, typescript, &args, &self.limits) {
+                match WorkflowSession::start(&wrapped_source, typescript, &args, &self.limits) {
                     Ok((session, turn)) => {
                         let task_id = format!("task_{}", Uuid::new_v4());
                         let state = WorkflowState {
@@ -761,8 +1006,13 @@ impl Engine {
                             round: 0,
                             call_seq: 0,
                             now_ms,
-                            turns: 1,
-                            mode: WorkflowMode::Fresh { rpc_id },
+                            turns: 0,
+                            wake_depth: 0,
+                            side_effects_started: false,
+                            mode: WorkflowMode::Fresh {
+                                rpc_id,
+                                client_caps,
+                            },
                         };
                         self.drive_workflow_turn(state, turn)
                     }
@@ -834,7 +1084,6 @@ impl Engine {
                 caller,
                 params,
                 now_ms,
-                turns: 1,
             },
             Effect::TaskGet { task_id },
         )
@@ -876,6 +1125,7 @@ impl Engine {
         rpc_id: Value,
         caller: Caller,
         params: Option<Value>,
+        now_ms: u64,
     ) -> StepOutput {
         let params: PollEventsParams = match params.and_then(|v| serde_json::from_value(v).ok()) {
             Some(p) => p,
@@ -905,12 +1155,31 @@ impl Engine {
                 ),
             };
         }
+        if let Some(cursor) = &params.cursor
+            && cursor.parse::<u64>().is_err()
+        {
+            return StepOutput::Done {
+                response: json_rpc_error(rpc_id, ERR_INVALID_PARAMS, "invalid poll cursor"),
+            };
+        }
+        let limit = match params.max_events {
+            Some(0) => {
+                return StepOutput::Done {
+                    response: json_rpc_error(rpc_id, ERR_INVALID_PARAMS, "maxEvents must be >= 1"),
+                };
+            }
+            Some(n) => n.min(self.max_event_poll_limit),
+            None => self.max_event_poll_limit,
+        };
         let effect = Effect::EventPoll {
             scope: caller.event_scope(),
             name: params.name,
             arguments: params.arguments,
             after_cursor: params.cursor,
-            limit: self.max_event_poll_limit,
+            max_age_ms: params.max_age_ms,
+            now_ms,
+            limit,
+            max_bytes: self.max_event_poll_bytes,
         };
         self.park(PendingStep::EventPoll { rpc_id }, effect)
     }
@@ -921,7 +1190,6 @@ impl Engine {
         caller: Caller,
         params: UpdateTaskParams,
         now_ms: u64,
-        turns: u32,
         result: EffectResult,
     ) -> StepOutput {
         let task = match result {
@@ -942,7 +1210,27 @@ impl Engine {
             }
         };
 
-        if task.status != TaskStatus::InputRequired {
+        if task.is_claim_active(now_ms) {
+            return StepOutput::Done {
+                response: json_rpc_error(
+                    rpc_id,
+                    ERR_INVALID_PARAMS,
+                    "task already resumed or updated concurrently",
+                ),
+            };
+        }
+
+        let awaiting_input = matches!(
+            (&task.status, &task.wait),
+            (
+                TaskStatus::InputRequired,
+                Some(WaitCondition::InputRequired { .. })
+            )
+        ) || (task.status == TaskStatus::Working
+            && task.claimed_until_ms.is_some()
+            && matches!(&task.wait, Some(WaitCondition::InputRequired { .. })));
+
+        if !awaiting_input {
             return StepOutput::Done {
                 response: json_rpc_error(
                     rpc_id,
@@ -1032,14 +1320,15 @@ impl Engine {
         };
 
         let expected_version = task.version;
+        let recovering = task.claimed_until_ms.is_some();
         let mut claimed = task;
         claimed.version = claimed.version.saturating_add(1);
-        claimed.round = claimed.round.saturating_add(1);
+        if !recovering {
+            claimed.round = claimed.round.saturating_add(1);
+        }
         claimed.status = TaskStatus::Working;
-        claimed.status_message = None;
         claimed.last_updated_at = format_iso8601(now_ms);
-        claimed.wait = None;
-        claimed.snapshot_b64 = None;
+        claimed.claimed_until_ms = Some(now_ms.saturating_add(self.claim_lease_ms));
 
         let effect = Effect::TaskPutIfVersion {
             expected_version,
@@ -1049,10 +1338,10 @@ impl Engine {
             PendingStep::TaskUpdateClaim(Box::new(TaskUpdateClaim {
                 rpc_id,
                 task: claimed,
+                prior_status: TaskStatus::InputRequired,
                 snapshot_b64,
                 elicit_response,
                 now_ms,
-                turns: turns.saturating_add(1),
             })),
             effect,
         )
@@ -1066,10 +1355,10 @@ impl Engine {
         let TaskUpdateClaim {
             rpc_id,
             task,
+            prior_status,
             snapshot_b64,
             elicit_response,
             now_ms,
-            turns,
         } = claim;
         match result {
             EffectResult::Cas { ok: true } => {}
@@ -1102,16 +1391,17 @@ impl Engine {
             }
         };
 
+        let expected_version = task.version;
         self.restore_and_resume_task(ResumeTaskRequest {
             task,
             snapshot_b64,
             resume_value,
             now_ms,
-            turns,
-            mode: WorkflowMode::UpdateTask {
+            wake_depth: 0,
+            mode: ResumeMode::UpdateTask {
                 rpc_id: rpc_id.clone(),
-                expected_version: 0,
-                base_task: None,
+                expected_version,
+                prior_status,
             },
             fail_finish: PersistFinish::TaskAck { rpc_id },
             wake: None,
@@ -1120,27 +1410,27 @@ impl Engine {
 
     fn advance_wake_loop(&mut self, mut wake: WakeLoop) -> StepOutput {
         while let Some(task) = wake.remaining.pop() {
-            if wake.turns >= self.max_step_turns {
-                break;
+            if task.is_claim_active(wake.now_ms) {
+                continue;
             }
             let Some(snapshot_b64) = task.snapshot_b64.clone() else {
                 continue;
             };
             let expected_version = task.version;
+            let recovering = task.claimed_until_ms.is_some();
             let mut claimed = task;
             claimed.version = claimed.version.saturating_add(1);
-            claimed.round = claimed.round.saturating_add(1);
+            if !recovering {
+                claimed.round = claimed.round.saturating_add(1);
+            }
             claimed.status = TaskStatus::Working;
-            claimed.status_message = None;
             claimed.last_updated_at = format_iso8601(wake.now_ms);
-            claimed.wait = None;
-            claimed.snapshot_b64 = None;
+            claimed.claimed_until_ms = Some(wake.now_ms.saturating_add(self.claim_lease_ms));
 
             let effect = Effect::TaskPutIfVersion {
                 expected_version,
                 task: Box::new(claimed.clone()),
             };
-            wake.turns = wake.turns.saturating_add(1);
             return self.park(
                 PendingStep::IngestClaimWaiter {
                     task: Box::new(claimed),
@@ -1151,13 +1441,67 @@ impl Engine {
             );
         }
 
-        StepOutput::Done {
-            response: json!({
-                "ok": true,
-                "eventId": wake.event.event_id,
-                "cursor": wake.event.cursor,
-                "resumedTaskIds": wake.resumed_ids,
-            }),
+        match wake.on_done {
+            WakeFinish::ReturnIngest => StepOutput::Done {
+                response: json!({
+                    "ok": true,
+                    "eventId": wake.event.event_id,
+                    "cursor": wake.cursor,
+                    "resumedTaskIds": wake.resumed_ids,
+                    "failedTaskIds": wake.failed_ids,
+                    "hasMore": wake.has_more,
+                    "nextAfterTaskId": wake.next_after_task_id,
+                }),
+            },
+            WakeFinish::ResumeEmitter {
+                emitting_state,
+                emitted_receipt,
+                wake_budget,
+                pages_left,
+            } => {
+                let processed = wake.resumed_ids.len().saturating_add(wake.failed_ids.len());
+                let remaining_budget = wake_budget.saturating_sub(processed);
+                if wake.has_more
+                    && wake.next_after_task_id.is_some()
+                    && remaining_budget > 0
+                    && pages_left > 0
+                {
+                    let effect = Effect::TaskFindWaiters {
+                        event_name: wake.event.name.clone(),
+                        scope: wake.scope.clone(),
+                        after_task_id: wake.next_after_task_id.clone(),
+                        limit: remaining_budget,
+                    };
+                    return self.park(
+                        PendingStep::IngestFindWaiters {
+                            scope: wake.scope,
+                            event: wake.event,
+                            cursor: wake.cursor,
+                            after_task_id: wake.next_after_task_id,
+                            now_ms: wake.now_ms,
+                            on_done: WakeFinish::ResumeEmitter {
+                                emitting_state,
+                                emitted_receipt,
+                                wake_budget: remaining_budget,
+                                pages_left: pages_left.saturating_sub(1),
+                            },
+                        },
+                        effect,
+                    );
+                }
+                self.resume_workflow_ok(*emitting_state, &emitted_receipt)
+            }
+        }
+    }
+
+    fn finish_wake_error(&mut self, on_done: WakeFinish, message: &str) -> StepOutput {
+        match on_done {
+            WakeFinish::ReturnIngest => StepOutput::Done {
+                response: json!({ "ok": false, "error": message }),
+            },
+            WakeFinish::ResumeEmitter { emitting_state, .. } => {
+                self.finish_workflow_infra_error(*emitting_state, message)
+            }
         }
     }
 
@@ -1170,15 +1514,8 @@ impl Engine {
     ) -> StepOutput {
         match result {
             EffectResult::Cas { ok: true } => {}
-            EffectResult::Cas { ok: false } => {
-                // Another replica or cancellation already transitioned this task.
-                return self.advance_wake_loop(wake);
-            }
-            _ => {
-                return StepOutput::Done {
-                    response: json!({ "ok": false, "error": "unexpected effect result" }),
-                };
-            }
+            EffectResult::Cas { ok: false } => return self.advance_wake_loop(wake),
+            _ => return self.finish_wake_error(wake.on_done, "unexpected effect result"),
         }
 
         let event_payload = json!({
@@ -1186,24 +1523,22 @@ impl Engine {
             "name": wake.event.name,
             "timestamp": wake.event.timestamp,
             "data": wake.event.data,
-            "cursor": wake.event.cursor,
         });
         let now_ms = wake.now_ms;
-        let turns = wake.turns;
         let task_id = task.task_id.clone();
+        let expected_version = task.version;
 
         self.restore_and_resume_task(ResumeTaskRequest {
             task,
             snapshot_b64,
             resume_value: event_payload,
             now_ms,
-            turns,
-            mode: WorkflowMode::WakeTask {
-                wake: None,
-                expected_version: 0,
-                base_task: None,
+            wake_depth: 1,
+            mode: ResumeMode::WakeTask { expected_version },
+            fail_finish: PersistFinish::WakeContinue {
+                task_id,
+                failed: true,
             },
-            fail_finish: PersistFinish::WakeContinue { task_id },
             wake: Some(wake),
         })
     }
@@ -1214,13 +1549,23 @@ impl Engine {
             snapshot_b64,
             resume_value,
             now_ms,
-            turns,
+            wake_depth,
             mode,
             fail_finish,
             wake,
         } = req;
-        let current_tag = self.workflow_build_tag(&task.tool_name);
-        if current_tag.as_deref() != Some(task.build_tag.as_str()) {
+
+        let Some((wrapped_source, typescript, current_tag)) = self.workflow_spec(&task.tool_name)
+        else {
+            return self.fail_claimed_task(
+                task,
+                now_ms,
+                fail_finish,
+                wake,
+                "task build version expired; restart the tool",
+            );
+        };
+        if current_tag != task.build_tag {
             return self.fail_claimed_task(
                 task,
                 now_ms,
@@ -1230,6 +1575,15 @@ impl Engine {
             );
         }
 
+        if snapshot_b64.len() > self.limits.max_snapshot_base64_len() {
+            return self.fail_claimed_task(
+                task,
+                now_ms,
+                fail_finish,
+                wake,
+                "workflow snapshot exceeded size limit",
+            );
+        }
         let Ok(bytes) = BASE64.decode(&snapshot_b64) else {
             return self.fail_claimed_task(
                 task,
@@ -1239,18 +1593,19 @@ impl Engine {
                 "task snapshot could not be decoded",
             );
         };
-        let mut session = match WorkflowSession::restore(&bytes, &self.limits) {
-            Ok(s) => s,
-            Err(err) => {
-                return self.fail_claimed_task(
-                    task,
-                    now_ms,
-                    fail_finish,
-                    wake,
-                    &sanitize_vm_error(&err),
-                );
-            }
-        };
+        let mut session =
+            match WorkflowSession::restore(&bytes, &wrapped_source, typescript, &self.limits) {
+                Ok(s) => s,
+                Err(err) => {
+                    return self.fail_claimed_task(
+                        task,
+                        now_ms,
+                        fail_finish,
+                        wake,
+                        &sanitize_vm_error(&err),
+                    );
+                }
+            };
 
         let turn = match session.resume(true, &resume_value) {
             Ok(turn) => turn,
@@ -1265,25 +1620,35 @@ impl Engine {
             }
         };
 
-        let expected_version = task.version;
         let caller = task.caller.clone();
         let tool_name = task.tool_name.clone();
         let build_tag = task.build_tag.clone();
         let task_id = task.task_id.clone();
         let round = task.round;
 
-        let mode = match mode {
-            WorkflowMode::UpdateTask { rpc_id, .. } => WorkflowMode::UpdateTask {
+        let workflow_mode = match mode {
+            ResumeMode::UpdateTask {
                 rpc_id,
                 expected_version,
-                base_task: Some(task),
-            },
-            WorkflowMode::WakeTask { .. } => WorkflowMode::WakeTask {
-                wake,
+                prior_status,
+            } => WorkflowMode::UpdateTask {
+                rpc_id,
                 expected_version,
-                base_task: Some(task),
+                prior_status,
+                base_task: Box::new(task),
             },
-            WorkflowMode::Fresh { rpc_id } => WorkflowMode::Fresh { rpc_id },
+            ResumeMode::WakeTask { expected_version } => match wake {
+                Some(w) => WorkflowMode::WakeTask {
+                    wake: Box::new(w),
+                    expected_version,
+                    base_task: Box::new(task),
+                },
+                None => {
+                    return StepOutput::Done {
+                        response: json!({ "ok": false, "error": "missing wake state" }),
+                    };
+                }
+            },
         };
 
         let state = WorkflowState {
@@ -1295,54 +1660,42 @@ impl Engine {
             round,
             call_seq: 0,
             now_ms,
-            turns: turns.saturating_add(1),
-            mode,
+            turns: 0,
+            wake_depth,
+            side_effects_started: false,
+            mode: workflow_mode,
         };
         self.drive_workflow_turn(state, turn)
     }
 
     fn drive_workflow_turn(&mut self, mut state: WorkflowState, turn: VmTurn) -> StepOutput {
         if state.turns >= self.max_step_turns {
-            return self.finish_workflow_error(state, "workflow exceeded step limit");
+            return self.finish_workflow_infra_error(state, "workflow exceeded step limit");
         }
         state.turns = state.turns.saturating_add(1);
 
         match turn {
-            VmTurn::Done { value } => self.finish_workflow_done(state, value),
-            VmTurn::Error { message } => {
-                self.finish_workflow_error(state, &sanitize_error(&message))
-            }
+            VmTurn::Done { value } => self.finish_workflow_tool_result(state, value, false),
+            VmTurn::Error { message } => self.finish_workflow_tool_result(
+                state,
+                Value::String(sanitize_error(&message)),
+                true,
+            ),
             VmTurn::Call { name, args } => {
-                let Some(cap) = self.capabilities.get(&name) else {
-                    return self.resume_workflow_with_error(
-                        state,
-                        &format!("capability not allowed: {name}"),
-                    );
-                };
-                if let Some(validator) = &cap.input_validator
-                    && !validator.is_valid(&args)
-                {
-                    return self.resume_workflow_with_error(
-                        state,
-                        "capability arguments do not match inputSchema",
+                if let Err(msg) = self.validate_capability_args(&name, &args, false) {
+                    return self.resume_workflow_with_error(state, &msg);
+                }
+                if state.needs_cancel_fence() {
+                    let task_id = state.task_id.clone();
+                    return self.park(
+                        PendingStep::WorkflowFence {
+                            state: Box::new(state),
+                            pending: FencedAction::Call { name, args },
+                        },
+                        Effect::TaskGet { task_id },
                     );
                 }
-                state.call_seq = state.call_seq.saturating_add(1);
-                let idempotency_key =
-                    format!("{}:{}:{}", state.task_id, state.round, state.call_seq);
-                let effect = Effect::CallCapability {
-                    capability: name,
-                    caller: state.caller.clone(),
-                    args,
-                    idempotency_key,
-                };
-                self.park(
-                    PendingStep::WorkflowEffect {
-                        state: Box::new(state),
-                        expected: ExpectedWorkflowEffect::Capability,
-                    },
-                    effect,
-                )
+                self.dispatch_workflow_call(state, name, args)
             }
             VmTurn::EmitEvent {
                 event_name,
@@ -1360,42 +1713,55 @@ impl Engine {
                         "event payload does not match payloadSchema",
                     );
                 }
-                let effect = Effect::EventAppend {
-                    scope: state.caller.event_scope(),
-                    name: event_name,
-                    timestamp: format_iso8601(state.now_ms),
-                    data: payload,
-                };
-                self.park(
-                    PendingStep::WorkflowEffect {
-                        state: Box::new(state),
-                        expected: ExpectedWorkflowEffect::EventAppend,
-                    },
-                    effect,
-                )
+                if state.needs_cancel_fence() {
+                    let task_id = state.task_id.clone();
+                    return self.park(
+                        PendingStep::WorkflowFence {
+                            state: Box::new(state),
+                            pending: FencedAction::EmitEvent {
+                                event_name,
+                                payload,
+                            },
+                        },
+                        Effect::TaskGet { task_id },
+                    );
+                }
+                self.dispatch_workflow_emit(state, event_name, payload)
             }
             VmTurn::Elicit {
                 message,
                 requested_schema,
             } => {
+                if let WorkflowMode::Fresh {
+                    rpc_id,
+                    client_caps,
+                } = &state.mode
+                    && (!client_caps.tasks || !client_caps.elicitation)
+                {
+                    return StepOutput::Done {
+                        response: missing_capabilities_error(
+                            rpc_id.clone(),
+                            !client_caps.tasks,
+                            !client_caps.elicitation,
+                        ),
+                    };
+                }
                 if message.is_empty() || message.chars().count() > MAX_ELICIT_MESSAGE_CHARS {
                     return self.resume_workflow_with_error(
                         state,
                         "elicitation message must be non-empty and bounded",
                     );
                 }
-                if !requested_schema.is_object()
-                    || jsonschema::validator_for(&requested_schema).is_err()
-                {
+                if !validate_elicit_schema(&requested_schema) {
                     return self.resume_workflow_with_error(
                         state,
-                        "elicitation requestedSchema must be a valid JSON Schema object",
+                        "elicitation requestedSchema must be a valid flat JSON Schema object",
                     );
                 }
                 let snapshot_b64 = match state.session.save() {
                     Ok(bytes) => BASE64.encode(bytes),
                     Err(err) => {
-                        return self.finish_workflow_error(state, &sanitize_vm_error(&err));
+                        return self.finish_workflow_infra_error(state, &sanitize_vm_error(&err));
                     }
                 };
                 let key = format!("req_{}", state.round.saturating_add(1));
@@ -1413,6 +1779,16 @@ impl Engine {
                 )
             }
             VmTurn::WaitEvent { event_name, filter } => {
+                if let WorkflowMode::Fresh {
+                    rpc_id,
+                    client_caps,
+                } = &state.mode
+                    && !client_caps.tasks
+                {
+                    return StepOutput::Done {
+                        response: missing_capabilities_error(rpc_id.clone(), true, false),
+                    };
+                }
                 if !self.events.contains_key(&event_name) {
                     return self.resume_workflow_with_error(
                         state,
@@ -1422,7 +1798,7 @@ impl Engine {
                 let snapshot_b64 = match state.session.save() {
                     Ok(bytes) => BASE64.encode(bytes),
                     Err(err) => {
-                        return self.finish_workflow_error(state, &sanitize_vm_error(&err));
+                        return self.finish_workflow_infra_error(state, &sanitize_vm_error(&err));
                     }
                 };
                 let status_message = format!("waiting for event {event_name}");
@@ -1438,6 +1814,113 @@ impl Engine {
         }
     }
 
+    fn handle_workflow_fence(
+        &mut self,
+        state: WorkflowState,
+        pending: FencedAction,
+        result: EffectResult,
+    ) -> StepOutput {
+        let Some(expected_version) = state.claimed_version() else {
+            return match pending {
+                FencedAction::Call { name, args } => self.dispatch_workflow_call(state, name, args),
+                FencedAction::EmitEvent {
+                    event_name,
+                    payload,
+                } => self.dispatch_workflow_emit(state, event_name, payload),
+            };
+        };
+
+        let still_owned = matches!(
+            result,
+            EffectResult::Task { task: Some(ref t) }
+                if t.version == expected_version && !t.status.is_terminal()
+        );
+        if !still_owned {
+            return match state.mode {
+                WorkflowMode::UpdateTask { rpc_id, .. } => StepOutput::Done {
+                    response: json_rpc_error(
+                        rpc_id,
+                        ERR_INVALID_PARAMS,
+                        "task state changed concurrently",
+                    ),
+                },
+                WorkflowMode::WakeTask { wake, .. } => self.advance_wake_loop(*wake),
+                WorkflowMode::Fresh { rpc_id, .. } => StepOutput::Done {
+                    response: json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected fence state"),
+                },
+            };
+        }
+
+        match pending {
+            FencedAction::Call { name, args } => self.dispatch_workflow_call(state, name, args),
+            FencedAction::EmitEvent {
+                event_name,
+                payload,
+            } => self.dispatch_workflow_emit(state, event_name, payload),
+        }
+    }
+
+    fn dispatch_workflow_call(
+        &mut self,
+        mut state: WorkflowState,
+        name: String,
+        args: Value,
+    ) -> StepOutput {
+        state.side_effects_started = true;
+        state.call_seq = state.call_seq.saturating_add(1);
+        let idempotency_key = format!("{}:{}:{}", state.task_id, state.round, state.call_seq);
+        let effect = Effect::CallCapability {
+            capability: name,
+            caller: state.caller.clone(),
+            args,
+            idempotency_key,
+        };
+        self.park(
+            PendingStep::WorkflowEffect {
+                state: Box::new(state),
+                expected: ExpectedWorkflowEffect::Capability,
+            },
+            effect,
+        )
+    }
+
+    fn dispatch_workflow_emit(
+        &mut self,
+        mut state: WorkflowState,
+        event_name: String,
+        payload: Value,
+    ) -> StepOutput {
+        state.side_effects_started = true;
+        let scope = state.caller.event_scope();
+        let timestamp = format_iso8601(state.now_ms);
+        let effect = Effect::EventAppend {
+            scope: scope.clone(),
+            name: event_name.clone(),
+            timestamp: timestamp.clone(),
+            created_at_ms: state.now_ms,
+            data: payload.clone(),
+        };
+        self.park(
+            PendingStep::WorkflowEffect {
+                state: Box::new(state),
+                expected: ExpectedWorkflowEffect::EventAppend {
+                    scope,
+                    name: event_name,
+                    timestamp,
+                    data: payload,
+                },
+            },
+            effect,
+        )
+    }
+
+    fn resume_workflow_ok(&mut self, mut state: WorkflowState, value: &Value) -> StepOutput {
+        match state.session.resume(true, value) {
+            Ok(turn) => self.drive_workflow_turn(state, turn),
+            Err(err) => self.finish_workflow_infra_error(state, &sanitize_vm_error(&err)),
+        }
+    }
+
     fn resume_workflow_with_error(
         &mut self,
         mut state: WorkflowState,
@@ -1448,39 +1931,68 @@ impl Engine {
             .resume(false, &Value::String(sanitize_error(message)))
         {
             Ok(turn) => self.drive_workflow_turn(state, turn),
-            Err(err) => self.finish_workflow_error(state, &sanitize_vm_error(&err)),
+            Err(err) => self.finish_workflow_infra_error(state, &sanitize_vm_error(&err)),
         }
     }
 
     fn handle_workflow_effect_result(
         &mut self,
-        mut state: WorkflowState,
+        state: WorkflowState,
         expected: ExpectedWorkflowEffect,
         result: EffectResult,
     ) -> StepOutput {
-        let resume_res = match (expected, result) {
+        match (expected, result) {
             (ExpectedWorkflowEffect::Capability, EffectResult::Capability { ok, value }) => {
-                let arg = if ok {
-                    value
+                if ok {
+                    self.resume_workflow_ok(state, &value)
                 } else {
-                    Value::String(sanitize_error(&value_to_message(&value)))
-                };
-                state.session.resume(ok, &arg)
+                    self.resume_workflow_with_error(state, &value_to_message(&value))
+                }
             }
             (
-                ExpectedWorkflowEffect::EventAppend,
+                ExpectedWorkflowEffect::EventAppend {
+                    scope,
+                    name,
+                    timestamp,
+                    data,
+                },
                 EffectResult::EventAppended { event_id, cursor },
-            ) => state
-                .session
-                .resume(true, &json!({ "eventId": event_id, "cursor": cursor })),
-            _ => {
-                return self.finish_workflow_error(state, "unexpected effect result");
+            ) => {
+                let receipt = json!({ "eventId": event_id, "cursor": cursor });
+                if state.wake_depth == 0 {
+                    let event = EventRecord {
+                        event_id,
+                        name: name.clone(),
+                        timestamp,
+                        data,
+                    };
+                    let now_ms = state.now_ms;
+                    let effect = Effect::TaskFindWaiters {
+                        event_name: name,
+                        scope: scope.clone(),
+                        after_task_id: None,
+                        limit: self.max_wake_batch,
+                    };
+                    return self.park(
+                        PendingStep::IngestFindWaiters {
+                            scope,
+                            event,
+                            cursor,
+                            after_task_id: None,
+                            now_ms,
+                            on_done: WakeFinish::ResumeEmitter {
+                                emitting_state: Box::new(state),
+                                emitted_receipt: receipt,
+                                wake_budget: self.max_wake_batch,
+                                pages_left: MAX_EMITTER_WAKE_PAGES,
+                            },
+                        },
+                        effect,
+                    );
+                }
+                self.resume_workflow_ok(state, &receipt)
             }
-        };
-
-        match resume_res {
-            Ok(turn) => self.drive_workflow_turn(state, turn),
-            Err(err) => self.finish_workflow_error(state, &sanitize_vm_error(&err)),
+            _ => self.finish_workflow_infra_error(state, "unexpected effect result"),
         }
     }
 
@@ -1494,7 +2006,7 @@ impl Engine {
     ) -> StepOutput {
         let now_iso = format_iso8601(state.now_ms);
         match state.mode {
-            WorkflowMode::Fresh { rpc_id } => {
+            WorkflowMode::Fresh { rpc_id, .. } => {
                 let task = TaskRecord {
                     task_id: state.task_id,
                     version: 1,
@@ -1510,6 +2022,7 @@ impl Engine {
                     poll_interval_ms: self.poll_interval_ms,
                     wait: Some(wait),
                     snapshot_b64: Some(snapshot_b64),
+                    claimed_until_ms: None,
                     round: state.round,
                     result: None,
                     error: None,
@@ -1524,169 +2037,101 @@ impl Engine {
                         finish: PersistFinish::CreateTask { rpc_id },
                         created_task: Some(wire),
                         wake: None,
+                        abort: None,
                     },
                     effect,
                 )
             }
-            WorkflowMode::UpdateTask {
-                rpc_id,
-                expected_version,
-                base_task: Some(mut task),
-            } => {
-                task.version = task.version.saturating_add(1);
-                task.status = status;
-                task.status_message = status_message;
-                task.last_updated_at = now_iso;
-                task.wait = Some(wait);
-                task.snapshot_b64 = Some(snapshot_b64);
-                let effect = Effect::TaskPutIfVersion {
-                    expected_version,
-                    task: Box::new(task),
-                };
-                self.park(
-                    PendingStep::WorkflowPersist {
-                        finish: PersistFinish::TaskAck { rpc_id },
-                        created_task: None,
-                        wake: None,
-                    },
-                    effect,
-                )
+            other => {
+                let side_effects = state.side_effects_started;
+                self.persist_resumed_task(other, now_iso, false, side_effects, |task| {
+                    task.status = status;
+                    task.status_message = status_message;
+                    task.wait = Some(wait);
+                    task.snapshot_b64 = Some(snapshot_b64);
+                    task.claimed_until_ms = None;
+                })
             }
-            WorkflowMode::WakeTask {
-                wake,
-                expected_version,
-                base_task: Some(mut task),
-            } => {
-                let task_id = task.task_id.clone();
-                task.version = task.version.saturating_add(1);
-                task.status = status;
-                task.status_message = status_message;
-                task.last_updated_at = now_iso;
-                task.wait = Some(wait);
-                task.snapshot_b64 = Some(snapshot_b64);
-                let effect = Effect::TaskPutIfVersion {
-                    expected_version,
-                    task: Box::new(task),
-                };
-                self.park(
-                    PendingStep::WorkflowPersist {
-                        finish: PersistFinish::WakeContinue { task_id },
-                        created_task: None,
-                        wake: wake.map(Box::new),
-                    },
-                    effect,
-                )
-            }
-            WorkflowMode::UpdateTask { rpc_id, .. } => StepOutput::Done {
-                response: json_rpc_error(rpc_id, ERR_INTERNAL, "missing task state"),
-            },
-            WorkflowMode::WakeTask { wake, .. } => match wake {
-                Some(w) => self.advance_wake_loop(w),
-                None => StepOutput::Done {
-                    response: json!({ "ok": false, "error": "missing wake state" }),
-                },
-            },
         }
     }
 
-    fn finish_workflow_done(&mut self, state: WorkflowState, value: Value) -> StepOutput {
-        let tool_result = call_tool_result(value, false);
+    fn finish_workflow_tool_result(
+        &mut self,
+        state: WorkflowState,
+        value: Value,
+        is_error: bool,
+    ) -> StepOutput {
+        let tool_result = call_tool_result(value, is_error);
         let now_iso = format_iso8601(state.now_ms);
+        let side_effects = state.side_effects_started;
         match state.mode {
-            WorkflowMode::Fresh { rpc_id } => StepOutput::Done {
+            WorkflowMode::Fresh { rpc_id, .. } => StepOutput::Done {
                 response: json_rpc_result(rpc_id, tool_result),
             },
-            WorkflowMode::UpdateTask {
-                rpc_id,
-                expected_version,
-                base_task: Some(mut task),
-            } => {
-                task.version = task.version.saturating_add(1);
+            other => self.persist_resumed_task(other, now_iso, false, side_effects, |task| {
                 task.status = TaskStatus::Completed;
                 task.status_message = None;
-                task.last_updated_at = now_iso;
                 task.wait = None;
                 task.snapshot_b64 = None;
+                task.claimed_until_ms = None;
                 task.result = Some(tool_result);
-                let effect = Effect::TaskPutIfVersion {
-                    expected_version,
-                    task: Box::new(task),
-                };
-                self.park(
-                    PendingStep::WorkflowPersist {
-                        finish: PersistFinish::TaskAck { rpc_id },
-                        created_task: None,
-                        wake: None,
-                    },
-                    effect,
-                )
-            }
-            WorkflowMode::WakeTask {
-                wake,
-                expected_version,
-                base_task: Some(mut task),
-            } => {
-                let task_id = task.task_id.clone();
-                task.version = task.version.saturating_add(1);
-                task.status = TaskStatus::Completed;
-                task.status_message = None;
-                task.last_updated_at = now_iso;
-                task.wait = None;
-                task.snapshot_b64 = None;
-                task.result = Some(tool_result);
-                let effect = Effect::TaskPutIfVersion {
-                    expected_version,
-                    task: Box::new(task),
-                };
-                self.park(
-                    PendingStep::WorkflowPersist {
-                        finish: PersistFinish::WakeContinue { task_id },
-                        created_task: None,
-                        wake: wake.map(Box::new),
-                    },
-                    effect,
-                )
-            }
-            WorkflowMode::UpdateTask { rpc_id, .. } => StepOutput::Done {
-                response: json_rpc_error(rpc_id, ERR_INTERNAL, "missing task state"),
-            },
-            WorkflowMode::WakeTask { wake, .. } => match wake {
-                Some(w) => self.advance_wake_loop(w),
-                None => StepOutput::Done {
-                    response: json!({ "ok": false, "error": "missing wake state" }),
-                },
-            },
+            }),
         }
     }
 
-    fn finish_workflow_error(&mut self, state: WorkflowState, message: &str) -> StepOutput {
+    fn finish_workflow_infra_error(&mut self, state: WorkflowState, message: &str) -> StepOutput {
         let safe = sanitize_error(message);
         let now_iso = format_iso8601(state.now_ms);
+        let side_effects = state.side_effects_started;
         match state.mode {
-            WorkflowMode::Fresh { rpc_id } => StepOutput::Done {
+            WorkflowMode::Fresh { rpc_id, .. } => StepOutput::Done {
                 response: json_rpc_result(rpc_id, call_tool_result(Value::String(safe), true)),
             },
+            other => self.persist_resumed_task(other, now_iso, true, side_effects, |task| {
+                task.status = TaskStatus::Failed;
+                task.status_message = Some(safe.clone());
+                task.wait = None;
+                task.snapshot_b64 = None;
+                task.claimed_until_ms = None;
+                task.error = Some(error_object(ERR_INTERNAL, safe));
+            }),
+        }
+    }
+
+    fn persist_resumed_task(
+        &mut self,
+        mode: WorkflowMode,
+        now_iso: String,
+        failed: bool,
+        side_effects_started: bool,
+        mutate: impl FnOnce(&mut TaskRecord),
+    ) -> StepOutput {
+        match mode {
             WorkflowMode::UpdateTask {
                 rpc_id,
                 expected_version,
-                base_task: Some(mut task),
+                prior_status,
+                mut base_task,
             } => {
-                task.version = task.version.saturating_add(1);
-                task.status = TaskStatus::Failed;
-                task.status_message = Some(safe.clone());
-                task.last_updated_at = now_iso;
-                task.wait = None;
-                task.snapshot_b64 = None;
-                task.error = Some(error_object(ERR_INTERNAL, safe));
+                let abort = ClaimedAbort {
+                    expected_version,
+                    task: (*base_task).clone(),
+                    prior_status,
+                    side_effects_started: side_effects_started || failed,
+                };
+                base_task.version = base_task.version.saturating_add(1);
+                base_task.last_updated_at = now_iso;
+                mutate(&mut base_task);
                 let effect = Effect::TaskPutIfVersion {
                     expected_version,
-                    task: Box::new(task),
+                    task: base_task,
                 };
                 self.park(
                     PendingStep::WorkflowPersist {
                         finish: PersistFinish::TaskAck { rpc_id },
                         created_task: None,
                         wake: None,
+                        abort: Some(Box::new(abort)),
                     },
                     effect,
                 )
@@ -1694,37 +2139,34 @@ impl Engine {
             WorkflowMode::WakeTask {
                 wake,
                 expected_version,
-                base_task: Some(mut task),
+                mut base_task,
             } => {
-                let task_id = task.task_id.clone();
-                task.version = task.version.saturating_add(1);
-                task.status = TaskStatus::Failed;
-                task.status_message = Some(safe.clone());
-                task.last_updated_at = now_iso;
-                task.wait = None;
-                task.snapshot_b64 = None;
-                task.error = Some(error_object(ERR_INTERNAL, safe));
+                let abort = ClaimedAbort {
+                    expected_version,
+                    task: (*base_task).clone(),
+                    prior_status: TaskStatus::Working,
+                    side_effects_started: side_effects_started || failed,
+                };
+                let task_id = base_task.task_id.clone();
+                base_task.version = base_task.version.saturating_add(1);
+                base_task.last_updated_at = now_iso;
+                mutate(&mut base_task);
                 let effect = Effect::TaskPutIfVersion {
                     expected_version,
-                    task: Box::new(task),
+                    task: base_task,
                 };
                 self.park(
                     PendingStep::WorkflowPersist {
-                        finish: PersistFinish::WakeContinue { task_id },
+                        finish: PersistFinish::WakeContinue { task_id, failed },
                         created_task: None,
-                        wake: wake.map(Box::new),
+                        wake: Some(wake),
+                        abort: Some(Box::new(abort)),
                     },
                     effect,
                 )
             }
-            WorkflowMode::UpdateTask { rpc_id, .. } => StepOutput::Done {
-                response: json_rpc_error(rpc_id, ERR_INTERNAL, "missing task state"),
-            },
-            WorkflowMode::WakeTask { wake, .. } => match wake {
-                Some(w) => self.advance_wake_loop(w),
-                None => StepOutput::Done {
-                    response: json!({ "ok": false, "error": "missing wake state" }),
-                },
+            WorkflowMode::Fresh { rpc_id, .. } => StepOutput::Done {
+                response: json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected workflow persist mode"),
             },
         }
     }
@@ -1739,12 +2181,19 @@ impl Engine {
     ) -> StepOutput {
         let safe = sanitize_error(message);
         let expected_version = task.version;
+        let abort = ClaimedAbort {
+            expected_version,
+            task: task.clone(),
+            prior_status: TaskStatus::Working,
+            side_effects_started: true,
+        };
         task.version = task.version.saturating_add(1);
         task.status = TaskStatus::Failed;
         task.status_message = Some(safe.clone());
         task.last_updated_at = format_iso8601(now_ms);
         task.wait = None;
         task.snapshot_b64 = None;
+        task.claimed_until_ms = None;
         task.error = Some(error_object(ERR_INTERNAL, safe));
         let effect = Effect::TaskPutIfVersion {
             expected_version,
@@ -1755,6 +2204,7 @@ impl Engine {
                 finish,
                 created_task: None,
                 wake: wake.map(Box::new),
+                abort: Some(Box::new(abort)),
             },
             effect,
         )
@@ -1791,13 +2241,16 @@ impl Engine {
                     response: json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected effect result"),
                 },
             },
-            PersistFinish::WakeContinue { task_id } => {
+            PersistFinish::WakeContinue { task_id, failed } => {
                 if let Some(ref mut w) = wake {
                     if matches!(result, EffectResult::Cas { ok: true }) {
-                        w.resumed_ids.push(task_id);
+                        if failed {
+                            w.failed_ids.push(task_id);
+                        } else {
+                            w.resumed_ids.push(task_id);
+                        }
                     }
-                    let w = wake.take();
-                    if let Some(w) = w {
+                    if let Some(w) = wake.take() {
                         return self.advance_wake_loop(w);
                     }
                 }
@@ -1808,14 +2261,49 @@ impl Engine {
         }
     }
 
-    fn workflow_build_tag(&self, tool_name: &str) -> Option<String> {
+    fn validate_capability_args(
+        &self,
+        capability: &str,
+        args: &Value,
+        allow_unlisted: bool,
+    ) -> Result<(), String> {
+        let Some(cap) = self.capabilities.get(capability) else {
+            return if allow_unlisted {
+                Ok(())
+            } else {
+                Err(format!("capability not allowed: {capability}"))
+            };
+        };
+        if let Some(validator) = &cap.input_validator
+            && !validator.is_valid(args)
+        {
+            return Err("capability arguments do not match inputSchema".to_owned());
+        }
+        Ok(())
+    }
+
+    fn workflow_spec(&self, tool_name: &str) -> Option<(String, bool, String)> {
         match &self.tools.get(tool_name)?.kind {
-            CompiledToolKind::Workflow { build_tag, .. } => Some(build_tag.clone()),
+            CompiledToolKind::Workflow {
+                wrapped_source,
+                typescript,
+                build_tag,
+            } => Some((wrapped_source.clone(), *typescript, build_tag.clone())),
             CompiledToolKind::Direct { .. } => None,
         }
     }
 
     fn park(&mut self, step: PendingStep, effect: Effect) -> StepOutput {
+        if self.pending.len() >= self.max_active_steps {
+            return match step.rpc_id() {
+                Some(id) => StepOutput::Done {
+                    response: json_rpc_error(id, ERR_INTERNAL, "too many active steps"),
+                },
+                None => StepOutput::Done {
+                    response: json!({ "ok": false, "error": "too many active steps" }),
+                },
+            };
+        }
         self.next_step_id = self.next_step_id.saturating_add(1);
         let step_id = self.next_step_id;
         self.pending.insert(step_id, step);
@@ -1828,13 +2316,26 @@ pub fn run_in_memory(
     engine: &mut Engine,
     mut step: StepOutput,
     store: &InMemoryStore,
-    mut call_capability: impl FnMut(&str, &Caller, Value, &str) -> Result<Value, String>,
+    mut call_capability: impl FnMut(&str, &Caller, Value, &str) -> Result<Value, CapabilityError>,
 ) -> Value {
+    let max_turns = engine.max_host_step_turns();
     let mut turns = 0u32;
     while let StepOutput::NeedEffect { step_id, effect } = step {
         turns = turns.saturating_add(1);
-        if turns > 256 {
-            engine.cancel_step(step_id);
+        if turns > max_turns {
+            let abort_step = engine.abort_step(step_id, 0);
+            if let StepOutput::NeedEffect {
+                step_id: abort_id,
+                effect:
+                    Effect::TaskPutIfVersion {
+                        expected_version,
+                        task,
+                    },
+            } = abort_step
+            {
+                let ok = store.task_put_if_version(expected_version, *task);
+                let _ = engine.resume_step(abort_id, EffectResult::Cas { ok });
+            }
             return json_rpc_error(Value::Null, ERR_INTERNAL, "host step limit exceeded");
         }
         let result = match effect {
@@ -1847,16 +2348,25 @@ pub fn run_in_memory(
             } => EffectResult::Cas {
                 ok: store.task_put_if_version(expected_version, *task),
             },
-            Effect::TaskFindWaiters { event_name, scope } => EffectResult::Tasks {
-                tasks: store.task_find_waiters(&event_name, &scope),
-            },
+            Effect::TaskFindWaiters {
+                event_name,
+                scope,
+                after_task_id,
+                limit,
+            } => {
+                let (tasks, has_more) =
+                    store.task_find_waiters(&event_name, &scope, after_task_id.as_deref(), limit);
+                EffectResult::Tasks { tasks, has_more }
+            }
             Effect::EventAppend {
                 scope,
                 name,
                 timestamp,
+                created_at_ms,
                 data,
             } => {
-                let (event_id, cursor) = store.event_append(scope, name, timestamp, data);
+                let (event_id, cursor) =
+                    store.event_append(scope, name, timestamp, created_at_ms, data);
                 EffectResult::EventAppended { event_id, cursor }
             }
             Effect::EventPoll {
@@ -1864,19 +2374,26 @@ pub fn run_in_memory(
                 name,
                 arguments,
                 after_cursor,
+                max_age_ms,
+                now_ms,
                 limit,
+                max_bytes,
             } => {
-                let (events, next_cursor, truncated) = store.event_poll(
-                    &scope,
-                    &name,
-                    arguments.as_ref(),
-                    after_cursor.as_deref(),
+                let page = store.event_poll(&EventPollQuery {
+                    scope: &scope,
+                    name: &name,
+                    arguments: arguments.as_ref(),
+                    after_cursor: after_cursor.as_deref(),
+                    max_age_ms,
+                    now_ms,
                     limit,
-                );
+                    max_bytes,
+                });
                 EffectResult::EventsPolled {
-                    events,
-                    next_cursor,
-                    truncated,
+                    events: page.events,
+                    cursor: page.cursor,
+                    truncated: page.truncated,
+                    has_more: page.has_more,
                 }
             }
             Effect::CallCapability {
@@ -1886,9 +2403,13 @@ pub fn run_in_memory(
                 idempotency_key,
             } => match call_capability(&capability, &caller, args, &idempotency_key) {
                 Ok(value) => EffectResult::Capability { ok: true, value },
-                Err(msg) => EffectResult::Capability {
+                Err(CapabilityError::Public(msg)) => EffectResult::Capability {
                     ok: false,
                     value: Value::String(msg),
+                },
+                Err(CapabilityError::Internal) => EffectResult::Capability {
+                    ok: false,
+                    value: Value::String("capability failed".to_owned()),
                 },
             },
         };
@@ -1903,6 +2424,7 @@ pub fn run_in_memory(
 }
 
 enum PendingStep {
+    AbortPersist,
     DirectTool {
         rpc_id: Value,
     },
@@ -1916,7 +2438,6 @@ enum PendingStep {
         caller: Caller,
         params: UpdateTaskParams,
         now_ms: u64,
-        turns: u32,
     },
     TaskUpdateClaim(Box<TaskUpdateClaim>),
     TaskCancelLoad {
@@ -1930,6 +2451,10 @@ enum PendingStep {
     EventPoll {
         rpc_id: Value,
     },
+    WorkflowFence {
+        state: Box<WorkflowState>,
+        pending: FencedAction,
+    },
     WorkflowEffect {
         state: Box<WorkflowState>,
         expected: ExpectedWorkflowEffect,
@@ -1938,6 +2463,7 @@ enum PendingStep {
         finish: PersistFinish,
         created_task: Option<Value>,
         wake: Option<Box<WakeLoop>>,
+        abort: Option<Box<ClaimedAbort>>,
     },
     IngestAppend {
         scope: EventScope,
@@ -1945,12 +2471,14 @@ enum PendingStep {
         data: Value,
         timestamp: String,
         now_ms: u64,
-        turns: u32,
     },
     IngestFindWaiters {
+        scope: EventScope,
         event: EventRecord,
+        cursor: String,
+        after_task_id: Option<String>,
         now_ms: u64,
-        turns: u32,
+        on_done: WakeFinish,
     },
     IngestClaimWaiter {
         task: Box<TaskRecord>,
@@ -1959,24 +2487,86 @@ enum PendingStep {
     },
 }
 
+impl PendingStep {
+    fn rpc_id(&self) -> Option<Value> {
+        match self {
+            Self::DirectTool { rpc_id }
+            | Self::TaskGet { rpc_id, .. }
+            | Self::TaskUpdateLoad { rpc_id, .. }
+            | Self::TaskCancelLoad { rpc_id, .. }
+            | Self::TaskCancelPersist { rpc_id }
+            | Self::EventPoll { rpc_id } => Some(rpc_id.clone()),
+            Self::TaskUpdateClaim(c) => Some(c.rpc_id.clone()),
+            Self::WorkflowFence { state, .. } | Self::WorkflowEffect { state, .. } => {
+                state.rpc_id()
+            }
+            Self::IngestFindWaiters {
+                on_done: WakeFinish::ResumeEmitter { emitting_state, .. },
+                ..
+            } => emitting_state.rpc_id(),
+            Self::WorkflowPersist { finish, .. } => match finish {
+                PersistFinish::CreateTask { rpc_id } | PersistFinish::TaskAck { rpc_id } => {
+                    Some(rpc_id.clone())
+                }
+                PersistFinish::WakeContinue { .. } => None,
+            },
+            Self::AbortPersist
+            | Self::IngestAppend { .. }
+            | Self::IngestFindWaiters { .. }
+            | Self::IngestClaimWaiter { .. } => None,
+        }
+    }
+}
+
+enum FencedAction {
+    Call { name: String, args: Value },
+    EmitEvent { event_name: String, payload: Value },
+}
+
 enum ExpectedWorkflowEffect {
     Capability,
-    EventAppend,
+    EventAppend {
+        scope: EventScope,
+        name: String,
+        timestamp: String,
+        data: Value,
+    },
 }
 
 enum PersistFinish {
     CreateTask { rpc_id: Value },
     TaskAck { rpc_id: Value },
-    WakeContinue { task_id: String },
+    WakeContinue { task_id: String, failed: bool },
+}
+
+enum WakeFinish {
+    ReturnIngest,
+    ResumeEmitter {
+        emitting_state: Box<WorkflowState>,
+        emitted_receipt: Value,
+        wake_budget: usize,
+        pages_left: u8,
+    },
 }
 
 struct TaskUpdateClaim {
     rpc_id: Value,
     task: TaskRecord,
+    prior_status: TaskStatus,
     snapshot_b64: String,
     elicit_response: ElicitResponse,
     now_ms: u64,
-    turns: u32,
+}
+
+enum ResumeMode {
+    UpdateTask {
+        rpc_id: Value,
+        expected_version: u64,
+        prior_status: TaskStatus,
+    },
+    WakeTask {
+        expected_version: u64,
+    },
 }
 
 struct ResumeTaskRequest {
@@ -1984,18 +2574,30 @@ struct ResumeTaskRequest {
     snapshot_b64: String,
     resume_value: Value,
     now_ms: u64,
-    turns: u32,
-    mode: WorkflowMode,
+    wake_depth: u8,
+    mode: ResumeMode,
     fail_finish: PersistFinish,
     wake: Option<WakeLoop>,
 }
 
 struct WakeLoop {
+    scope: EventScope,
     event: EventRecord,
+    cursor: String,
     remaining: Vec<TaskRecord>,
     resumed_ids: Vec<String>,
+    failed_ids: Vec<String>,
+    has_more: bool,
+    next_after_task_id: Option<String>,
     now_ms: u64,
-    turns: u32,
+    on_done: WakeFinish,
+}
+
+struct ClaimedAbort {
+    expected_version: u64,
+    task: TaskRecord,
+    prior_status: TaskStatus,
+    side_effects_started: bool,
 }
 
 struct WorkflowState {
@@ -2008,23 +2610,101 @@ struct WorkflowState {
     call_seq: u32,
     now_ms: u64,
     turns: u32,
+    wake_depth: u8,
+    side_effects_started: bool,
     mode: WorkflowMode,
+}
+
+impl WorkflowState {
+    fn needs_cancel_fence(&self) -> bool {
+        matches!(
+            self.mode,
+            WorkflowMode::UpdateTask { .. } | WorkflowMode::WakeTask { .. }
+        )
+    }
+
+    fn claimed_version(&self) -> Option<u64> {
+        match &self.mode {
+            WorkflowMode::UpdateTask {
+                expected_version, ..
+            }
+            | WorkflowMode::WakeTask {
+                expected_version, ..
+            } => Some(*expected_version),
+            WorkflowMode::Fresh { .. } => None,
+        }
+    }
+
+    fn rpc_id(&self) -> Option<Value> {
+        match &self.mode {
+            WorkflowMode::Fresh { rpc_id, .. } | WorkflowMode::UpdateTask { rpc_id, .. } => {
+                Some(rpc_id.clone())
+            }
+            WorkflowMode::WakeTask { .. } => None,
+        }
+    }
+
+    fn into_claimed_abort(self) -> Option<ClaimedAbort> {
+        let side_effects_started = self.side_effects_started;
+        match self.mode {
+            WorkflowMode::UpdateTask {
+                expected_version,
+                prior_status,
+                base_task,
+                ..
+            } => Some(ClaimedAbort {
+                expected_version,
+                task: *base_task,
+                prior_status,
+                side_effects_started,
+            }),
+            WorkflowMode::WakeTask {
+                expected_version,
+                base_task,
+                ..
+            } => Some(ClaimedAbort {
+                expected_version,
+                task: *base_task,
+                prior_status: TaskStatus::Working,
+                side_effects_started,
+            }),
+            WorkflowMode::Fresh { .. } => None,
+        }
+    }
 }
 
 enum WorkflowMode {
     Fresh {
         rpc_id: Value,
+        client_caps: ClientCapabilities,
     },
     UpdateTask {
         rpc_id: Value,
         expected_version: u64,
-        base_task: Option<TaskRecord>,
+        prior_status: TaskStatus,
+        base_task: Box<TaskRecord>,
     },
     WakeTask {
-        wake: Option<WakeLoop>,
+        wake: Box<WakeLoop>,
         expected_version: u64,
-        base_task: Option<TaskRecord>,
+        base_task: Box<TaskRecord>,
     },
+}
+
+fn missing_capabilities_error(id: Value, need_tasks: bool, need_elicitation: bool) -> Value {
+    let mut required = serde_json::Map::new();
+    if need_tasks {
+        required.insert("extensions".to_owned(), json!({ TASKS_EXTENSION_ID: {} }));
+    }
+    if need_elicitation {
+        required.insert("elicitation".to_owned(), json!({}));
+    }
+    json_rpc_error_with_data(
+        id,
+        ERR_MISSING_CLIENT_CAPABILITY,
+        "missing required client capability",
+        json!({ "requiredCapabilities": Value::Object(required) }),
+    )
 }
 
 fn compile_schema(schema: &Value, context: &str) -> Result<Validator, ConfigError> {
@@ -2042,9 +2722,10 @@ fn value_to_message(value: &Value) -> String {
 fn sanitize_vm_error(err: &VmError) -> String {
     match err {
         VmError::Compile(_) => "workflow failed to compile".to_owned(),
+        VmError::Limit(msg) => msg.clone(),
         VmError::SnapshotTooLarge { .. } => "workflow snapshot exceeded size limit".to_owned(),
         VmError::Snapshot(_) => "workflow snapshot could not be saved or restored".to_owned(),
-        VmError::Runtime(msg) => sanitize_error(msg),
+        VmError::Runtime(_) => "workflow runtime error".to_owned(),
     }
 }
 

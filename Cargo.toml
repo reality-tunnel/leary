@@ -27,6 +27,7 @@ strip = true
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unreachable_pub = "deny"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -41,6 +42,7 @@ print_stderr = "deny"
 
 [lints.rust]
 unsafe_code = "forbid"
+unreachable_pub = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -14,6 +14,7 @@ interface LearyWasmExports {
 
 export class WasmBridge {
   private readonly exports: LearyWasmExports;
+  private poisoned = false;
 
   private constructor(exports: LearyWasmExports) {
     this.exports = exports;
@@ -46,16 +47,23 @@ export class WasmBridge {
     return new WasmBridge(exports);
   }
 
-  call<T>(command: Record<string, unknown>): T {
-    const input = encoder.encode(JSON.stringify(command));
-    const inPtr = this.exports.leary_alloc(input.byteLength);
-    if (inPtr === 0) {
-      throw new Error(`leary.wasm refused to allocate ${input.byteLength} bytes`);
-    }
+  isPoisoned(): boolean {
+    return this.poisoned;
+  }
 
+  call<T>(command: Record<string, unknown>): T {
+    if (this.poisoned) {
+      throw new Error("leary.wasm instance is poisoned after trap");
+    }
+    const input = encoder.encode(JSON.stringify(command));
+    let inPtr = 0;
     let outPtr = 0;
     let outLen = 0;
     try {
+      inPtr = this.exports.leary_alloc(input.byteLength) >>> 0;
+      if (inPtr === 0) {
+        throw new Error(`leary.wasm refused to allocate ${input.byteLength} bytes`);
+      }
       new Uint8Array(this.exports.memory.buffer, inPtr, input.byteLength).set(input);
       const packed = this.exports.leary_call(inPtr, input.byteLength);
       outPtr = Number((packed >> 32n) & 0xffff_ffffn);
@@ -65,10 +73,19 @@ export class WasmBridge {
       }
       const outBytes = new Uint8Array(this.exports.memory.buffer, outPtr, outLen);
       return JSON.parse(decoder.decode(outBytes)) as T;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        this.poisoned = true;
+      }
+      throw err;
     } finally {
-      this.exports.leary_dealloc(inPtr, input.byteLength);
-      if (outPtr !== 0 && outLen !== 0) {
-        this.exports.leary_dealloc(outPtr, outLen);
+      if (!this.poisoned) {
+        if (inPtr !== 0) {
+          this.exports.leary_dealloc(inPtr, input.byteLength);
+        }
+        if (outPtr !== 0 && outLen !== 0) {
+          this.exports.leary_dealloc(outPtr, outLen);
+        }
       }
     }
   }

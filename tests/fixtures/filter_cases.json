@@ -1,0 +1,10 @@
+[
+  { "name": "null wildcard", "filter": null, "data": { "a": 1 }, "expected": true },
+  { "name": "object subset match", "filter": { "a": 1 }, "data": { "a": 1, "b": 2 }, "expected": true },
+  { "name": "object mismatch", "filter": { "a": 2 }, "data": { "a": 1 }, "expected": false },
+  { "name": "nested array value equality", "filter": { "tags": ["prod", "us"] }, "data": { "tags": ["prod", "us"], "extra": true }, "expected": true },
+  { "name": "nested array order mismatch", "filter": { "tags": ["us", "prod"] }, "data": { "tags": ["prod", "us"] }, "expected": false },
+  { "name": "nested array length mismatch", "filter": { "tags": ["prod"] }, "data": { "tags": ["prod", "us"] }, "expected": false },
+  { "name": "prototype property ignored", "filter": { "toString": "x" }, "data": {}, "expected": false },
+  { "name": "constructor property ignored", "filter": { "constructor": "x" }, "data": {}, "expected": false }
+]

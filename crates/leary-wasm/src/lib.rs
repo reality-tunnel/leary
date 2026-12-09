@@ -1,7 +1,10 @@
+#![cfg(target_arch = "wasm32")]
+
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
+use std::collections::HashMap;
 
-use leary::{Caller, EffectResult, Engine, EventScope, ServerConfig};
+use leary::{Caller, EffectResult, Engine, EventRecord, EventScope, ServerConfig, StepOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,6 +12,7 @@ const MAX_ABI_BYTES: usize = 4 * 1024 * 1024;
 
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    static ALLOCS: RefCell<HashMap<u32, usize>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Deserialize)]
@@ -30,10 +34,25 @@ enum Command {
         #[serde(rename = "nowMs")]
         now_ms: u64,
     },
+    StartWakeEvent {
+        scope: EventScope,
+        event: EventRecord,
+        cursor: String,
+        #[serde(rename = "afterTaskId", default)]
+        after_task_id: Option<String>,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
+    },
     ResumeStep {
         #[serde(rename = "stepId")]
         step_id: u64,
         result: EffectResult,
+    },
+    AbortStep {
+        #[serde(rename = "stepId")]
+        step_id: u64,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
     },
     CancelStep {
         #[serde(rename = "stepId")]
@@ -58,15 +77,32 @@ pub extern "C" fn leary_alloc(len: u32) -> u32 {
     let Ok(layout) = Layout::from_size_align(size, 1) else {
         return 0;
     };
-    let ptr = unsafe { alloc(layout) };
-    ptr as usize as u32
+    let ptr = unsafe { alloc(layout) } as usize as u32;
+    if ptr != 0 {
+        ALLOCS.with(|map| {
+            map.borrow_mut().insert(ptr, size);
+        });
+    }
+    ptr
 }
 
 #[expect(unsafe_code, reason = "Wasm linear memory deallocator")]
 #[unsafe(no_mangle)]
 pub extern "C" fn leary_dealloc(ptr: u32, len: u32) {
     let size = len as usize;
-    if ptr == 0 || size == 0 || size > MAX_ABI_BYTES {
+    if ptr == 0 || size == 0 {
+        return;
+    }
+    let owned = ALLOCS.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.get(&ptr).copied() == Some(size) {
+            map.remove(&ptr);
+            true
+        } else {
+            false
+        }
+    });
+    if !owned {
         return;
     }
     let Ok(layout) = Layout::from_size_align(size, 1) else {
@@ -79,50 +115,74 @@ pub extern "C" fn leary_dealloc(ptr: u32, len: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn leary_call(ptr: u32, len: u32) -> u64 {
     let size = len as usize;
-    let response = if ptr == 0 || size == 0 || size > MAX_ABI_BYTES {
-        json!({ "ok": false, "error": "invalid ABI input slice" })
+    let owned = ALLOCS.with(|map| map.borrow().get(&ptr).copied() == Some(size));
+    let (response, parked_step_id) = if !owned || size == 0 || size > MAX_ABI_BYTES {
+        (
+            json!({ "ok": false, "error": "invalid ABI input buffer" }),
+            None,
+        )
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, size) };
-        dispatch_bytes(bytes)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch_bytes(bytes))) {
+            Ok(res) => res,
+            Err(_) => (json!({ "ok": false, "error": "internal wasm panic" }), None),
+        }
     };
-    write_response(&response)
+    write_response(&response, parked_step_id)
 }
 
-fn dispatch_bytes(bytes: &[u8]) -> Value {
+fn dispatch_bytes(bytes: &[u8]) -> (Value, Option<u64>) {
+    if bytes.len() > MAX_ABI_BYTES {
+        return (
+            json!({ "ok": false, "error": "ABI payload exceeds size limit" }),
+            None,
+        );
+    }
     let cmd: Command = match serde_json::from_slice(bytes) {
         Ok(cmd) => cmd,
-        Err(err) => return json!({ "ok": false, "error": format!("invalid command JSON: {err}") }),
+        Err(err) => {
+            return (
+                json!({ "ok": false, "error": format!("invalid command JSON: {err}") }),
+                None,
+            );
+        }
     };
 
     match cmd {
         Command::Init { config } => match Engine::new(config) {
             Ok(engine) => {
+                let max_turns = engine.max_host_step_turns();
                 ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
-                json!({ "ok": true })
+                (json!({ "ok": true, "maxHostStepTurns": max_turns }), None)
             }
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            Err(err) => (json!({ "ok": false, "error": err.to_string() }), None),
         },
         Command::StartRequest {
             caller,
             request,
             now_ms,
-        } => with_engine(|engine| {
-            let output = engine.start_request(caller, request, now_ms);
-            json!({ "ok": true, "output": output })
-        }),
+        } => with_engine_step(|engine| engine.start_request(caller, request, now_ms)),
         Command::StartIngestEvent {
             scope,
             name,
             data,
             now_ms,
-        } => with_engine(|engine| {
-            let output = engine.start_ingest_event(scope, name, data, now_ms);
-            json!({ "ok": true, "output": output })
+        } => with_engine_step(|engine| engine.start_ingest_event(scope, name, data, now_ms)),
+        Command::StartWakeEvent {
+            scope,
+            event,
+            cursor,
+            after_task_id,
+            now_ms,
+        } => with_engine_step(|engine| {
+            engine.start_wake_event(scope, event, cursor, after_task_id, now_ms)
         }),
-        Command::ResumeStep { step_id, result } => with_engine(|engine| {
-            let output = engine.resume_step(step_id, result);
-            json!({ "ok": true, "output": output })
-        }),
+        Command::ResumeStep { step_id, result } => {
+            with_engine_step(|engine| engine.resume_step(step_id, result))
+        }
+        Command::AbortStep { step_id, now_ms } => {
+            with_engine_step(|engine| engine.abort_step(step_id, now_ms))
+        }
         Command::CancelStep { step_id } => with_engine(|engine| {
             engine.cancel_step(step_id);
             json!({ "ok": true })
@@ -133,25 +193,63 @@ fn dispatch_bytes(bytes: &[u8]) -> Value {
     }
 }
 
-fn with_engine(f: impl FnOnce(&mut Engine) -> Value) -> Value {
-    ENGINE.with(|slot| match slot.borrow_mut().as_mut() {
+fn with_engine(f: impl FnOnce(&mut Engine) -> Value) -> (Value, Option<u64>) {
+    let val = ENGINE.with(|slot| match slot.borrow_mut().as_mut() {
         Some(engine) => f(engine),
         None => json!({ "ok": false, "error": "engine not initialized; call init first" }),
+    });
+    (val, None)
+}
+
+fn with_engine_step(f: impl FnOnce(&mut Engine) -> StepOutput) -> (Value, Option<u64>) {
+    ENGINE.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(engine) => {
+            let output = f(engine);
+            let parked = match &output {
+                StepOutput::NeedEffect { step_id, .. } => Some(*step_id),
+                StepOutput::Done { .. } => None,
+            };
+            (json!({ "ok": true, "output": output }), parked)
+        }
+        None => (
+            json!({ "ok": false, "error": "engine not initialized; call init first" }),
+            None,
+        ),
     })
+}
+
+fn cancel_parked(parked_step_id: Option<u64>) {
+    if let Some(step_id) = parked_step_id {
+        ENGINE.with(|slot| {
+            if let Some(engine) = slot.borrow_mut().as_mut() {
+                engine.cancel_step(step_id);
+            }
+        });
+    }
 }
 
 #[expect(
     unsafe_code,
     reason = "Copy serialized JSON response into Wasm linear memory"
 )]
-fn write_response(value: &Value) -> u64 {
-    let bytes = serde_json::to_vec(value)
-        .unwrap_or_else(|_| br#"{"ok":false,"error":"serialization failed"}"#.to_vec());
+fn write_response(value: &Value, parked_step_id: Option<u64>) -> u64 {
+    let encoded = serde_json::to_vec(value)
+        .ok()
+        .filter(|b| b.len() <= MAX_ABI_BYTES);
+    let bytes = match encoded {
+        Some(b) => b,
+        None => {
+            cancel_parked(parked_step_id);
+            br#"{"ok":false,"error":"ABI response exceeded size limit"}"#.to_vec()
+        }
+    };
     let Ok(len) = u32::try_from(bytes.len()) else {
+        cancel_parked(parked_step_id);
         return 0;
     };
     let ptr = leary_alloc(len);
     if ptr == 0 {
+        cancel_parked(parked_step_id);
         return 0;
     }
     unsafe {

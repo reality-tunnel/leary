@@ -3,27 +3,59 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-pub const PROTOCOL_VERSION: &str = "2026-07-28";
-pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
-pub const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
-pub const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
+pub(crate) const PROTOCOL_VERSION: &str = "2026-07-28";
+pub(crate) const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
+pub(crate) const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
+pub(crate) const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
+pub(crate) const CLIENT_CAPABILITIES_META_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 
-pub const ERR_INVALID_REQUEST: i64 = -32600;
-pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
-pub const ERR_INVALID_PARAMS: i64 = -32602;
-pub const ERR_INTERNAL: i64 = -32603;
+pub(crate) const ERR_MISSING_CLIENT_CAPABILITY: i64 = -32021;
+pub(crate) const ERR_INVALID_REQUEST: i64 = -32600;
+pub(crate) const ERR_METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const ERR_INVALID_PARAMS: i64 = -32602;
+pub(crate) const ERR_INTERNAL: i64 = -32603;
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct JsonRpcRequest {
-    pub jsonrpc: String,
-    #[serde(default)]
-    pub id: Value,
-    pub method: String,
-    #[serde(default)]
-    pub params: Option<Value>,
+#[derive(Debug, Clone)]
+pub(crate) enum IncomingMessage {
+    Request {
+        id: Value,
+        method: String,
+        params: Option<Value>,
+    },
+    Notification,
 }
 
-pub fn json_rpc_result(id: Value, result: Value) -> Value {
+pub(crate) fn parse_incoming_message(raw: Value) -> Result<IncomingMessage, &'static str> {
+    let Some(mut obj) = raw.as_object().cloned() else {
+        return Err("invalid JSON-RPC request");
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err("jsonrpc version must be 2.0");
+    }
+    let Some(method) = obj.remove("method").and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    }) else {
+        return Err("invalid JSON-RPC request");
+    };
+    let params = obj.remove("params");
+    match obj.remove("id") {
+        None => Ok(IncomingMessage::Notification),
+        Some(Value::String(s)) => Ok(IncomingMessage::Request {
+            id: Value::String(s),
+            method,
+            params,
+        }),
+        Some(Value::Number(n)) => Ok(IncomingMessage::Request {
+            id: Value::Number(n),
+            method,
+            params,
+        }),
+        Some(_) => Err("JSON-RPC request requires a string or number id"),
+    }
+}
+
+pub(crate) fn json_rpc_result(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -31,7 +63,7 @@ pub fn json_rpc_result(id: Value, result: Value) -> Value {
     })
 }
 
-pub fn json_rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+pub(crate) fn json_rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -42,11 +74,52 @@ pub fn json_rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value
     })
 }
 
-pub fn error_object(code: i64, message: impl Into<String>) -> Value {
+pub(crate) fn json_rpc_error_with_data(
+    id: Value,
+    code: i64,
+    message: impl Into<String>,
+    data: Value,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+            "data": data,
+        },
+    })
+}
+
+pub(crate) fn error_object(code: i64, message: impl Into<String>) -> Value {
     json!({
         "code": code,
         "message": message.into(),
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ClientCapabilities {
+    pub(crate) tasks: bool,
+    pub(crate) elicitation: bool,
+}
+
+impl ClientCapabilities {
+    pub(crate) fn from_params(params: Option<&Value>) -> Self {
+        let Some(caps) = params
+            .and_then(|p| p.get("_meta"))
+            .and_then(|m| m.get(CLIENT_CAPABILITIES_META_KEY))
+            .and_then(Value::as_object)
+        else {
+            return Self::default();
+        };
+        let tasks = caps
+            .get("extensions")
+            .and_then(Value::as_object)
+            .is_some_and(|ext| ext.contains_key(TASKS_EXTENSION_ID));
+        let elicitation = caps.contains_key("elicitation");
+        Self { tasks, elicitation }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,77 +140,81 @@ impl TaskStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolWire {
-    pub name: String,
+pub(crate) struct ToolWire {
+    pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub input_schema: Value,
+    pub(crate) description: Option<String>,
+    pub(crate) input_schema: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EventWire {
-    pub name: String,
+pub(crate) struct EventWire {
+    pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub input_schema: Value,
-    pub payload_schema: Value,
-    pub delivery_modes: Vec<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) delivery: Vec<String>,
+    pub(crate) input_schema: Value,
+    pub(crate) payload_schema: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CallToolParams {
-    pub name: String,
+pub(crate) struct CallToolParams {
+    pub(crate) name: String,
     #[serde(default)]
-    pub arguments: Option<Value>,
+    pub(crate) arguments: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GetTaskParams {
-    pub task_id: String,
+pub(crate) struct GetTaskParams {
+    pub(crate) task_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateTaskParams {
-    pub task_id: String,
-    pub input_responses: BTreeMap<String, Value>,
+pub(crate) struct UpdateTaskParams {
+    pub(crate) task_id: String,
+    pub(crate) input_responses: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CancelTaskParams {
-    pub task_id: String,
+pub(crate) struct CancelTaskParams {
+    pub(crate) task_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PollEventsParams {
-    pub name: String,
+pub(crate) struct PollEventsParams {
+    pub(crate) name: String,
     #[serde(default)]
-    pub arguments: Option<Value>,
+    pub(crate) arguments: Option<Value>,
     #[serde(default)]
-    pub cursor: Option<String>,
+    pub(crate) cursor: Option<String>,
+    #[serde(default)]
+    pub(crate) max_age_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_events: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ElicitAction {
+pub(crate) enum ElicitAction {
     Accept,
     Decline,
     Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ElicitResponse {
-    pub action: ElicitAction,
+pub(crate) struct ElicitResponse {
+    pub(crate) action: ElicitAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<Value>,
+    pub(crate) content: Option<Value>,
 }
 
-pub fn discover_result(
+pub(crate) fn discover_result(
     server_name: &str,
     server_version: &str,
     instructions: Option<&str>,
@@ -146,10 +223,7 @@ pub fn discover_result(
     let mut extensions = Map::new();
     extensions.insert(TASKS_EXTENSION_ID.to_owned(), json!({}));
     if has_events {
-        extensions.insert(
-            EVENTS_EXTENSION_ID.to_owned(),
-            json!({ "deliveryModes": ["poll"] }),
-        );
+        extensions.insert(EVENTS_EXTENSION_ID.to_owned(), json!({}));
     }
 
     let mut result = Map::new();
@@ -179,7 +253,7 @@ pub fn discover_result(
     Value::Object(result)
 }
 
-pub fn call_tool_result(value: Value, is_error: bool) -> Value {
+pub(crate) fn call_tool_result(value: Value, is_error: bool) -> Value {
     let text = match &value {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
@@ -197,11 +271,11 @@ pub fn call_tool_result(value: Value, is_error: bool) -> Value {
     Value::Object(result)
 }
 
-pub fn task_ack_result() -> Value {
+pub(crate) fn task_ack_result() -> Value {
     json!({ "resultType": "complete" })
 }
 
-pub fn elicit_input_request(message: &str, requested_schema: &Value) -> Value {
+pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> Value {
     json!({
         "method": "elicitation/create",
         "params": {
@@ -209,4 +283,65 @@ pub fn elicit_input_request(message: &str, requested_schema: &Value) -> Value {
             "requestedSchema": requested_schema,
         }
     })
+}
+
+pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    for forbidden in [
+        "$ref",
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "not",
+    ] {
+        if obj.contains_key(forbidden) {
+            return false;
+        }
+    }
+    if let Some(ap) = obj.get("additionalProperties")
+        && !ap.is_boolean()
+    {
+        return false;
+    }
+    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    for prop in props.values() {
+        let Some(prop_obj) = prop.as_object() else {
+            return false;
+        };
+        for forbidden in ["$ref", "properties", "oneOf", "anyOf", "allOf", "not"] {
+            if prop_obj.contains_key(forbidden) {
+                return false;
+            }
+        }
+        let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
+            return false;
+        };
+        match ty {
+            "string" | "number" | "integer" | "boolean" => {}
+            "array" => {
+                let Some(items) = prop_obj.get("items").and_then(Value::as_object) else {
+                    return false;
+                };
+                if items.contains_key("$ref") || items.contains_key("properties") {
+                    return false;
+                }
+                let item_type = items.get("type").and_then(Value::as_str);
+                if !matches!(item_type, Some("string" | "number" | "integer" | "boolean")) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    jsonschema::validator_for(schema).is_ok()
 }

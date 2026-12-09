@@ -1,6 +1,5 @@
 # leary
 
-Reserved package names:
+An embeddable, Wasm-first MCP server library focused on Events and Tasks.
 
-- crates.io: `leary`
-- npm: `@learyhq/sdk` (`learyhq` org)
+See [DESIGN.md](DESIGN.md) for the architecture and [AGENTS.md](AGENTS.md) for contributor guidelines.

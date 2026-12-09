@@ -33,10 +33,10 @@ export interface HttpHandlerOptions {
 /**
  * Wraps a `LearyInstance` in a runtime-agnostic Web Fetch handler for stateless MCP Streamable HTTP.
  *
- * `request.signal` is forwarded into `leary.handleRequest` for the synchronous HTTP turn:
- * if the client disconnects mid-request before a task/ack response is sent, in-flight effects
- * abort and compensate cleanly. Once a Task response is returned, the task persists durably
- * across disconnects for later `tasks/get` polling.
+ * `request.signal` is forwarded into `leary.handleRequest` for each HTTP request:
+ * disconnecting mid-request aborts and compensates the in-flight turn (including `tasks/update`,
+ * where an abort after side effects start marks the task `failed`). Between requests, suspended
+ * tasks persist durably for later `tasks/get` and `tasks/update` calls.
  */
 export function createHttpHandler(
   leary: LearyInstance,

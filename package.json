@@ -2,5 +2,33 @@
   "name": "@realitytunnel/leary",
   "version": "0.1.0",
   "type": "module",
-  "license": "MIT OR Apache-2.0"
+  "license": "MIT OR Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./guest": {
+      "types": "./dist/guest.d.ts",
+      "import": "./dist/guest.js"
+    },
+    "./leary.wasm": "./dist/leary.wasm"
+  },
+  "files": [
+    "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "cargo build -p leary-wasm --target wasm32-wasip1 --release",
+    "build:ts": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('target/wasm32-wasip1/release/leary_wasm.wasm','dist/leary.wasm')\"",
+    "build": "npm run build:wasm && npm run build:ts",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "node --test dist-test/leary.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "6.0.3"
+  }
 }

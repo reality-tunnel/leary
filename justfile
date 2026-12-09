@@ -1,0 +1,25 @@
+default:
+    @just --list
+
+check: fmt-check lint wasm-build test ts-check
+
+fmt-check:
+    cargo fmt --all -- --check
+
+lint:
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo clippy -p leary-wasm --target wasm32-wasip1 --locked -- -D warnings
+
+wasm-build:
+    cargo build -p leary-wasm --target wasm32-wasip1 --release --locked
+
+test:
+    cargo test --workspace --locked
+
+ts-check: wasm-build
+    npm run build:ts
+    npx tsc -p tsconfig.test.json
+    npm test
+
+fmt:
+    cargo fmt --all

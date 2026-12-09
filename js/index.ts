@@ -128,10 +128,7 @@ export interface CapabilityCallContext {
   signal?: AbortSignal;
 }
 
-export type CapabilityHandler = (
-  args: unknown,
-  ctx: CapabilityCallContext,
-) => Promise<unknown> | unknown;
+export type CapabilityHandler = (args: unknown, ctx: CapabilityCallContext) => unknown;
 
 export interface CapabilityDefinition {
   name: string;
@@ -407,9 +404,7 @@ export class InMemoryStore implements LearyStore {
       };
     }
     const minTs =
-      input.maxAgeMs !== null && input.maxAgeMs !== undefined
-        ? input.nowMs - input.maxAgeMs
-        : null;
+      input.maxAgeMs !== null && input.maxAgeMs !== undefined ? input.nowMs - input.maxAgeMs : null;
 
     const out: EventRecord[] = [];
     let totalBytes = 0;
@@ -641,10 +636,7 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
 
   return {
     handleRequest(caller, request, callOptions) {
-      return drive(
-        { cmd: "start_request", caller, request, nowMs: now() },
-        callOptions?.signal,
-      );
+      return drive({ cmd: "start_request", caller, request, nowMs: now() }, callOptions?.signal);
     },
 
     async ingestEvent(scope, name, data, callOptions) {

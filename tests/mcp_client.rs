@@ -20,12 +20,26 @@ const DEPLOY_WORKFLOW: &str = r#"
 const projects = await leary.call("projects.list", { owner: input.owner });
 const pick = await leary.elicit("Pick a project", {
   type: "object",
-  properties: { project: { type: "string", enum: projects } },
+  properties: {
+    project: {
+      type: "string",
+      oneOf: projects.map((p) => ({ const: p, title: "Project " + p })),
+    },
+  },
   required: ["project"],
 });
 if (pick.action !== "accept") return { cancelled: true };
 const ev = await leary.waitEvent("deploy.finished", { project: pick.content.project });
 return { project: pick.content.project, status: ev.data.status };
+"#;
+
+const BAD_ELICIT_WORKFLOW: &str = r#"
+await leary.elicit("Numbers", {
+  type: "object",
+  properties: { nums: { type: "array", items: { type: "number" } } },
+  required: ["nums"],
+});
+return { ok: true };
 "#;
 
 fn make_engine() -> Result<Engine, leary::ConfigError> {
@@ -59,10 +73,20 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
                     typescript: false,
                 },
             },
+            ToolConfig {
+                name: "bad_elicit".to_owned(),
+                description: Some("Invalid elicit array workflow".to_owned()),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                handler: ToolKind::Workflow {
+                    source: BAD_ELICIT_WORKFLOW.to_owned(),
+                    typescript: false,
+                },
+            },
         ],
         capabilities: vec![CapabilityConfig {
             name: "projects.list".to_owned(),
             input_schema: None,
+            workflow_callable: true,
         }],
         events: vec![EventConfig {
             name: "deploy.finished".to_owned(),
@@ -180,7 +204,15 @@ async fn real_rmcp_2026_07_28_client_drives_leary_tools_and_tasks()
     let tools = client.list_all_tools().await?;
     let mut names: Vec<String> = tools.into_iter().map(|t| t.name.into_owned()).collect();
     names.sort();
-    assert_eq!(names, vec!["deploy_project", "echo"]);
+    assert_eq!(names, vec!["bad_elicit", "deploy_project", "echo"]);
+
+    let bad_res = client
+        .call_tool_once(CallToolRequestParams::new("bad_elicit"))
+        .await?;
+    let CallToolResponse::Complete(bad_complete) = bad_res else {
+        return Err("expected invalid elicit schema to fail without creating task".into());
+    };
+    assert_eq!(bad_complete.is_error, Some(true));
 
     let mut echo_args = serde_json::Map::new();
     echo_args.insert("msg".to_owned(), json!("hello rmcp"));

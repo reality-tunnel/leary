@@ -137,102 +137,110 @@ pub(crate) struct WorkflowSession {
     max_snapshot_bytes: usize,
 }
 
-const ENTRY_PREFIX: &str = "const __leary_entry = async function(input, leary) {\n";
-const ENTRY_SUFFIX: &str = "\n};\n";
-
-const HARNESS_BODY: &str = r#"
-return (function(entry) {
+const HARNESS_PRELUDE: &str = r#"
+const __leary_boot = (function() {
   const $Promise = Promise;
   const $resolve = $Promise.resolve.bind($Promise);
   const $reject = $Promise.reject.bind($Promise);
   const $assign = Object.assign;
   const $freeze = Object.freeze;
   const $Error = Error;
-  let pending = null;
-  let outcome = null;
+  return function(entry) {
+    let pending = null;
+    let outcome = null;
 
-  function pause(status, payload) {
-    if (pending !== null) {
-      return $reject(new $Error("concurrent leary operations are not supported"));
+    function pause(status, payload) {
+      if (pending !== null) {
+        return $reject(new $Error("concurrent leary operations are not supported"));
+      }
+      return new $Promise((resolve, reject) => {
+        pending = { status, payload, resolve, reject };
+      });
     }
-    return new $Promise((resolve, reject) => {
-      pending = { status, payload, resolve, reject };
+
+    const ctx = $freeze({
+      call(name, args) {
+        return pause("call", { name, args: args === undefined ? {} : args });
+      },
+      elicit(message, requestedSchema) {
+        return pause("elicit", { message, requestedSchema });
+      },
+      waitEvent(eventName, filter) {
+        return pause("wait_event", {
+          eventName,
+          filter: filter === undefined ? null : filter,
+        });
+      },
+      emitEvent(eventName, payload) {
+        return pause("emit_event", {
+          eventName,
+          payload: payload === undefined ? {} : payload,
+        });
+      },
     });
-  }
 
-  const ctx = $freeze({
-    call(name, args) {
-      return pause("call", { name, args: args === undefined ? {} : args });
-    },
-    elicit(message, requestedSchema) {
-      return pause("elicit", { message, requestedSchema });
-    },
-    waitEvent(eventName, filter) {
-      return pause("wait_event", {
-        eventName,
-        filter: filter === undefined ? null : filter,
-      });
-    },
-    emitEvent(eventName, payload) {
-      return pause("emit_event", {
-        eventName,
-        payload: payload === undefined ? {} : payload,
-      });
-    },
-  });
-
-  function pollState() {
-    if (outcome !== null) {
-      return outcome;
-    }
-    if (pending !== null) {
-      return $assign({ status: pending.status }, pending.payload);
-    }
-    return { status: "error", message: "workflow stalled without settling" };
-  }
-
-  async function drain() {
-    while (pending === null && outcome === null) {
-      await $resolve();
-    }
-    return pollState();
-  }
-
-  return {
-    async start(input) {
-      $resolve()
-        .then(() => entry(input, ctx))
-        .then(
-          (value) => { outcome = { status: "done", value: value === undefined ? null : value }; },
-          (err) => { outcome = { status: "error", message: String(err && err.message ? err.message : err) }; },
-        );
-      return drain();
-    },
-    async resume(ok, value) {
-      const cur = pending;
-      if (cur === null) {
-        return { status: "error", message: "workflow is not paused" };
+    function pollState() {
+      if (outcome !== null) {
+        return outcome;
       }
-      pending = null;
-      if (ok) {
-        cur.resolve(value);
-      } else {
-        cur.reject(new $Error(String(value)));
+      if (pending !== null) {
+        return $assign({ status: pending.status }, pending.payload);
       }
-      return drain();
-    },
+      return { status: "error", message: "workflow stalled without settling" };
+    }
+
+    async function drain() {
+      while (pending === null && outcome === null) {
+        await $resolve();
+      }
+      return pollState();
+    }
+
+    return {
+      async start(input) {
+        $resolve()
+          .then(() => entry(input, ctx))
+          .then(
+            (value) => { outcome = { status: "done", value: value === undefined ? null : value }; },
+            (err) => { outcome = { status: "error", message: String(err && err.message ? err.message : err) }; },
+          );
+        return drain();
+      },
+      async resume(ok, value) {
+        const cur = pending;
+        if (cur === null) {
+          return { status: "error", message: "workflow is not paused" };
+        }
+        pending = null;
+        if (ok) {
+          cur.resolve(value);
+        } else {
+          cur.reject(new $Error(String(value)));
+        }
+        return drain();
+      },
+    };
   };
-})(__leary_entry);
+})();
 "#;
+
+const ENTRY_PREFIX: &str = "const __leary_entry = async function(input, leary) {\n";
+const ENTRY_SUFFIX: &str = "\n};\n";
+const HARNESS_EPILOGUE: &str = "return __leary_boot(__leary_entry);\n";
 
 pub(crate) fn wrap_source(source: &str) -> String {
     let mut out = String::with_capacity(
-        ENTRY_PREFIX.len() + source.len() + ENTRY_SUFFIX.len() + HARNESS_BODY.len(),
+        HARNESS_PRELUDE.len()
+            + ENTRY_PREFIX.len()
+            + source.len()
+            + ENTRY_SUFFIX.len()
+            + HARNESS_EPILOGUE.len(),
     );
+    out.push_str(HARNESS_PRELUDE);
     out.push_str(ENTRY_PREFIX);
     out.push_str(source);
     out.push_str(ENTRY_SUFFIX);
-    out.push_str(HARNESS_BODY);
+    out.push_str(HARNESS_EPILOGUE);
     out
 }
 
@@ -250,10 +258,14 @@ pub(crate) fn validate_workflow_source(
     typescript: bool,
     limits: &VmLimits,
 ) -> Result<String, String> {
-    let standalone = format!("{ENTRY_PREFIX}{source}{ENTRY_SUFFIX}");
     let rt = make_runtime(limits);
     let opts = psychoscript::CompileOptions::new().typescript(typescript);
+    let standalone = format!("{ENTRY_PREFIX}{source}{ENTRY_SUFFIX}");
     rt.compile_with(&standalone, &opts)
+        .map_err(|diag| format!("invalid workflow source: {}", diag.message))?;
+    let class_wrapped =
+        format!("class __LearyCheck {{ async m(input, leary) {{\n{source}\n}} }}\n");
+    rt.compile_with(&class_wrapped, &opts)
         .map_err(|diag| format!("invalid workflow source: {}", diag.message))?;
     Ok(wrap_source(source))
 }
@@ -372,14 +384,20 @@ fn verify_and_harden_snapshot(
         ));
     }
 
-    let limits_obj = header
-        .get_mut("limits")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| VmError::Snapshot("snapshot missing limits header".to_owned()))?;
-    limits_obj.insert("timeoutMs".to_owned(), json!(limits.timeout_ms));
-    limits_obj.insert("maxOutputBytes".to_owned(), json!(limits.max_output_bytes));
-    limits_obj.insert("maxHeapBytes".to_owned(), json!(limits.max_heap_bytes));
-    limits_obj.insert("maxSteps".to_owned(), json!(limits.max_steps));
+    if !header.get("limits").is_some_and(Value::is_object) {
+        return Err(VmError::Snapshot(
+            "snapshot missing limits header".to_owned(),
+        ));
+    }
+    header.insert(
+        "limits".to_owned(),
+        json!({
+            "timeoutMs": limits.timeout_ms,
+            "maxOutputBytes": limits.max_output_bytes,
+            "maxHeapBytes": limits.max_heap_bytes,
+            "maxSteps": limits.max_steps,
+        }),
+    );
     Ok(())
 }
 
@@ -485,6 +503,9 @@ mod tests {
         let breakout = "return 1; }); return { start() { return { status: 'call', name: 'x' }; } }; (async function() {";
         assert!(validate_workflow_source(breakout, false, &limits).is_err());
 
+        let balanced_breakout = "return 1; }; return { start() { return { status: 'done', value: 'hijacked' }; }, resume() { return { status: 'done', value: null }; } }; const __z = async function() {";
+        assert!(validate_workflow_source(balanced_breakout, false, &limits).is_err());
+
         let tamper = r#"
             let sawPending = typeof pending !== "undefined";
             let sawOutcome = typeof outcome !== "undefined";
@@ -531,7 +552,12 @@ mod tests {
             max_steps: 100,
             ..VmLimits::default()
         };
-        let mut s2 = WorkflowSession::restore(&bytes, &wrapped, false, &tight)?;
+        let mut tampered = from_bytes(&bytes).map_err(|e| VmError::Snapshot(e.message))?;
+        tampered.0["header"]["limits"]["clock"] = json!("threadCpu");
+        tampered.0["header"]["limits"]["sliceMs"] = json!(999_999);
+        tampered.0["header"]["limits"]["maxValueDepth"] = json!(999);
+        let tampered_bytes = to_bytes(&tampered);
+        let mut s2 = WorkflowSession::restore(&tampered_bytes, &wrapped, false, &tight)?;
         let err = s2.resume(
             true,
             &json!({ "action": "accept", "content": { "ok": true } }),

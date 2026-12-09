@@ -1,4 +1,4 @@
-import { createWasiImports } from "./wasi.js";
+import { WasiExitError, createWasiImports } from "./wasi.js";
 
 const EXPECTED_ABI_VERSION = 1;
 const encoder = new TextEncoder();
@@ -74,7 +74,7 @@ export class WasmBridge {
       const outBytes = new Uint8Array(this.exports.memory.buffer, outPtr, outLen);
       return JSON.parse(decoder.decode(outBytes)) as T;
     } catch (err) {
-      if (err instanceof WebAssembly.RuntimeError) {
+      if (err instanceof WebAssembly.RuntimeError || err instanceof WasiExitError) {
         this.poisoned = true;
       }
       throw err;

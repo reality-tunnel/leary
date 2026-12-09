@@ -56,6 +56,7 @@ export interface TaskRecord {
   wait?: WaitCondition;
   snapshotB64?: string;
   claimedUntilMs?: number;
+  claimedInput?: unknown;
   round: number;
   result?: unknown;
   error?: unknown;
@@ -78,6 +79,7 @@ export interface EventPollResult {
   cursor: string;
   truncated?: boolean;
   hasMore?: boolean;
+  invalidCursor?: boolean;
 }
 
 export interface LearyStore {
@@ -95,6 +97,7 @@ export interface LearyStore {
     timestamp: string;
     createdAtMs: number;
     data: unknown;
+    idempotencyKey?: string | null;
   }): Promise<{ eventId: string; cursor: string }> | { eventId: string; cursor: string };
   eventPoll(input: {
     scope: EventScope;
@@ -130,6 +133,7 @@ export type CapabilityHandler = (
 export interface CapabilityDefinition {
   name: string;
   inputSchema?: Record<string, unknown>;
+  workflowCallable?: boolean;
   handler: CapabilityHandler;
 }
 
@@ -231,6 +235,7 @@ type Effect =
       timestamp: string;
       createdAtMs: number;
       data: unknown;
+      idempotencyKey?: string | null;
     }
   | {
       kind: "event_poll";
@@ -269,6 +274,7 @@ export class InMemoryStore implements LearyStore {
     scope: EventScope;
     record: EventRecord;
   }> = [];
+  private readonly emittedByKey = new Map<string, { eventId: string; cursor: string }>();
   private nextSeq = 0;
 
   taskGet(taskId: string): TaskRecord | null {
@@ -322,7 +328,14 @@ export class InMemoryStore implements LearyStore {
     timestamp: string;
     createdAtMs: number;
     data: unknown;
+    idempotencyKey?: string | null;
   }): { eventId: string; cursor: string } {
+    if (input.idempotencyKey) {
+      const existing = this.emittedByKey.get(input.idempotencyKey);
+      if (existing) {
+        return { ...existing };
+      }
+    }
     this.nextSeq += 1;
     const seq = this.nextSeq;
     const eventId = `evt_${seq}`;
@@ -338,6 +351,9 @@ export class InMemoryStore implements LearyStore {
         data: structuredClone(input.data),
       },
     });
+    if (input.idempotencyKey) {
+      this.emittedByKey.set(input.idempotencyKey, { eventId, cursor });
+    }
     return { eventId, cursor };
   }
 
@@ -357,12 +373,29 @@ export class InMemoryStore implements LearyStore {
         cursor: String(this.nextSeq),
         truncated: false,
         hasMore: false,
+        invalidCursor: false,
       };
     }
 
-    const parsedCursor = /^\d+$/.test(input.afterCursor)
-      ? Number.parseInt(input.afterCursor, 10)
-      : Number.MAX_SAFE_INTEGER;
+    if (!/^\d+$/.test(input.afterCursor)) {
+      return {
+        events: [],
+        cursor: "",
+        truncated: false,
+        hasMore: false,
+        invalidCursor: true,
+      };
+    }
+    const parsedCursor = Number.parseInt(input.afterCursor, 10);
+    if (!Number.isSafeInteger(parsedCursor) || parsedCursor > this.nextSeq) {
+      return {
+        events: [],
+        cursor: "",
+        truncated: false,
+        hasMore: false,
+        invalidCursor: true,
+      };
+    }
     const minTs =
       input.maxAgeMs !== null && input.maxAgeMs !== undefined
         ? input.nowMs - input.maxAgeMs
@@ -387,7 +420,12 @@ export class InMemoryStore implements LearyStore {
         continue;
       }
       const itemBytes = utf8Encoder.encode(JSON.stringify(stored.record)).byteLength;
-      if (out.length >= input.limit || (out.length > 0 && totalBytes + itemBytes > input.maxBytes)) {
+      if (itemBytes > input.maxBytes) {
+        truncated = true;
+        lastSeq = stored.seq;
+        continue;
+      }
+      if (out.length >= input.limit || totalBytes + itemBytes > input.maxBytes) {
         hasMore = true;
         break;
       }
@@ -397,7 +435,7 @@ export class InMemoryStore implements LearyStore {
     }
 
     const cursor = hasMore ? String(lastSeq) : String(Math.max(this.nextSeq, lastSeq));
-    return { events: out, cursor, truncated, hasMore };
+    return { events: out, cursor, truncated, hasMore, invalidCursor: false };
   }
 }
 
@@ -432,6 +470,7 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
     capabilities: (options.capabilities ?? []).map((cap) => ({
       name: cap.name,
       ...(cap.inputSchema !== undefined ? { inputSchema: cap.inputSchema } : {}),
+      ...(cap.workflowCallable !== undefined ? { workflowCallable: cap.workflowCallable } : {}),
     })),
     events: (options.events ?? []).map((ev) => ({
       name: ev.name,
@@ -482,23 +521,27 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
     if (activeBridge.isPoisoned()) {
       return;
     }
-    const abortReply = activeBridge.call<WasmReply>({ cmd: "abort_step", stepId, nowMs: now() });
-    if (!abortReply.ok || !abortReply.output || abortReply.output.status !== "need_effect") {
-      return;
-    }
-    const compStepId = abortReply.output.stepId;
-    try {
-      const compResult = await executeEffect(abortReply.output.effect, store, capabilities);
-      if (!activeBridge.isPoisoned()) {
-        activeBridge.call<WasmReply>({
+    let reply = activeBridge.call<WasmReply>({ cmd: "abort_step", stepId, nowMs: now() });
+    for (let i = 0; i < 8; i++) {
+      if (!reply.ok || !reply.output || reply.output.status !== "need_effect") {
+        return;
+      }
+      const compStepId = reply.output.stepId;
+      try {
+        const compResult = await executeEffect(reply.output.effect, store, capabilities);
+        if (activeBridge.isPoisoned()) {
+          return;
+        }
+        reply = activeBridge.call<WasmReply>({
           cmd: "resume_step",
           stepId: compStepId,
           result: compResult,
         });
-      }
-    } catch {
-      if (!activeBridge.isPoisoned()) {
-        activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: compStepId });
+      } catch {
+        if (!activeBridge.isPoisoned()) {
+          activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: compStepId });
+        }
+        return;
       }
     }
   }
@@ -547,16 +590,18 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
           stepId: step.stepId,
           result,
         });
-        activeStepId = null;
         if (!reply.ok || !reply.output) {
           throw new Error(reply.ok ? "missing step output" : reply.error);
         }
+        activeStepId = null;
         step = reply.output;
       }
       return step.response;
     } catch (err) {
       if (activeBridge.isPoisoned()) {
-        bridge = await bootBridge();
+        if (bridge === activeBridge) {
+          bridge = await bootBridge();
+        }
       } else if (activeStepId !== null) {
         await abortActiveStep(activeBridge, activeStepId);
       }
@@ -673,6 +718,7 @@ async function executeEffect(
         timestamp: effect.timestamp,
         createdAtMs: effect.createdAtMs,
         data: effect.data,
+        ...(effect.idempotencyKey !== undefined ? { idempotencyKey: effect.idempotencyKey } : {}),
       });
       return { kind: "event_appended", eventId, cursor };
     }
@@ -693,6 +739,7 @@ async function executeEffect(
         cursor: polled.cursor,
         truncated: polled.truncated ?? false,
         hasMore: polled.hasMore ?? false,
+        invalidCursor: polled.invalidCursor ?? false,
       };
     }
     case "call_capability": {

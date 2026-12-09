@@ -1,6 +1,6 @@
 #![cfg(target_arch = "wasm32")]
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -77,7 +77,7 @@ pub extern "C" fn leary_alloc(len: u32) -> u32 {
     let Ok(layout) = Layout::from_size_align(size, 1) else {
         return 0;
     };
-    let ptr = unsafe { alloc(layout) } as usize as u32;
+    let ptr = unsafe { alloc_zeroed(layout) } as usize as u32;
     if ptr != 0 {
         ALLOCS.with(|map| {
             map.borrow_mut().insert(ptr, size);

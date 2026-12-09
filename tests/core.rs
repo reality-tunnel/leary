@@ -67,6 +67,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                     "properties": { "msg": { "type": "string", "minLength": 2 } },
                     "required": ["msg"],
                 })),
+                workflow_callable: true,
             },
             CapabilityConfig {
                 name: "projects.list".to_owned(),
@@ -75,6 +76,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                     "properties": { "owner": { "type": "string" } },
                     "required": ["owner"],
                 })),
+                workflow_callable: true,
             },
             CapabilityConfig {
                 name: "projects.record".to_owned(),
@@ -86,6 +88,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                     },
                     "required": ["project", "status"],
                 })),
+                workflow_callable: true,
             },
         ],
         events: vec![
@@ -280,7 +283,16 @@ fn direct_tool_capability_schema_and_error_hygiene() -> Result<(), Box<dyn std::
         "capability failed"
     );
 
-    let mut wf_cfg = test_config(r#"return await leary.call("host.admin", {});"#);
+    let mut wf_cfg = test_config(r#"return await leary.call("host.admin", { code: "ok" });"#);
+    wf_cfg.capabilities.push(CapabilityConfig {
+        name: "host.admin".to_owned(),
+        input_schema: Some(json!({
+            "type": "object",
+            "properties": { "code": { "type": "string", "minLength": 2 } },
+            "required": ["code"],
+        })),
+        workflow_callable: false,
+    });
     wf_cfg.tools.push(ToolConfig {
         name: "admin_only".to_owned(),
         description: None,
@@ -290,6 +302,33 @@ fn direct_tool_capability_schema_and_error_hygiene() -> Result<(), Box<dyn std::
         },
     });
     let mut wf_engine = Engine::new(wf_cfg)?;
+    let step = wf_engine.start_request(
+        alice(),
+        rpc(
+            6,
+            "tools/call",
+            json!({ "name": "admin_only", "arguments": { "code": "x" } }),
+        ),
+        now,
+    );
+    let admin_bad = run_in_memory(&mut wf_engine, step, &store, |_, _, _, _| Ok(json!({})));
+    assert_eq!(admin_bad["error"]["code"], -32602);
+    let step = wf_engine.start_request(
+        alice(),
+        rpc(
+            7,
+            "tools/call",
+            json!({ "name": "admin_only", "arguments": { "code": "ok" } }),
+        ),
+        now,
+    );
+    let admin_ok = run_in_memory(&mut wf_engine, step, &store, |_, _, _, _| {
+        Ok(json!({ "admin": true }))
+    });
+    assert_eq!(
+        admin_ok["result"]["structuredContent"],
+        json!({ "admin": true })
+    );
     let step = wf_engine.start_request(
         alice(),
         call_with_caps(5, "deploy_project", json!({ "owner": "ada" }), true, true),
@@ -531,6 +570,81 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
     assert_eq!(aged["result"]["truncated"], true);
     assert_eq!(aged["result"]["events"].as_array().map(Vec::len), Some(2));
 
+    let step = engine_a.start_request(
+        bob(),
+        rpc(
+            14,
+            "events/poll",
+            json!({ "name": "deploy.requested", "cursor": "99999" }),
+        ),
+        t0 + 1_000,
+    );
+    let future_cursor = run_in_memory(&mut engine_a, step, &store, exec_cap);
+    assert_eq!(future_cursor["error"]["code"], -32602);
+
+    let StepOutput::NeedEffect { step_id, .. } = engine_a.start_request(
+        bob(),
+        rpc(
+            15,
+            "events/poll",
+            json!({ "name": "deploy.requested", "cursor": "opaque-tok-1" }),
+        ),
+        t0 + 1_000,
+    ) else {
+        return Err("opaque cursor should reach store".into());
+    };
+    let StepOutput::Done {
+        response: opaque_res,
+    } = engine_a.resume_step(
+        step_id,
+        EffectResult::EventsPolled {
+            events: Vec::new(),
+            cursor: "opaque-tok-2".to_owned(),
+            truncated: false,
+            has_more: false,
+            invalid_cursor: false,
+        },
+    )
+    else {
+        return Err("expected opaque poll result".into());
+    };
+    assert_eq!(opaque_res["result"]["cursor"], "opaque-tok-2");
+
+    let mut tiny_cfg = test_config(DEPLOY_WORKFLOW);
+    tiny_cfg.max_event_poll_bytes = 24;
+    let mut tiny_engine = Engine::new(tiny_cfg)?;
+    let step = tiny_engine.start_request(
+        bob(),
+        rpc(
+            16,
+            "events/poll",
+            json!({ "name": "deploy.requested", "cursor": boot_cursor }),
+        ),
+        t0 + 1_000,
+    );
+    let skipped = run_in_memory(&mut tiny_engine, step, &store, exec_cap);
+    assert_eq!(skipped["result"]["events"], json!([]));
+    assert_eq!(skipped["result"]["truncated"], true);
+    assert_eq!(skipped["result"]["hasMore"], false);
+
+    let real_task = store.task_get(&task_id).ok_or("missing real task")?;
+    let StepOutput::NeedEffect { step_id, .. } = engine_b.start_request(
+        alice(),
+        rpc(17, "tasks/get", json!({ "taskId": "task_other" })),
+        t0 + 800,
+    ) else {
+        return Err("expected TaskGet".into());
+    };
+    let StepOutput::Done { response: mismatch } = engine_b.resume_step(
+        step_id,
+        EffectResult::Task {
+            task: Some(Box::new(real_task)),
+        },
+    ) else {
+        return Err("expected task mismatch rejection".into());
+    };
+    assert_eq!(mismatch["error"]["code"], -32602);
+
     let calls = recorded_calls.borrow();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].1, alice());
@@ -723,14 +837,73 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         return Err("expected claim CAS".into());
     };
     assert!(claimed_task.snapshot_b64.is_some());
+    assert!(claimed_task.claimed_input.is_some());
     assert!(store.task_put_if_version(expected_version, *claimed_task));
 
-    let abort_out = engine.abort_step(step_id, t0 + 15);
+    let StepOutput::NeedEffect {
+        step_id: fence_step_id,
+        effect: Effect::TaskGet { .. },
+    } = engine.resume_step(step_id, EffectResult::Cas { ok: true })
+    else {
+        return Err("expected WorkflowFence after acknowledged claim".into());
+    };
+    let abort_out = engine.abort_step(fence_step_id, t0 + 15);
     let _ = run_in_memory(&mut engine, abort_out, &store, |_, _, _, _| Ok(json!({})));
     let rolled_back = store.task_get(&task_id).ok_or("missing rolled back task")?;
     assert_eq!(rolled_back.status, TaskStatus::InputRequired);
     assert!(rolled_back.snapshot_b64.is_some());
     assert_eq!(rolled_back.claimed_until_ms, None);
+    assert_eq!(rolled_back.claimed_input, None);
+
+    let step = engine.start_request(
+        alice(),
+        call_with_caps(18, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let cancel_race_id =
+        run_in_memory(&mut engine, step, &store, |_, _, _, _| Ok(json!([])))["result"]["taskId"]
+            .as_str()
+            .ok_or("missing cancel race task")?
+            .to_owned();
+    let StepOutput::NeedEffect { step_id, .. } = engine.start_request(
+        alice(),
+        rpc(
+            19,
+            "tasks/update",
+            json!({
+                "taskId": cancel_race_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }),
+        ),
+        t0 + 10,
+    ) else {
+        return Err("expected TaskGet".into());
+    };
+    let loaded_cr = store.task_get(&cancel_race_id).ok_or("missing task")?;
+    let StepOutput::NeedEffect {
+        step_id: unack_claim_id,
+        ..
+    } = engine.resume_step(
+        step_id,
+        EffectResult::Task {
+            task: Some(Box::new(loaded_cr)),
+        },
+    )
+    else {
+        return Err("expected unacknowledged claim".into());
+    };
+    let cancel_step = engine.start_request(
+        alice(),
+        rpc(190, "tasks/cancel", json!({ "taskId": cancel_race_id })),
+        t0 + 12,
+    );
+    let _ = run_in_memory(&mut engine, cancel_step, &store, |_, _, _, _| Ok(json!({})));
+    let abort_unack = engine.abort_step(unack_claim_id, t0 + 14);
+    assert!(matches!(abort_unack, StepOutput::Done { .. }));
+    assert_eq!(
+        store.task_get(&cancel_race_id).map(|t| t.status),
+        Some(TaskStatus::Cancelled)
+    );
 
     let StepOutput::NeedEffect {
         step_id: race_a, ..
@@ -886,10 +1059,299 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     );
     assert_eq!(cap_calls.len(), 1);
     assert_eq!(cap_calls[0].0, "projects.list");
-    assert!(cap_calls[0].1.contains(&format!(":{crashed_round}:1")));
+    assert!(
+        cap_calls[0]
+            .1
+            .starts_with(&format!("{task_id}:{crashed_round}:"))
+    );
+    assert!(cap_calls[0].1.ends_with(":1"));
     assert_eq!(
         store.task_get(&task_id).map(|t| t.status),
         Some(TaskStatus::Cancelled)
+    );
+
+    let replay_src = r#"
+        const pick = await leary.elicit("pick", {
+          type: "object",
+          properties: { project: { type: "string" } },
+          required: ["project"],
+        });
+        await leary.emitEvent("deploy.requested", { project: pick.content.project });
+        const rec = await leary.call("projects.record", { project: pick.content.project, status: "ok" });
+        return { project: pick.content.project, rec };
+    "#;
+    let mut replay_engine = new_engine(replay_src)?;
+    let replay_store = InMemoryStore::new();
+    let boot_poll_step = replay_engine.start_request(
+        bob(),
+        rpc(200, "events/poll", json!({ "name": "deploy.requested" })),
+        t0,
+    );
+    let replay_boot_cursor = run_in_memory(
+        &mut replay_engine,
+        boot_poll_step,
+        &replay_store,
+        |_, _, _, _| Ok(json!({})),
+    )["result"]["cursor"]
+        .as_str()
+        .ok_or("missing replay cursor")?
+        .to_owned();
+    let step = replay_engine.start_request(
+        alice(),
+        call_with_caps(201, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let replay_tid = run_in_memory(&mut replay_engine, step, &replay_store, |_, _, _, _| {
+        Ok(json!({}))
+    })["result"]["taskId"]
+        .as_str()
+        .ok_or("missing replay task")?
+        .to_owned();
+
+    let mut first_cap: Option<(Value, String)> = None;
+    let mut cur = replay_engine.start_request(
+        alice(),
+        rpc(
+            202,
+            "tasks/update",
+            json!({
+                "taskId": replay_tid,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "project": "first" } } }
+            }),
+        ),
+        t0 + 10,
+    );
+    while let StepOutput::NeedEffect { step_id, effect } = cur {
+        let res = match effect {
+            Effect::TaskGet { task_id: tid } => EffectResult::Task {
+                task: replay_store.task_get(&tid).map(Box::new),
+            },
+            Effect::TaskPutIfVersion {
+                expected_version,
+                task,
+            } => EffectResult::Cas {
+                ok: replay_store.task_put_if_version(expected_version, *task),
+            },
+            Effect::EventAppend {
+                scope,
+                name,
+                timestamp,
+                created_at_ms,
+                data,
+                idempotency_key,
+            } => {
+                let (event_id, cursor) = replay_store.event_append(
+                    scope,
+                    name,
+                    timestamp,
+                    created_at_ms,
+                    data,
+                    idempotency_key.as_deref(),
+                );
+                EffectResult::EventAppended { event_id, cursor }
+            }
+            Effect::TaskFindWaiters {
+                event_name,
+                scope,
+                after_task_id,
+                limit,
+            } => {
+                let (tasks, has_more) = replay_store.task_find_waiters(
+                    &event_name,
+                    &scope,
+                    after_task_id.as_deref(),
+                    limit,
+                );
+                EffectResult::Tasks { tasks, has_more }
+            }
+            Effect::CallCapability {
+                args,
+                idempotency_key,
+                ..
+            } => {
+                first_cap = Some((args, idempotency_key));
+                replay_engine.cancel_step(step_id);
+                break;
+            }
+            _ => return Err("unexpected replay effect".into()),
+        };
+        cur = replay_engine.resume_step(step_id, res);
+    }
+    let (first_args, first_key) = first_cap.ok_or("expected first capability call")?;
+
+    let mut second_cap: Option<(Value, String)> = None;
+    let step = replay_engine.start_request(
+        alice(),
+        rpc(
+            203,
+            "tasks/update",
+            json!({
+                "taskId": replay_tid,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "project": "different" } } }
+            }),
+        ),
+        t0 + 10_000,
+    );
+    let _ = run_in_memory(
+        &mut replay_engine,
+        step,
+        &replay_store,
+        |_, _, args, key| {
+            second_cap = Some((args.clone(), key.to_owned()));
+            Ok(json!({ "ok": true }))
+        },
+    );
+    let (second_args, second_key) = second_cap.ok_or("expected recovered capability call")?;
+    assert_eq!(second_args, first_args);
+    assert_eq!(second_key, first_key);
+    let polled_step = replay_engine.start_request(
+        bob(),
+        rpc(
+            204,
+            "events/poll",
+            json!({ "name": "deploy.requested", "cursor": replay_boot_cursor }),
+        ),
+        t0 + 10_050,
+    );
+    let polled_events = run_in_memory(
+        &mut replay_engine,
+        polled_step,
+        &replay_store,
+        |_, _, _, _| Ok(json!({})),
+    );
+    assert_eq!(
+        polled_events["result"]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let nested_waiter_src = r#"
+        await leary.waitEvent("deploy.finished");
+        return await leary.call("projects.list", { owner: "a" });
+    "#;
+    let nested_emitter_src = r#"
+        await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
+        await leary.emitEvent("deploy.finished", { project: "p", status: "done" });
+        return { emitted: true };
+    "#;
+    let mut nested_cfg = test_config(nested_waiter_src);
+    nested_cfg.tools.push(ToolConfig {
+        name: "emit_nested".to_owned(),
+        description: None,
+        input_schema: json!({ "type": "object" }),
+        handler: ToolKind::Workflow {
+            source: nested_emitter_src.to_owned(),
+            typescript: false,
+        },
+    });
+    let mut nested_engine = Engine::new(nested_cfg)?;
+    let nested_store = InMemoryStore::new();
+    let step = nested_engine.start_request(
+        alice(),
+        call_with_caps(301, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let child_id = run_in_memory(&mut nested_engine, step, &nested_store, |_, _, _, _| {
+        Ok(json!([]))
+    })["result"]["taskId"]
+        .as_str()
+        .ok_or("missing child id")?
+        .to_owned();
+    let step = nested_engine.start_request(
+        alice(),
+        call_with_caps(302, "emit_nested", json!({}), true, true),
+        t0,
+    );
+    let emitter_id = run_in_memory(&mut nested_engine, step, &nested_store, |_, _, _, _| {
+        Ok(json!([]))
+    })["result"]["taskId"]
+        .as_str()
+        .ok_or("missing emitter id")?
+        .to_owned();
+
+    let mut cur = nested_engine.start_request(
+        alice(),
+        rpc(
+            303,
+            "tasks/update",
+            json!({
+                "taskId": emitter_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }),
+        ),
+        t0 + 20,
+    );
+    let mut aborted_nested_step = None;
+    while let StepOutput::NeedEffect { step_id, effect } = cur {
+        let res = match effect {
+            Effect::TaskGet { task_id: tid } => EffectResult::Task {
+                task: nested_store.task_get(&tid).map(Box::new),
+            },
+            Effect::TaskPutIfVersion {
+                expected_version,
+                task,
+            } => EffectResult::Cas {
+                ok: nested_store.task_put_if_version(expected_version, *task),
+            },
+            Effect::EventAppend {
+                scope,
+                name,
+                timestamp,
+                created_at_ms,
+                data,
+                idempotency_key,
+            } => {
+                let (event_id, cursor) = nested_store.event_append(
+                    scope,
+                    name,
+                    timestamp,
+                    created_at_ms,
+                    data,
+                    idempotency_key.as_deref(),
+                );
+                EffectResult::EventAppended { event_id, cursor }
+            }
+            Effect::TaskFindWaiters {
+                event_name,
+                scope,
+                after_task_id,
+                limit,
+            } => {
+                let (tasks, has_more) = nested_store.task_find_waiters(
+                    &event_name,
+                    &scope,
+                    after_task_id.as_deref(),
+                    limit,
+                );
+                EffectResult::Tasks { tasks, has_more }
+            }
+            Effect::CallCapability { .. } => {
+                aborted_nested_step = Some(step_id);
+                break;
+            }
+            _ => return Err("unexpected nested effect".into()),
+        };
+        cur = nested_engine.resume_step(step_id, res);
+    }
+    let nested_sid = aborted_nested_step.ok_or("expected child capability")?;
+    let abort_chain = nested_engine.abort_step(nested_sid, t0 + 30);
+    let _ = run_in_memory(
+        &mut nested_engine,
+        abort_chain,
+        &nested_store,
+        |_, _, _, _| Ok(json!({})),
+    );
+    assert_eq!(nested_engine.active_steps(), 0);
+    assert_eq!(
+        nested_store
+            .task_get(&child_id)
+            .map(|t| (t.status, t.claimed_until_ms)),
+        Some((TaskStatus::Failed, None))
+    );
+    assert_eq!(
+        nested_store
+            .task_get(&emitter_id)
+            .map(|t| (t.status, t.claimed_until_ms)),
+        Some((TaskStatus::Failed, None))
     );
 
     let mut fan_cfg = test_config(

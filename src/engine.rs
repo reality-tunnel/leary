@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::mcp::{
@@ -56,6 +57,12 @@ pub struct CapabilityConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
+    #[serde(default = "default_true")]
+    pub workflow_callable: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +196,12 @@ pub enum Effect {
         #[serde(rename = "createdAtMs")]
         created_at_ms: u64,
         data: Value,
+        #[serde(
+            rename = "idempotencyKey",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        idempotency_key: Option<String>,
     },
     EventPoll {
         scope: EventScope,
@@ -245,6 +258,8 @@ pub enum EffectResult {
         truncated: bool,
         #[serde(rename = "hasMore", default)]
         has_more: bool,
+        #[serde(rename = "invalidCursor", default)]
+        invalid_cursor: bool,
     },
     Capability {
         ok: bool,
@@ -291,6 +306,7 @@ struct CompiledEvent {
 
 struct CompiledCapability {
     input_validator: Option<Validator>,
+    workflow_callable: bool,
 }
 
 /// Sans-IO MCP server state machine for tools, tasks, events, and Psychoscript workflows.
@@ -310,6 +326,7 @@ pub struct Engine {
     tools: BTreeMap<String, CompiledTool>,
     capabilities: HashMap<String, CompiledCapability>,
     events: BTreeMap<String, CompiledEvent>,
+    last_now_ms: u64,
     next_step_id: u64,
     pending: HashMap<u64, PendingStep>,
 }
@@ -348,7 +365,13 @@ impl Engine {
                 )?),
                 None => None,
             };
-            capabilities.insert(cap.name, CompiledCapability { input_validator });
+            capabilities.insert(
+                cap.name,
+                CompiledCapability {
+                    input_validator,
+                    workflow_callable: cap.workflow_callable,
+                },
+            );
         }
 
         let mut tools = BTreeMap::new();
@@ -429,6 +452,7 @@ impl Engine {
             tools,
             capabilities,
             events,
+            last_now_ms: 0,
             next_step_id: 0,
             pending: HashMap::new(),
         })
@@ -440,8 +464,10 @@ impl Engine {
 
     pub fn max_host_step_turns(&self) -> u32 {
         let batch = u32::try_from(self.max_wake_batch).unwrap_or(16);
-        self.max_step_turns
-            .saturating_mul(batch.saturating_add(4))
+        let per_workflow = self.max_step_turns.saturating_mul(2).saturating_add(4);
+        per_workflow
+            .saturating_mul(batch.saturating_add(1))
+            .saturating_add(u32::from(MAX_EMITTER_WAKE_PAGES))
             .saturating_add(32)
     }
 
@@ -449,46 +475,33 @@ impl Engine {
         self.pending.remove(&step_id);
     }
 
-    /// Compensates a claimed task when the host aborts a step mid-flight.
+    /// Compensates acknowledged claimed tasks when the host aborts a step mid-flight.
     pub fn abort_step(&mut self, step_id: u64, now_ms: u64) -> StepOutput {
         let Some(step) = self.pending.remove(&step_id) else {
             return StepOutput::Done {
                 response: json!({ "ok": true }),
             };
         };
-
-        let claimed = match step {
-            PendingStep::WorkflowEffect { state, .. }
-            | PendingStep::WorkflowFence { state, .. } => state.into_claimed_abort(),
-            PendingStep::WorkflowPersist { abort, .. } => abort.map(|a| *a),
-            PendingStep::IngestFindWaiters {
-                on_done: WakeFinish::ResumeEmitter { emitting_state, .. },
-                ..
-            } => emitting_state.into_claimed_abort(),
-            PendingStep::TaskUpdateClaim(claim) => Some(ClaimedAbort {
-                expected_version: claim.task.version,
-                task: claim.task,
-                prior_status: claim.prior_status,
-                side_effects_started: false,
-            }),
-            PendingStep::IngestClaimWaiter { task, .. } => Some(ClaimedAbort {
-                expected_version: task.version,
-                task: *task,
-                prior_status: TaskStatus::Working,
-                side_effects_started: false,
-            }),
-            _ => None,
+        let effective_now = if now_ms == 0 {
+            self.last_now_ms
+        } else {
+            now_ms
         };
+        let aborts = collect_claimed_aborts(step);
+        self.drive_abort_chain(aborts, effective_now)
+    }
 
-        let Some(mut abort) = claimed else {
+    fn drive_abort_chain(&mut self, mut remaining: Vec<ClaimedAbort>, now_ms: u64) -> StepOutput {
+        if remaining.is_empty() {
             return StepOutput::Done {
                 response: json!({ "ok": true }),
             };
-        };
-
+        }
+        let mut abort = remaining.remove(0);
         abort.task.version = abort.task.version.saturating_add(1);
         abort.task.last_updated_at = format_iso8601(now_ms);
         abort.task.claimed_until_ms = None;
+        abort.task.claimed_input = None;
 
         if abort.side_effects_started {
             let msg = "task interrupted during execution".to_owned();
@@ -505,10 +518,11 @@ impl Engine {
             expected_version: abort.expected_version,
             task: Box::new(abort.task),
         };
-        self.park(PendingStep::AbortPersist, effect)
+        self.park(PendingStep::AbortPersist { remaining, now_ms }, effect)
     }
 
     pub fn start_request(&mut self, caller: Caller, request: Value, now_ms: u64) -> StepOutput {
+        self.last_now_ms = now_ms;
         if !caller.is_valid() {
             return StepOutput::Done {
                 response: json_rpc_error(
@@ -604,6 +618,7 @@ impl Engine {
         data: Value,
         now_ms: u64,
     ) -> StepOutput {
+        self.last_now_ms = now_ms;
         if !scope.is_valid() {
             return StepOutput::Done {
                 response: json!({
@@ -629,6 +644,7 @@ impl Engine {
             timestamp: timestamp.clone(),
             created_at_ms: now_ms,
             data: data.clone(),
+            idempotency_key: None,
         };
         self.park(
             PendingStep::IngestAppend {
@@ -651,6 +667,7 @@ impl Engine {
         after_task_id: Option<String>,
         now_ms: u64,
     ) -> StepOutput {
+        self.last_now_ms = now_ms;
         if !scope.is_valid() {
             return StepOutput::Done {
                 response: json!({
@@ -696,9 +713,9 @@ impl Engine {
         };
 
         match step {
-            PendingStep::AbortPersist => StepOutput::Done {
-                response: json!({ "ok": true }),
-            },
+            PendingStep::AbortPersist { remaining, now_ms } => {
+                self.drive_abort_chain(remaining, now_ms)
+            }
 
             PendingStep::DirectTool { rpc_id } => match result {
                 EffectResult::Capability { ok, value } => {
@@ -718,11 +735,14 @@ impl Engine {
 
             PendingStep::TaskGet {
                 rpc_id,
+                task_id,
                 caller,
                 now_ms,
             } => match result {
                 EffectResult::Task { task: Some(task) }
-                    if task.caller == caller && !task.is_expired(now_ms) =>
+                    if task.task_id == task_id
+                        && task.caller == caller
+                        && !task.is_expired(now_ms) =>
                 {
                     StepOutput::Done {
                         response: json_rpc_result(rpc_id, task.to_get_task_result(now_ms)),
@@ -738,12 +758,16 @@ impl Engine {
 
             PendingStep::TaskCancelLoad {
                 rpc_id,
+                task_id,
                 caller,
                 now_ms,
             } => match result {
                 EffectResult::Task {
                     task: Some(mut task),
-                } if task.caller == caller && !task.is_expired(now_ms) => {
+                } if task.task_id == task_id
+                    && task.caller == caller
+                    && !task.is_expired(now_ms) =>
+                {
                     if task.status.is_terminal() {
                         return StepOutput::Done {
                             response: json_rpc_result(rpc_id, task_ack_result()),
@@ -757,6 +781,7 @@ impl Engine {
                     task.wait = None;
                     task.snapshot_b64 = None;
                     task.claimed_until_ms = None;
+                    task.claimed_input = None;
                     let effect = Effect::TaskPutIfVersion {
                         expected_version,
                         task,
@@ -802,19 +827,31 @@ impl Engine {
                     cursor,
                     truncated,
                     has_more,
-                } => StepOutput::Done {
-                    response: json_rpc_result(
-                        rpc_id,
-                        json!({
-                            "resultType": "complete",
-                            "events": events,
-                            "cursor": cursor,
-                            "truncated": truncated,
-                            "hasMore": has_more,
-                            "nextPollMs": self.poll_interval_ms.unwrap_or(1_000),
-                        }),
-                    ),
-                },
+                    invalid_cursor,
+                } => {
+                    if invalid_cursor {
+                        return StepOutput::Done {
+                            response: json_rpc_error(
+                                rpc_id,
+                                ERR_INVALID_PARAMS,
+                                "invalid poll cursor",
+                            ),
+                        };
+                    }
+                    StepOutput::Done {
+                        response: json_rpc_result(
+                            rpc_id,
+                            json!({
+                                "resultType": "complete",
+                                "events": events,
+                                "cursor": cursor,
+                                "truncated": truncated,
+                                "hasMore": has_more,
+                                "nextPollMs": self.poll_interval_ms.unwrap_or(1_000),
+                            }),
+                        ),
+                    }
+                }
                 _ => StepOutput::Done {
                     response: json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected effect result"),
                 },
@@ -930,8 +967,9 @@ impl Engine {
             PendingStep::IngestClaimWaiter {
                 task,
                 snapshot_b64,
+                resume_value,
                 wake,
-            } => self.handle_waiter_claimed(*task, snapshot_b64, *wake, result),
+            } => self.handle_waiter_claimed(*task, snapshot_b64, resume_value, *wake, result),
         }
     }
 
@@ -997,6 +1035,7 @@ impl Engine {
                 match WorkflowSession::start(&wrapped_source, typescript, &args, &self.limits) {
                     Ok((session, turn)) => {
                         let task_id = format!("task_{}", Uuid::new_v4());
+                        let input_digest = canonical_value_digest(&args);
                         let state = WorkflowState {
                             session,
                             caller,
@@ -1004,6 +1043,7 @@ impl Engine {
                             build_tag,
                             task_id,
                             round: 0,
+                            input_digest,
                             call_seq: 0,
                             now_ms,
                             turns: 0,
@@ -1046,15 +1086,15 @@ impl Engine {
                 };
             }
         };
+        let task_id = params.task_id;
         self.park(
             PendingStep::TaskGet {
                 rpc_id,
+                task_id: task_id.clone(),
                 caller,
                 now_ms,
             },
-            Effect::TaskGet {
-                task_id: params.task_id,
-            },
+            Effect::TaskGet { task_id },
         )
     }
 
@@ -1108,15 +1148,15 @@ impl Engine {
                 };
             }
         };
+        let task_id = params.task_id;
         self.park(
             PendingStep::TaskCancelLoad {
                 rpc_id,
+                task_id: task_id.clone(),
                 caller,
                 now_ms,
             },
-            Effect::TaskGet {
-                task_id: params.task_id,
-            },
+            Effect::TaskGet { task_id },
         )
     }
 
@@ -1156,7 +1196,7 @@ impl Engine {
             };
         }
         if let Some(cursor) = &params.cursor
-            && cursor.parse::<u64>().is_err()
+            && (cursor.is_empty() || cursor.len() > 256 || cursor.chars().any(char::is_control))
         {
             return StepOutput::Done {
                 response: json_rpc_error(rpc_id, ERR_INVALID_PARAMS, "invalid poll cursor"),
@@ -1194,7 +1234,9 @@ impl Engine {
     ) -> StepOutput {
         let task = match result {
             EffectResult::Task { task: Some(task) }
-                if task.caller == caller && !task.is_expired(now_ms) =>
+                if task.task_id == params.task_id
+                    && task.caller == caller
+                    && !task.is_expired(now_ms) =>
             {
                 *task
             }
@@ -1319,16 +1361,35 @@ impl Engine {
             };
         };
 
+        let Ok(incoming_resume_value) = serde_json::to_value(&elicit_response) else {
+            return StepOutput::Done {
+                response: json_rpc_error(
+                    rpc_id,
+                    ERR_INTERNAL,
+                    "failed to encode elicitation response",
+                ),
+            };
+        };
+
         let expected_version = task.version;
         let recovering = task.claimed_until_ms.is_some();
+        let (resume_value, reuse_round) = if recovering {
+            match task.claimed_input.clone() {
+                Some(accepted) => (accepted, true),
+                None => (incoming_resume_value, false),
+            }
+        } else {
+            (incoming_resume_value, false)
+        };
         let mut claimed = task;
         claimed.version = claimed.version.saturating_add(1);
-        if !recovering {
+        if !reuse_round {
             claimed.round = claimed.round.saturating_add(1);
         }
         claimed.status = TaskStatus::Working;
         claimed.last_updated_at = format_iso8601(now_ms);
         claimed.claimed_until_ms = Some(now_ms.saturating_add(self.claim_lease_ms));
+        claimed.claimed_input = Some(resume_value.clone());
 
         let effect = Effect::TaskPutIfVersion {
             expected_version,
@@ -1340,7 +1401,7 @@ impl Engine {
                 task: claimed,
                 prior_status: TaskStatus::InputRequired,
                 snapshot_b64,
-                elicit_response,
+                resume_value,
                 now_ms,
             })),
             effect,
@@ -1357,7 +1418,7 @@ impl Engine {
             task,
             prior_status,
             snapshot_b64,
-            elicit_response,
+            resume_value,
             now_ms,
         } = claim;
         match result {
@@ -1378,19 +1439,6 @@ impl Engine {
             }
         }
 
-        let resume_value = match serde_json::to_value(&elicit_response) {
-            Ok(v) => v,
-            Err(_) => {
-                return self.fail_claimed_task(
-                    task,
-                    now_ms,
-                    PersistFinish::TaskAck { rpc_id },
-                    None,
-                    "failed to encode elicitation response",
-                );
-            }
-        };
-
         let expected_version = task.version;
         self.restore_and_resume_task(ResumeTaskRequest {
             task,
@@ -1409,6 +1457,12 @@ impl Engine {
     }
 
     fn advance_wake_loop(&mut self, mut wake: WakeLoop) -> StepOutput {
+        let incoming_event_payload = json!({
+            "eventId": wake.event.event_id,
+            "name": wake.event.name,
+            "timestamp": wake.event.timestamp,
+            "data": wake.event.data,
+        });
         while let Some(task) = wake.remaining.pop() {
             if task.is_claim_active(wake.now_ms) {
                 continue;
@@ -1418,14 +1472,23 @@ impl Engine {
             };
             let expected_version = task.version;
             let recovering = task.claimed_until_ms.is_some();
+            let (resume_value, reuse_round) = if recovering {
+                match task.claimed_input.clone() {
+                    Some(accepted) => (accepted, true),
+                    None => (incoming_event_payload.clone(), false),
+                }
+            } else {
+                (incoming_event_payload.clone(), false)
+            };
             let mut claimed = task;
             claimed.version = claimed.version.saturating_add(1);
-            if !recovering {
+            if !reuse_round {
                 claimed.round = claimed.round.saturating_add(1);
             }
             claimed.status = TaskStatus::Working;
             claimed.last_updated_at = format_iso8601(wake.now_ms);
             claimed.claimed_until_ms = Some(wake.now_ms.saturating_add(self.claim_lease_ms));
+            claimed.claimed_input = Some(resume_value.clone());
 
             let effect = Effect::TaskPutIfVersion {
                 expected_version,
@@ -1435,6 +1498,7 @@ impl Engine {
                 PendingStep::IngestClaimWaiter {
                     task: Box::new(claimed),
                     snapshot_b64,
+                    resume_value,
                     wake: Box::new(wake),
                 },
                 effect,
@@ -1509,6 +1573,7 @@ impl Engine {
         &mut self,
         task: TaskRecord,
         snapshot_b64: String,
+        resume_value: Value,
         wake: WakeLoop,
         result: EffectResult,
     ) -> StepOutput {
@@ -1518,12 +1583,6 @@ impl Engine {
             _ => return self.finish_wake_error(wake.on_done, "unexpected effect result"),
         }
 
-        let event_payload = json!({
-            "eventId": wake.event.event_id,
-            "name": wake.event.name,
-            "timestamp": wake.event.timestamp,
-            "data": wake.event.data,
-        });
         let now_ms = wake.now_ms;
         let task_id = task.task_id.clone();
         let expected_version = task.version;
@@ -1531,7 +1590,7 @@ impl Engine {
         self.restore_and_resume_task(ResumeTaskRequest {
             task,
             snapshot_b64,
-            resume_value: event_payload,
+            resume_value,
             now_ms,
             wake_depth: 1,
             mode: ResumeMode::WakeTask { expected_version },
@@ -1625,6 +1684,7 @@ impl Engine {
         let build_tag = task.build_tag.clone();
         let task_id = task.task_id.clone();
         let round = task.round;
+        let input_digest = canonical_value_digest(&resume_value);
 
         let workflow_mode = match mode {
             ResumeMode::UpdateTask {
@@ -1658,6 +1718,7 @@ impl Engine {
             build_tag,
             task_id,
             round,
+            input_digest,
             call_seq: 0,
             now_ms,
             turns: 0,
@@ -1833,7 +1894,9 @@ impl Engine {
         let still_owned = matches!(
             result,
             EffectResult::Task { task: Some(ref t) }
-                if t.version == expected_version && !t.status.is_terminal()
+                if t.task_id == state.task_id
+                    && t.version == expected_version
+                    && !t.status.is_terminal()
         );
         if !still_owned {
             return match state.mode {
@@ -1867,8 +1930,7 @@ impl Engine {
         args: Value,
     ) -> StepOutput {
         state.side_effects_started = true;
-        state.call_seq = state.call_seq.saturating_add(1);
-        let idempotency_key = format!("{}:{}:{}", state.task_id, state.round, state.call_seq);
+        let idempotency_key = state.next_idempotency_key();
         let effect = Effect::CallCapability {
             capability: name,
             caller: state.caller.clone(),
@@ -1891,6 +1953,7 @@ impl Engine {
         payload: Value,
     ) -> StepOutput {
         state.side_effects_started = true;
+        let idempotency_key = state.next_idempotency_key();
         let scope = state.caller.event_scope();
         let timestamp = format_iso8601(state.now_ms);
         let effect = Effect::EventAppend {
@@ -1899,6 +1962,7 @@ impl Engine {
             timestamp: timestamp.clone(),
             created_at_ms: state.now_ms,
             data: payload.clone(),
+            idempotency_key: Some(idempotency_key),
         };
         self.park(
             PendingStep::WorkflowEffect {
@@ -2023,6 +2087,7 @@ impl Engine {
                     wait: Some(wait),
                     snapshot_b64: Some(snapshot_b64),
                     claimed_until_ms: None,
+                    claimed_input: None,
                     round: state.round,
                     result: None,
                     error: None,
@@ -2050,6 +2115,7 @@ impl Engine {
                     task.wait = Some(wait);
                     task.snapshot_b64 = Some(snapshot_b64);
                     task.claimed_until_ms = None;
+                    task.claimed_input = None;
                 })
             }
         }
@@ -2074,6 +2140,7 @@ impl Engine {
                 task.wait = None;
                 task.snapshot_b64 = None;
                 task.claimed_until_ms = None;
+                task.claimed_input = None;
                 task.result = Some(tool_result);
             }),
         }
@@ -2093,6 +2160,7 @@ impl Engine {
                 task.wait = None;
                 task.snapshot_b64 = None;
                 task.claimed_until_ms = None;
+                task.claimed_input = None;
                 task.error = Some(error_object(ERR_INTERNAL, safe));
             }),
         }
@@ -2194,6 +2262,7 @@ impl Engine {
         task.wait = None;
         task.snapshot_b64 = None;
         task.claimed_until_ms = None;
+        task.claimed_input = None;
         task.error = Some(error_object(ERR_INTERNAL, safe));
         let effect = Effect::TaskPutIfVersion {
             expected_version,
@@ -2265,15 +2334,18 @@ impl Engine {
         &self,
         capability: &str,
         args: &Value,
-        allow_unlisted: bool,
+        for_direct_tool: bool,
     ) -> Result<(), String> {
         let Some(cap) = self.capabilities.get(capability) else {
-            return if allow_unlisted {
+            return if for_direct_tool {
                 Ok(())
             } else {
                 Err(format!("capability not allowed: {capability}"))
             };
         };
+        if !for_direct_tool && !cap.workflow_callable {
+            return Err(format!("capability not allowed: {capability}"));
+        }
         if let Some(validator) = &cap.input_validator
             && !validator.is_valid(args)
         {
@@ -2323,18 +2395,21 @@ pub fn run_in_memory(
     while let StepOutput::NeedEffect { step_id, effect } = step {
         turns = turns.saturating_add(1);
         if turns > max_turns {
-            let abort_step = engine.abort_step(step_id, 0);
-            if let StepOutput::NeedEffect {
-                step_id: abort_id,
-                effect:
-                    Effect::TaskPutIfVersion {
-                        expected_version,
-                        task,
-                    },
-            } = abort_step
-            {
+            let mut abort_step = engine.abort_step(step_id, 0);
+            for _ in 0..8 {
+                let StepOutput::NeedEffect {
+                    step_id: abort_id,
+                    effect:
+                        Effect::TaskPutIfVersion {
+                            expected_version,
+                            task,
+                        },
+                } = abort_step
+                else {
+                    break;
+                };
                 let ok = store.task_put_if_version(expected_version, *task);
-                let _ = engine.resume_step(abort_id, EffectResult::Cas { ok });
+                abort_step = engine.resume_step(abort_id, EffectResult::Cas { ok });
             }
             return json_rpc_error(Value::Null, ERR_INTERNAL, "host step limit exceeded");
         }
@@ -2364,9 +2439,16 @@ pub fn run_in_memory(
                 timestamp,
                 created_at_ms,
                 data,
+                idempotency_key,
             } => {
-                let (event_id, cursor) =
-                    store.event_append(scope, name, timestamp, created_at_ms, data);
+                let (event_id, cursor) = store.event_append(
+                    scope,
+                    name,
+                    timestamp,
+                    created_at_ms,
+                    data,
+                    idempotency_key.as_deref(),
+                );
                 EffectResult::EventAppended { event_id, cursor }
             }
             Effect::EventPoll {
@@ -2394,6 +2476,7 @@ pub fn run_in_memory(
                     cursor: page.cursor,
                     truncated: page.truncated,
                     has_more: page.has_more,
+                    invalid_cursor: page.invalid_cursor,
                 }
             }
             Effect::CallCapability {
@@ -2424,12 +2507,16 @@ pub fn run_in_memory(
 }
 
 enum PendingStep {
-    AbortPersist,
+    AbortPersist {
+        remaining: Vec<ClaimedAbort>,
+        now_ms: u64,
+    },
     DirectTool {
         rpc_id: Value,
     },
     TaskGet {
         rpc_id: Value,
+        task_id: String,
         caller: Caller,
         now_ms: u64,
     },
@@ -2442,6 +2529,7 @@ enum PendingStep {
     TaskUpdateClaim(Box<TaskUpdateClaim>),
     TaskCancelLoad {
         rpc_id: Value,
+        task_id: String,
         caller: Caller,
         now_ms: u64,
     },
@@ -2483,6 +2571,7 @@ enum PendingStep {
     IngestClaimWaiter {
         task: Box<TaskRecord>,
         snapshot_b64: String,
+        resume_value: Value,
         wake: Box<WakeLoop>,
     },
 }
@@ -2510,11 +2599,40 @@ impl PendingStep {
                 }
                 PersistFinish::WakeContinue { .. } => None,
             },
-            Self::AbortPersist
+            Self::AbortPersist { .. }
             | Self::IngestAppend { .. }
             | Self::IngestFindWaiters { .. }
             | Self::IngestClaimWaiter { .. } => None,
         }
+    }
+}
+
+fn collect_claimed_aborts(step: PendingStep) -> Vec<ClaimedAbort> {
+    match step {
+        PendingStep::WorkflowEffect { state, .. } | PendingStep::WorkflowFence { state, .. } => {
+            state.into_claimed_aborts()
+        }
+        PendingStep::WorkflowPersist { abort, wake, .. } => {
+            let mut out = Vec::new();
+            if let Some(a) = abort {
+                out.push(*a);
+            }
+            if let Some(w) = wake {
+                out.extend(w.on_done.into_claimed_aborts());
+            }
+            out
+        }
+        PendingStep::IngestFindWaiters { on_done, .. } => on_done.into_claimed_aborts(),
+        PendingStep::IngestClaimWaiter { wake, .. } => wake.on_done.into_claimed_aborts(),
+        PendingStep::AbortPersist { remaining, .. } => remaining,
+        PendingStep::TaskUpdateClaim(_)
+        | PendingStep::DirectTool { .. }
+        | PendingStep::TaskGet { .. }
+        | PendingStep::TaskUpdateLoad { .. }
+        | PendingStep::TaskCancelLoad { .. }
+        | PendingStep::TaskCancelPersist { .. }
+        | PendingStep::EventPoll { .. }
+        | PendingStep::IngestAppend { .. } => Vec::new(),
     }
 }
 
@@ -2549,12 +2667,21 @@ enum WakeFinish {
     },
 }
 
+impl WakeFinish {
+    fn into_claimed_aborts(self) -> Vec<ClaimedAbort> {
+        match self {
+            Self::ReturnIngest => Vec::new(),
+            Self::ResumeEmitter { emitting_state, .. } => emitting_state.into_claimed_aborts(),
+        }
+    }
+}
+
 struct TaskUpdateClaim {
     rpc_id: Value,
     task: TaskRecord,
     prior_status: TaskStatus,
     snapshot_b64: String,
-    elicit_response: ElicitResponse,
+    resume_value: Value,
     now_ms: u64,
 }
 
@@ -2607,6 +2734,7 @@ struct WorkflowState {
     build_tag: String,
     task_id: String,
     round: u32,
+    input_digest: String,
     call_seq: u32,
     now_ms: u64,
     turns: u32,
@@ -2616,6 +2744,14 @@ struct WorkflowState {
 }
 
 impl WorkflowState {
+    fn next_idempotency_key(&mut self) -> String {
+        self.call_seq = self.call_seq.saturating_add(1);
+        format!(
+            "{}:{}:{}:{}",
+            self.task_id, self.round, self.input_digest, self.call_seq
+        )
+    }
+
     fn needs_cancel_fence(&self) -> bool {
         matches!(
             self.mode,
@@ -2644,7 +2780,7 @@ impl WorkflowState {
         }
     }
 
-    fn into_claimed_abort(self) -> Option<ClaimedAbort> {
+    fn into_claimed_aborts(self) -> Vec<ClaimedAbort> {
         let side_effects_started = self.side_effects_started;
         match self.mode {
             WorkflowMode::UpdateTask {
@@ -2652,23 +2788,27 @@ impl WorkflowState {
                 prior_status,
                 base_task,
                 ..
-            } => Some(ClaimedAbort {
+            } => vec![ClaimedAbort {
                 expected_version,
                 task: *base_task,
                 prior_status,
                 side_effects_started,
-            }),
+            }],
             WorkflowMode::WakeTask {
+                wake,
                 expected_version,
                 base_task,
-                ..
-            } => Some(ClaimedAbort {
-                expected_version,
-                task: *base_task,
-                prior_status: TaskStatus::Working,
-                side_effects_started,
-            }),
-            WorkflowMode::Fresh { .. } => None,
+            } => {
+                let mut out = vec![ClaimedAbort {
+                    expected_version,
+                    task: *base_task,
+                    prior_status: TaskStatus::Working,
+                    side_effects_started,
+                }];
+                out.extend(wake.on_done.into_claimed_aborts());
+                out
+            }
+            WorkflowMode::Fresh { .. } => Vec::new(),
         }
     }
 }
@@ -2705,6 +2845,53 @@ fn missing_capabilities_error(id: Value, need_tasks: bool, need_elicitation: boo
         "missing required client capability",
         json!({ "requiredCapabilities": Value::Object(required) }),
     )
+}
+
+fn canonical_value_digest(value: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hash_canonical(&mut hasher, value);
+    let full = hex::encode(hasher.finalize());
+    full[..16].to_owned()
+}
+
+fn hash_canonical(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update(b"N"),
+        Value::Bool(b) => hasher.update(if *b { b"T" } else { b"F" }),
+        Value::Number(n) => {
+            hasher.update(b"#");
+            let s = n.to_string();
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::String(s) => {
+            hasher.update(b"S");
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        Value::Array(arr) => {
+            hasher.update(b"[");
+            hasher.update((arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_canonical(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            hasher.update(b"{");
+            hasher.update((keys.len() as u64).to_le_bytes());
+            for k in keys {
+                hasher.update((k.len() as u64).to_le_bytes());
+                hasher.update(k.as_bytes());
+                if let Some(v) = map.get(k) {
+                    hash_canonical(hasher, v);
+                }
+            }
+            hasher.update(b"}");
+        }
+    }
 }
 
 fn compile_schema(schema: &Value, context: &str) -> Result<Validator, ConfigError> {

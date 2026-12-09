@@ -9,6 +9,15 @@ const CLOCK_MONOTONIC = 1;
 const MAX_CRYPTO_CHUNK = 65_536;
 const MAX_IOVS = 1_024;
 
+export class WasiExitError extends Error {
+  readonly code: number;
+  constructor(code: number) {
+    super(`leary.wasm exited unexpectedly with status ${code}`);
+    this.name = "WasiExitError";
+    this.code = code;
+  }
+}
+
 function inBounds(byteLength: number, ptr: number, len: number): boolean {
   return ptr <= byteLength && len <= byteLength - ptr;
 }
@@ -143,7 +152,7 @@ export function createWasiImports(getMemory: () => WebAssembly.Memory): WebAssem
       },
 
       proc_exit(code: number): never {
-        throw new Error(`leary.wasm exited unexpectedly with status ${code}`);
+        throw new WasiExitError(code);
       },
     },
   };

@@ -422,6 +422,83 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
     /ABI response exceeded size limit/,
   );
   assert.equal(leary.activeSteps(), 0);
+
+  let adminCalls = 0;
+  const directOnly = await createLeary({
+    name: "direct-only-test",
+    version: "0.1.0",
+    wasm,
+    tools: [
+      {
+        name: "admin_ping",
+        kind: "direct",
+        capability: "host.admin",
+        inputSchema: { type: "object" },
+      },
+      {
+        name: "try_admin",
+        kind: "workflow",
+        source: `return await leary.call("host.admin", { code: "ok" });`,
+      },
+    ],
+    capabilities: [
+      {
+        name: "host.admin",
+        workflowCallable: false,
+        inputSchema: {
+          type: "object",
+          properties: { code: { type: "string", minLength: 2 } },
+          required: ["code"],
+        },
+        handler: async () => {
+          adminCalls += 1;
+          return { admin: true };
+        },
+      },
+    ],
+  });
+  const directOk = requireResponse(
+    await directOnly.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "admin_ping", arguments: { code: "ok" } },
+    }),
+  );
+  assert.deepEqual((directOk["result"] as Record<string, unknown>)["structuredContent"], {
+    admin: true,
+  });
+  assert.equal(adminCalls, 1);
+
+  const wfDenied = requireResponse(
+    await directOnly.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "try_admin", arguments: {} },
+    }),
+  );
+  assert.equal((wfDenied["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(adminCalls, 1);
+
+  const badStore: InMemoryStore = new InMemoryStore();
+  badStore.taskGet = () => ({ bogus: true }) as unknown as ReturnType<InMemoryStore["taskGet"]>;
+  const malformedStoreLeary = await createLeary({
+    name: "malformed-store-test",
+    version: "0.1.0",
+    wasm,
+    store: badStore,
+  });
+  await assert.rejects(
+    malformedStoreLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tasks/get",
+      params: { taskId: "task_missing" },
+    }),
+    /invalid command JSON/,
+  );
+  assert.equal(malformedStoreLeary.activeSteps(), 0);
 });
 
 test("WASI shim rejects out-of-bounds pointers with EFAULT/EINVAL and shared filter fixtures pass", async () => {

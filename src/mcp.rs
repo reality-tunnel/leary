@@ -315,33 +315,84 @@ pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
         return false;
     };
     for prop in props.values() {
-        let Some(prop_obj) = prop.as_object() else {
+        if !validate_elicit_property(prop) {
             return false;
-        };
-        for forbidden in ["$ref", "properties", "oneOf", "anyOf", "allOf", "not"] {
-            if prop_obj.contains_key(forbidden) {
-                return false;
-            }
-        }
-        let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
-            return false;
-        };
-        match ty {
-            "string" | "number" | "integer" | "boolean" => {}
-            "array" => {
-                let Some(items) = prop_obj.get("items").and_then(Value::as_object) else {
-                    return false;
-                };
-                if items.contains_key("$ref") || items.contains_key("properties") {
-                    return false;
-                }
-                let item_type = items.get("type").and_then(Value::as_str);
-                if !matches!(item_type, Some("string" | "number" | "integer" | "boolean")) {
-                    return false;
-                }
-            }
-            _ => return false,
         }
     }
     jsonschema::validator_for(schema).is_ok()
+}
+
+fn validate_elicit_property(prop: &Value) -> bool {
+    let Some(prop_obj) = prop.as_object() else {
+        return false;
+    };
+    for forbidden in ["$ref", "properties", "anyOf", "allOf", "not"] {
+        if prop_obj.contains_key(forbidden) {
+            return false;
+        }
+    }
+    let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match ty {
+        "string" => {
+            if let Some(one_of) = prop_obj.get("oneOf") {
+                if prop_obj.contains_key("enum") {
+                    return false;
+                }
+                return validate_const_title_options(one_of);
+            }
+            if let Some(en) = prop_obj.get("enum") {
+                return validate_string_enum(en);
+            }
+            true
+        }
+        "number" | "integer" | "boolean" => !prop_obj.contains_key("oneOf"),
+        "array" => {
+            if prop_obj.contains_key("oneOf") {
+                return false;
+            }
+            let Some(items) = prop_obj.get("items").and_then(Value::as_object) else {
+                return false;
+            };
+            if items.contains_key("$ref")
+                || items.contains_key("properties")
+                || items.contains_key("allOf")
+                || items.contains_key("not")
+            {
+                return false;
+            }
+            if let Some(any_of) = items.get("anyOf") {
+                return !items.contains_key("enum") && validate_const_title_options(any_of);
+            }
+            if items.get("type").and_then(Value::as_str) == Some("string")
+                && let Some(en) = items.get("enum")
+            {
+                return validate_string_enum(en);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn validate_string_enum(value: &Value) -> bool {
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    !arr.is_empty() && arr.iter().all(Value::is_string)
+}
+
+fn validate_const_title_options(value: &Value) -> bool {
+    let Some(arr) = value.as_array() else {
+        return false;
+    };
+    !arr.is_empty()
+        && arr.iter().all(|item| {
+            item.as_object().is_some_and(|m| {
+                m.get("const").is_some_and(Value::is_string)
+                    && m.get("title").is_some_and(Value::is_string)
+                    && m.len() == 2
+            })
+        })
 }

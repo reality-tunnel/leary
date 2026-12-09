@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,8 @@ pub struct TaskRecord {
     pub snapshot_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_input: Option<Value>,
     pub round: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -212,6 +214,7 @@ struct StoredEvent {
 struct InnerStore {
     tasks: BTreeMap<String, TaskRecord>,
     events: Vec<StoredEvent>,
+    emitted_by_key: HashMap<String, (String, String)>,
     next_seq: u64,
 }
 
@@ -237,6 +240,7 @@ pub struct PollPage {
     pub cursor: String,
     pub truncated: bool,
     pub has_more: bool,
+    pub invalid_cursor: bool,
 }
 
 impl InMemoryStore {
@@ -309,8 +313,14 @@ impl InMemoryStore {
         timestamp: String,
         created_at_ms: u64,
         data: Value,
+        idempotency_key: Option<&str>,
     ) -> (String, String) {
         let mut guard = self.lock();
+        if let Some(key) = idempotency_key
+            && let Some(existing) = guard.emitted_by_key.get(key)
+        {
+            return existing.clone();
+        }
         guard.next_seq = guard.next_seq.saturating_add(1);
         let seq = guard.next_seq;
         let event_id = format!("evt_{seq}");
@@ -327,6 +337,11 @@ impl InMemoryStore {
             scope,
             record,
         });
+        if let Some(key) = idempotency_key {
+            guard
+                .emitted_by_key
+                .insert(key.to_owned(), (event_id.clone(), cursor.clone()));
+        }
         (event_id, cursor)
     }
 
@@ -338,10 +353,28 @@ impl InMemoryStore {
                 cursor: guard.next_seq.to_string(),
                 truncated: false,
                 has_more: false,
+                invalid_cursor: false,
             };
         };
 
-        let after_seq = raw_cursor.parse::<u64>().unwrap_or(u64::MAX);
+        let Ok(after_seq) = raw_cursor.parse::<u64>() else {
+            return PollPage {
+                events: Vec::new(),
+                cursor: String::new(),
+                truncated: false,
+                has_more: false,
+                invalid_cursor: true,
+            };
+        };
+        if after_seq > guard.next_seq {
+            return PollPage {
+                events: Vec::new(),
+                cursor: String::new(),
+                truncated: false,
+                has_more: false,
+                invalid_cursor: true,
+            };
+        }
         let min_ts = query.max_age_ms.map(|age| query.now_ms.saturating_sub(age));
 
         let mut matched = Vec::new();
@@ -370,8 +403,13 @@ impl InMemoryStore {
             let item_bytes = serde_json::to_vec(&stored.record)
                 .map(|b| b.len())
                 .unwrap_or(0);
+            if item_bytes > query.max_bytes {
+                truncated = true;
+                last_seq = stored.seq;
+                continue;
+            }
             if matched.len() >= query.limit
-                || (!matched.is_empty() && total_bytes.saturating_add(item_bytes) > query.max_bytes)
+                || total_bytes.saturating_add(item_bytes) > query.max_bytes
             {
                 has_more = true;
                 break;
@@ -392,6 +430,7 @@ impl InMemoryStore {
             cursor,
             truncated,
             has_more,
+            invalid_cursor: false,
         }
     }
 

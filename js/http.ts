@@ -5,6 +5,9 @@ const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const JSON_CONTENT_TYPE = "application/json";
 const CORS_ALLOW_HEADERS =
   "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name";
+const CORS_EXPOSE_HEADERS = "WWW-Authenticate";
+const BASE64_HEADER_PREFIX = "=?base64?";
+const BASE64_HEADER_SUFFIX = "?=";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -29,6 +32,11 @@ export interface HttpHandlerOptions {
 
 /**
  * Wraps a `LearyInstance` in a runtime-agnostic Web Fetch handler for stateless MCP Streamable HTTP.
+ *
+ * `request.signal` is forwarded into `leary.handleRequest` for the synchronous HTTP turn:
+ * if the client disconnects mid-request before a task/ack response is sent, in-flight effects
+ * abort and compensate cleanly. Once a Task response is returned, the task persists durably
+ * across disconnects for later `tasks/get` polling.
  */
 export function createHttpHandler(
   leary: LearyInstance,
@@ -38,9 +46,12 @@ export function createHttpHandler(
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
     throw new Error("maxBodyBytes must be a positive safe integer");
   }
-
-  if (options.wwwAuthenticate !== undefined && /[\r\n]/.test(options.wwwAuthenticate)) {
-    throw new Error("wwwAuthenticate must not contain CR or LF");
+  if (options.wwwAuthenticate !== undefined) {
+    try {
+      new Headers([["WWW-Authenticate", options.wwwAuthenticate]]);
+    } catch {
+      throw new Error("invalid wwwAuthenticate header value");
+    }
   }
 
   const allowedOrigins = new Set<string>();
@@ -63,120 +74,132 @@ export function createHttpHandler(
       corsOrigin = parsedOrigin;
     }
 
-    if (request.method === "OPTIONS") {
-      if (corsOrigin !== null) {
-        return new Response(null, {
-          status: 204,
-          headers: {
-            "Access-Control-Allow-Origin": corsOrigin,
-            "Access-Control-Allow-Methods": "POST",
-            "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
-            "Access-Control-Max-Age": "600",
-            "Cache-Control": "no-store",
-            Vary: "Origin",
-          },
+    try {
+      if (request.method === "OPTIONS") {
+        if (corsOrigin !== null) {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              "Access-Control-Allow-Origin": corsOrigin,
+              "Access-Control-Allow-Methods": "POST",
+              "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+              "Access-Control-Expose-Headers": CORS_EXPOSE_HEADERS,
+              "Access-Control-Max-Age": "600",
+              "Cache-Control": "no-store",
+              Vary: "Origin",
+            },
+          });
+        }
+        return textResponse(405, "method not allowed", { Allow: "POST" });
+      }
+
+      if (request.method !== "POST") {
+        return textResponse(405, "method not allowed", {
+          Allow: "POST",
+          ...corsHeaders(corsOrigin),
         });
       }
-      return textResponse(405, "method not allowed", { Allow: "POST" });
-    }
 
-    if (request.method !== "POST") {
-      return textResponse(405, "method not allowed", {
-        Allow: "POST",
-        ...corsHeaders(corsOrigin),
-      });
-    }
-
-    let authResult: Caller | Response | null;
-    try {
-      authResult = await options.authenticate(request);
-    } catch {
-      return textResponse(500, "authentication failed", corsHeaders(corsOrigin));
-    }
-
-    if (authResult instanceof Response) {
-      return withSecurityHeaders(authResult, corsOrigin);
-    }
-    if (authResult === null) {
-      return textResponse(401, "unauthorized", {
-        ...(options.wwwAuthenticate !== undefined
-          ? { "WWW-Authenticate": options.wwwAuthenticate }
-          : {}),
-        ...corsHeaders(corsOrigin),
-      });
-    }
-    if (!isValidCaller(authResult)) {
-      return textResponse(401, "invalid caller", corsHeaders(corsOrigin));
-    }
-
-    const contentType = request.headers.get("content-type");
-    if (!isJsonContentType(contentType)) {
-      return textResponse(415, "Content-Type must be application/json", corsHeaders(corsOrigin));
-    }
-
-    const accept = request.headers.get("accept");
-    if (accept !== null && !acceptsJson(accept)) {
-      return textResponse(406, "Accept must allow application/json", corsHeaders(corsOrigin));
-    }
-
-    const protocolVersion = request.headers.get("mcp-protocol-version");
-    if (protocolVersion !== null && protocolVersion !== SUPPORTED_PROTOCOL_VERSION) {
-      return textResponse(400, "unsupported MCP-Protocol-Version", corsHeaders(corsOrigin));
-    }
-
-    const contentLength = request.headers.get("content-length");
-    if (contentLength !== null) {
-      if (!/^\d+$/.test(contentLength.trim())) {
-        return textResponse(400, "invalid Content-Length", corsHeaders(corsOrigin));
+      let authResult: unknown;
+      try {
+        authResult = await options.authenticate(request);
+      } catch {
+        return textResponse(500, "authentication failed", corsHeaders(corsOrigin));
       }
-      if (Number(contentLength.trim()) > maxBodyBytes) {
-        return textResponse(413, "request body exceeds limit", corsHeaders(corsOrigin));
-      }
-    }
 
-    const bodyResult = await readBoundedBytes(request, maxBodyBytes);
-    if (!bodyResult.ok) {
-      if (bodyResult.reason === "too_large") {
-        return textResponse(413, "request body exceeds limit", corsHeaders(corsOrigin));
+      if (authResult instanceof Response) {
+        return withSecurityHeaders(authResult, corsOrigin);
       }
+      if (authResult === null) {
+        return textResponse(401, "unauthorized", {
+          ...(options.wwwAuthenticate !== undefined
+            ? { "WWW-Authenticate": options.wwwAuthenticate }
+            : {}),
+          ...corsHeaders(corsOrigin),
+        });
+      }
+      if (!isValidCaller(authResult)) {
+        return textResponse(401, "invalid caller", corsHeaders(corsOrigin));
+      }
+      const caller: Caller =
+        authResult.tenant !== undefined
+          ? { subject: authResult.subject, tenant: authResult.tenant }
+          : { subject: authResult.subject };
+
+      const contentType = request.headers.get("content-type");
+      if (!isJsonContentType(contentType)) {
+        return textResponse(415, "Content-Type must be application/json", corsHeaders(corsOrigin));
+      }
+
+      const accept = request.headers.get("accept");
+      if (accept !== null && !acceptsJson(accept)) {
+        return textResponse(406, "Accept must allow application/json", corsHeaders(corsOrigin));
+      }
+
+      const protocolVersion = request.headers.get("mcp-protocol-version");
+      if (protocolVersion !== null && protocolVersion !== SUPPORTED_PROTOCOL_VERSION) {
+        return textResponse(400, "unsupported MCP-Protocol-Version", corsHeaders(corsOrigin));
+      }
+
+      const rawContentLength = request.headers.get("content-length");
+      if (rawContentLength !== null) {
+        const trimmedLength = rawContentLength.trim();
+        if (!/^\d+$/.test(trimmedLength)) {
+          return textResponse(400, "invalid Content-Length", corsHeaders(corsOrigin));
+        }
+        if (Number(trimmedLength) > maxBodyBytes) {
+          return textResponse(413, "request body exceeds limit", corsHeaders(corsOrigin));
+        }
+      }
+
       if (request.signal.aborted) {
-        return new Response(null, {
-          status: 408,
-          headers: { "Cache-Control": "no-store", ...corsHeaders(corsOrigin) },
-        });
+        return abortedResponse(corsOrigin);
       }
-      return jsonRpcHttpError(400, -32700, "parse error", corsOrigin);
-    }
+      if (request.bodyUsed) {
+        return jsonRpcHttpError(500, -32603, "internal error", corsOrigin);
+      }
 
-    let parsed: unknown;
-    try {
-      const text = utf8Decoder.decode(bodyResult.bytes);
-      parsed = JSON.parse(text);
-    } catch {
-      return jsonRpcHttpError(400, -32700, "parse error", corsOrigin);
-    }
+      const bodyResult = await readBoundedBytes(request, maxBodyBytes);
+      if (request.signal.aborted) {
+        return abortedResponse(corsOrigin);
+      }
+      if (!bodyResult.ok) {
+        if (bodyResult.reason === "too_large") {
+          return textResponse(413, "request body exceeds limit", corsHeaders(corsOrigin));
+        }
+        return jsonRpcHttpError(400, -32700, "parse error", corsOrigin);
+      }
 
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return jsonRpcHttpError(400, -32600, "invalid JSON-RPC request", corsOrigin);
-    }
+      let parsed: unknown;
+      try {
+        const text = utf8Decoder.decode(bodyResult.bytes);
+        parsed = JSON.parse(text);
+      } catch {
+        return jsonRpcHttpError(400, -32700, "parse error", corsOrigin);
+      }
 
-    if (request.signal.aborted) {
-      return new Response(null, {
-        status: 408,
-        headers: { "Cache-Control": "no-store", ...corsHeaders(corsOrigin) },
-      });
-    }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return jsonRpcHttpError(400, -32600, "invalid JSON-RPC request", corsOrigin);
+      }
 
-    try {
-      const reply = await leary.handleRequest(authResult, parsed, { signal: request.signal });
+      const headerMismatch = validateMcpRoutingHeaders(
+        request.headers,
+        parsed as Record<string, unknown>,
+      );
+      if (headerMismatch !== null) {
+        return textResponse(400, headerMismatch, corsHeaders(corsOrigin));
+      }
+
+      const reply = await leary.handleRequest(caller, parsed, { signal: request.signal });
       if (reply === null) {
         return new Response(null, {
           status: 202,
           headers: { "Cache-Control": "no-store", ...corsHeaders(corsOrigin) },
         });
       }
+      const status = reply["id"] === null && "error" in reply ? 400 : 200;
       return new Response(JSON.stringify(reply), {
-        status: 200,
+        status,
         headers: {
           "Content-Type": JSON_CONTENT_TYPE,
           "Cache-Control": "no-store",
@@ -185,10 +208,7 @@ export function createHttpHandler(
       });
     } catch {
       if (request.signal.aborted) {
-        return new Response(null, {
-          status: 408,
-          headers: { "Cache-Control": "no-store", ...corsHeaders(corsOrigin) },
-        });
+        return abortedResponse(corsOrigin);
       }
       return jsonRpcHttpError(500, -32603, "internal error", corsOrigin);
     }
@@ -196,9 +216,6 @@ export function createHttpHandler(
 }
 
 function parseOrigin(raw: string): string | null {
-  if (raw === "null") {
-    return "null";
-  }
   let url: URL;
   try {
     url = new URL(raw);
@@ -214,17 +231,83 @@ function parseOrigin(raw: string): string | null {
   return url.origin;
 }
 
-function isValidCaller(caller: Caller): boolean {
-  if (typeof caller.subject !== "string" || caller.subject.length === 0) {
+function isValidCaller(value: unknown): value is Caller {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate["subject"] !== "string" || candidate["subject"].length === 0) {
     return false;
   }
   if (
-    caller.tenant !== undefined &&
-    (typeof caller.tenant !== "string" || caller.tenant.length === 0)
+    candidate["tenant"] !== undefined &&
+    (typeof candidate["tenant"] !== "string" || candidate["tenant"].length === 0)
   ) {
     return false;
   }
   return true;
+}
+
+function validateMcpRoutingHeaders(headers: Headers, body: Record<string, unknown>): string | null {
+  const mcpMethod = headers.get("mcp-method");
+  const bodyMethod = typeof body["method"] === "string" ? body["method"] : null;
+  if (mcpMethod !== null && mcpMethod !== bodyMethod) {
+    return "Mcp-Method header does not match body method";
+  }
+
+  const rawMcpName = headers.get("mcp-name");
+  if (rawMcpName !== null) {
+    const decoded = decodeHeaderValue(rawMcpName);
+    if (decoded === null) {
+      return "invalid Mcp-Name header encoding";
+    }
+    const params =
+      typeof body["params"] === "object" &&
+      body["params"] !== null &&
+      !Array.isArray(body["params"])
+        ? (body["params"] as Record<string, unknown>)
+        : null;
+    const expectedName =
+      bodyMethod === "tools/call" || bodyMethod === "events/poll"
+        ? typeof params?.["name"] === "string"
+          ? params["name"]
+          : null
+        : bodyMethod === "tasks/get" ||
+            bodyMethod === "tasks/update" ||
+            bodyMethod === "tasks/cancel"
+          ? typeof params?.["taskId"] === "string"
+            ? params["taskId"]
+            : null
+          : null;
+    if (expectedName === null || decoded !== expectedName) {
+      return "Mcp-Name header does not match body";
+    }
+  }
+
+  return null;
+}
+
+function decodeHeaderValue(raw: string): string | null {
+  if (!raw.startsWith(BASE64_HEADER_PREFIX)) {
+    return raw;
+  }
+  if (!raw.endsWith(BASE64_HEADER_SUFFIX)) {
+    return null;
+  }
+  const b64 = raw.slice(BASE64_HEADER_PREFIX.length, -BASE64_HEADER_SUFFIX.length);
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+    return null;
+  }
+  try {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return utf8Decoder.decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 function isJsonContentType(header: string | null): boolean {
@@ -312,6 +395,9 @@ async function readBoundedBytes(
   request: Request,
   maxBodyBytes: number,
 ): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; reason: "too_large" | "read_error" }> {
+  if (request.signal.aborted) {
+    return { ok: false, reason: "read_error" };
+  }
   if (request.body === null) {
     return { ok: true, bytes: new Uint8Array(0) };
   }
@@ -357,6 +443,7 @@ function corsHeaders(corsOrigin: string | null): Record<string, string> {
   }
   return {
     "Access-Control-Allow-Origin": corsOrigin,
+    "Access-Control-Expose-Headers": CORS_EXPOSE_HEADERS,
     Vary: "Origin",
   };
 }
@@ -366,8 +453,19 @@ function withSecurityHeaders(response: Response, corsOrigin: string | null): Res
   if (!headers.has("cache-control")) {
     headers.set("Cache-Control", "no-store");
   }
-  if (corsOrigin !== null && !headers.has("access-control-allow-origin")) {
-    headers.set("Access-Control-Allow-Origin", corsOrigin);
+  if (corsOrigin !== null) {
+    if (!headers.has("access-control-allow-origin")) {
+      headers.set("Access-Control-Allow-Origin", corsOrigin);
+    }
+    const expose = headers.get("access-control-expose-headers") ?? "";
+    if (
+      !expose
+        .split(",")
+        .map((v) => v.trim().toLowerCase())
+        .includes("www-authenticate")
+    ) {
+      headers.append("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+    }
     const vary = headers.get("vary") ?? "";
     if (
       !vary
@@ -382,6 +480,13 @@ function withSecurityHeaders(response: Response, corsOrigin: string | null): Res
     status: response.status,
     statusText: response.statusText,
     headers,
+  });
+}
+
+function abortedResponse(corsOrigin: string | null): Response {
+  return new Response(null, {
+    status: 408,
+    headers: { "Cache-Control": "no-store", ...corsHeaders(corsOrigin) },
   });
 }
 

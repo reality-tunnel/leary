@@ -25,6 +25,9 @@ ts-check: wasm-build
     npm run build:ts
     npx tsc -p tsconfig.test.json
     npm test
+    npm run build:examples
+    npm run lint:examples
+    npm run test:examples
 
 fmt:
     cargo fmt --all

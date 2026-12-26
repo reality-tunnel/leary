@@ -11,5 +11,5 @@
     "typescript/no-misused-promises": "error",
     "typescript/no-unnecessary-type-assertion": "error"
   },
-  "ignorePatterns": ["dist", "dist-test", "target", "node_modules"]
+  "ignorePatterns": ["dist", "dist-test", "dist-examples", "target", "node_modules"]
 }

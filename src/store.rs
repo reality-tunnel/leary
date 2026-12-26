@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use crate::mcp::{TaskStatus, elicit_input_request};
 
+const MAX_IDENTITY_BYTES: usize = 512;
+
 /// Verified caller identity supplied by the host on every request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,7 +19,7 @@ pub struct Caller {
 
 impl Caller {
     pub fn is_valid(&self) -> bool {
-        !self.subject.is_empty() && !matches!(self.tenant.as_deref(), Some(""))
+        is_valid_identity(&self.subject) && self.tenant.as_deref().is_none_or(is_valid_identity)
     }
 
     pub fn event_scope(&self) -> EventScope {
@@ -48,16 +50,20 @@ impl EventScope {
     pub fn is_valid(&self) -> bool {
         matches!(
             (self.tenant.as_deref(), self.subject.as_deref()),
-            (Some(t), None) if !t.is_empty()
+            (Some(t), None) if is_valid_identity(t)
         ) || matches!(
             (self.tenant.as_deref(), self.subject.as_deref()),
-            (None, Some(s)) if !s.is_empty()
+            (None, Some(s)) if is_valid_identity(s)
         )
     }
 
     pub fn matches_caller(&self, caller: &Caller) -> bool {
         self.is_valid() && caller.is_valid() && *self == caller.event_scope()
     }
+}
+
+fn is_valid_identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_IDENTITY_BYTES && !value.chars().any(char::is_control)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,7 +80,34 @@ pub enum WaitCondition {
         event_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<Value>,
+        /// Event-store head when the waiter registered; events at or before it never wake this task.
+        #[serde(
+            rename = "afterCursor",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        after_cursor: Option<String>,
     },
+}
+
+impl WaitCondition {
+    /// True when an event at `event_cursor` should wake this condition's task.
+    /// Opaque (non-numeric) cursors cannot be ordered, so they never suppress a wake.
+    pub fn accepts_event_cursor(&self, event_cursor: Option<&str>) -> bool {
+        match (self, event_cursor) {
+            (
+                Self::Event {
+                    after_cursor: Some(after),
+                    ..
+                },
+                Some(event),
+            ) => match (after.parse::<u64>(), event.parse::<u64>()) {
+                (Ok(after), Ok(event)) => event > after,
+                _ => true,
+            },
+            _ => true,
+        }
+    }
 }
 
 /// Persisted MCP task state, including its server-side Psychoscript snapshot when suspended.
@@ -103,6 +136,10 @@ pub struct TaskRecord {
     pub claimed_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_event_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_id: Option<String>,
     pub round: u32,
@@ -204,26 +241,41 @@ pub struct EventRecord {
     pub data: Value,
 }
 
-#[derive(Debug, Clone)]
-struct StoredEvent {
-    seq: u64,
-    created_at_ms: u64,
-    scope: EventScope,
-    record: EventRecord,
+/// A stored event together with its scope and position in the event stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub scope: EventScope,
+    pub record: EventRecord,
+    pub cursor: String,
 }
 
-#[derive(Debug, Default)]
-struct InnerStore {
-    tasks: BTreeMap<String, TaskRecord>,
-    events: Vec<StoredEvent>,
-    emitted_by_key: HashMap<String, (String, String, String)>,
-    next_seq: u64,
+/// Canonical stored event returned by [`Store::event_append`]; `duplicate` is true when an earlier
+/// append with the same idempotency key won.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventAppended {
+    pub record: EventRecord,
+    pub cursor: String,
+    pub duplicate: bool,
 }
 
-/// Thread-safe in-memory store for native Rust usage and tests.
-#[derive(Debug, Default)]
-pub struct InMemoryStore {
-    inner: Mutex<InnerStore>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventAppendInput {
+    pub scope: EventScope,
+    pub name: String,
+    pub timestamp: String,
+    pub created_at_ms: u64,
+    pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaiterPage {
+    pub tasks: Vec<TaskRecord>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 pub struct EventPollQuery<'a> {
@@ -245,111 +297,178 @@ pub struct PollPage {
     pub invalid_cursor: bool,
 }
 
+/// Host persistence port. Every method must be atomic with respect to concurrent callers.
+pub trait Store {
+    fn task_get(&self, task_id: &str) -> Option<TaskRecord>;
+
+    /// Writes `task` only if the stored version equals `expected_version` (0 = must not exist).
+    fn task_put_if_version(&self, expected_version: u64, task: TaskRecord) -> bool;
+
+    /// Working tasks waiting on `event_name` in `scope`, ordered by task id after `after_task_id`.
+    /// When `event_cursor` is given, skips waiters whose `afterCursor` is at or past it.
+    fn task_find_waiters(
+        &self,
+        event_name: &str,
+        scope: &EventScope,
+        limit: usize,
+        after_task_id: Option<&str>,
+        event_cursor: Option<&str>,
+    ) -> WaiterPage;
+
+    /// Appends an event; with an idempotency key the first append wins and later calls return it.
+    fn event_append(&self, input: EventAppendInput) -> EventAppended;
+
+    fn event_poll(&self, query: &EventPollQuery<'_>) -> PollPage;
+
+    /// Looks up an event by id, returning `None` unless its scope matches exactly.
+    fn event_get(&self, scope: &EventScope, event_id: &str) -> Option<StoredEvent>;
+}
+
+#[derive(Debug, Clone)]
+struct EventRow {
+    seq: u64,
+    created_at_ms: u64,
+    scope: EventScope,
+    record: EventRecord,
+}
+
+#[derive(Debug, Default)]
+struct InnerStore {
+    tasks: BTreeMap<String, TaskRecord>,
+    events: Vec<EventRow>,
+    seq_by_key: HashMap<String, u64>,
+    next_seq: u64,
+}
+
+/// Thread-safe in-memory store for native Rust usage and tests.
+#[derive(Debug, Default)]
+pub struct InMemoryStore {
+    inner: Mutex<InnerStore>,
+}
+
 impl InMemoryStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn task_get(&self, task_id: &str) -> Option<TaskRecord> {
-        let guard = self.lock();
-        guard.tasks.get(task_id).cloned()
+    fn lock(&self) -> std::sync::MutexGuard<'_, InnerStore> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl InnerStore {
+    fn row(&self, seq: u64) -> Option<&EventRow> {
+        let idx = usize::try_from(seq.checked_sub(1)?).ok()?;
+        self.events.get(idx)
+    }
+}
+
+impl Store for InMemoryStore {
+    fn task_get(&self, task_id: &str) -> Option<TaskRecord> {
+        self.lock().tasks.get(task_id).cloned()
     }
 
-    pub fn task_put_if_version(&self, expected_version: u64, task: TaskRecord) -> bool {
+    fn task_put_if_version(&self, expected_version: u64, task: TaskRecord) -> bool {
         let mut guard = self.lock();
         match guard.tasks.get(&task.task_id) {
-            None if expected_version == 0 => {
-                guard.tasks.insert(task.task_id.clone(), task);
-                true
-            }
-            Some(existing) if existing.version == expected_version => {
-                guard.tasks.insert(task.task_id.clone(), task);
-                true
-            }
-            _ => false,
+            None if expected_version == 0 => {}
+            Some(existing) if existing.version == expected_version => {}
+            _ => return false,
         }
+        guard.tasks.insert(task.task_id.clone(), task);
+        true
     }
 
-    pub fn task_find_waiters(
+    fn task_find_waiters(
         &self,
         event_name: &str,
         scope: &EventScope,
-        after_task_id: Option<&str>,
         limit: usize,
-    ) -> (Vec<TaskRecord>, bool) {
+        after_task_id: Option<&str>,
+        event_cursor: Option<&str>,
+    ) -> WaiterPage {
+        let mut page = WaiterPage {
+            tasks: Vec::new(),
+            has_more: false,
+        };
         if !scope.is_valid() || limit == 0 {
-            return (Vec::new(), false);
+            return page;
         }
         let guard = self.lock();
-        let mut matched = Vec::new();
-        let mut has_more = false;
         for task in guard.tasks.values() {
-            if after_task_id.is_some_and(|after| task.task_id.as_str() <= after) {
+            if after_task_id.is_some_and(|after| task.task_id.as_str() <= after)
+                || task.status != TaskStatus::Working
+                || !scope.matches_caller(&task.caller)
+            {
                 continue;
             }
-            if task.status != TaskStatus::Working {
+            let Some(
+                wait @ WaitCondition::Event {
+                    event_name: wanted, ..
+                },
+            ) = &task.wait
+            else {
+                continue;
+            };
+            if wanted != event_name || !wait.accepts_event_cursor(event_cursor) {
                 continue;
             }
-            if !matches!(
-                &task.wait,
-                Some(WaitCondition::Event { event_name: wanted, .. }) if wanted == event_name
-            ) {
-                continue;
-            }
-            if !scope.matches_caller(&task.caller) {
-                continue;
-            }
-            if matched.len() >= limit {
-                has_more = true;
+            if page.tasks.len() >= limit {
+                page.has_more = true;
                 break;
             }
-            matched.push(task.clone());
+            page.tasks.push(task.clone());
         }
-        (matched, has_more)
+        page
     }
 
-    pub fn event_append(
-        &self,
-        scope: EventScope,
-        name: String,
-        timestamp: String,
-        created_at_ms: u64,
-        data: Value,
-        idempotency_key: Option<&str>,
-    ) -> (String, String, String) {
+    fn event_append(&self, input: EventAppendInput) -> EventAppended {
         let mut guard = self.lock();
-        if let Some(key) = idempotency_key
-            && let Some(existing) = guard.emitted_by_key.get(key)
+        if let Some(key) = &input.idempotency_key
+            && let Some(seq) = guard.seq_by_key.get(key).copied()
+            && let Some(row) = guard.row(seq)
         {
-            return existing.clone();
+            return EventAppended {
+                record: row.record.clone(),
+                cursor: seq.to_string(),
+                duplicate: true,
+            };
         }
         guard.next_seq = guard.next_seq.saturating_add(1);
         let seq = guard.next_seq;
-        let event_id = format!("evt_{seq}");
-        let cursor = seq.to_string();
         let record = EventRecord {
-            event_id: event_id.clone(),
-            name,
-            timestamp: timestamp.clone(),
-            data,
+            event_id: format!("evt_{seq}"),
+            name: input.name,
+            timestamp: input.timestamp,
+            data: input.data,
         };
-        guard.events.push(StoredEvent {
+        guard.events.push(EventRow {
             seq,
-            created_at_ms,
-            scope,
-            record,
+            created_at_ms: input.created_at_ms,
+            scope: input.scope,
+            record: record.clone(),
         });
-        if let Some(key) = idempotency_key {
-            guard.emitted_by_key.insert(
-                key.to_owned(),
-                (event_id.clone(), cursor.clone(), timestamp.clone()),
-            );
+        if let Some(key) = input.idempotency_key {
+            guard.seq_by_key.insert(key, seq);
         }
-        (event_id, cursor, timestamp)
+        EventAppended {
+            record,
+            cursor: seq.to_string(),
+            duplicate: false,
+        }
     }
 
-    pub fn event_poll(&self, query: &EventPollQuery<'_>) -> PollPage {
+    fn event_poll(&self, query: &EventPollQuery<'_>) -> PollPage {
         let guard = self.lock();
+        let invalid = PollPage {
+            events: Vec::new(),
+            cursor: String::new(),
+            truncated: false,
+            has_more: false,
+            invalid_cursor: true,
+        };
         let Some(raw_cursor) = query.after_cursor else {
             return PollPage {
                 events: Vec::new(),
@@ -359,24 +478,11 @@ impl InMemoryStore {
                 invalid_cursor: false,
             };
         };
-
         let Ok(after_seq) = raw_cursor.parse::<u64>() else {
-            return PollPage {
-                events: Vec::new(),
-                cursor: String::new(),
-                truncated: false,
-                has_more: false,
-                invalid_cursor: true,
-            };
+            return invalid;
         };
         if after_seq > guard.next_seq {
-            return PollPage {
-                events: Vec::new(),
-                cursor: String::new(),
-                truncated: false,
-                has_more: false,
-                invalid_cursor: true,
-            };
+            return invalid;
         }
         let min_ts = query.max_age_ms.map(|age| query.now_ms.saturating_sub(age));
 
@@ -437,25 +543,36 @@ impl InMemoryStore {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, InnerStore> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn event_get(&self, scope: &EventScope, event_id: &str) -> Option<StoredEvent> {
+        let guard = self.lock();
+        let seq = event_id.strip_prefix("evt_")?.parse::<u64>().ok()?;
+        let row = guard.row(seq)?;
+        (row.scope == *scope && row.record.event_id == event_id).then(|| StoredEvent {
+            scope: row.scope.clone(),
+            record: row.record.clone(),
+            cursor: row.seq.to_string(),
+        })
     }
 }
 
 pub fn matches_filter(filter: &Value, data: &Value) -> bool {
+    if filter.is_null() {
+        return true;
+    }
+    matches_value(filter, data)
+}
+
+fn matches_value(filter: &Value, data: &Value) -> bool {
     match (filter, data) {
-        (Value::Null, _) => true,
         (Value::Object(f_map), Value::Object(d_map)) => f_map
             .iter()
-            .all(|(k, fv)| d_map.get(k).is_some_and(|dv| matches_filter(fv, dv))),
+            .all(|(k, fv)| d_map.get(k).is_some_and(|dv| matches_value(fv, dv))),
         (Value::Array(f_arr), Value::Array(d_arr)) => {
             f_arr.len() == d_arr.len()
                 && f_arr
                     .iter()
                     .zip(d_arr.iter())
-                    .all(|(a, b)| matches_filter(a, b))
+                    .all(|(a, b)| matches_value(a, b))
         }
         (f, d) => f == d,
     }

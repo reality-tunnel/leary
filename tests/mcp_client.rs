@@ -16,7 +16,7 @@ use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const DEPLOY_WORKFLOW: &str = r#"
+const DEPLOY_WORKFLOW: &str = r#"async (input, leary) => {
 const projects = await leary.call("projects.list", { owner: input.owner });
 const pick = await leary.elicit("Pick a project", {
   type: "object",
@@ -31,16 +31,16 @@ const pick = await leary.elicit("Pick a project", {
 if (pick.action !== "accept") return { cancelled: true };
 const ev = await leary.waitEvent("deploy.finished", { project: pick.content.project });
 return { project: pick.content.project, status: ev.data.status };
-"#;
+}"#;
 
-const BAD_ELICIT_WORKFLOW: &str = r#"
+const BAD_ELICIT_WORKFLOW: &str = r#"async (input, leary) => {
 await leary.elicit("Numbers", {
   type: "object",
   properties: { nums: { type: "array", items: { type: "number" } } },
   required: ["nums"],
 });
 return { ok: true };
-"#;
+}"#;
 
 fn make_engine() -> Result<Engine, leary::ConfigError> {
     Engine::new(ServerConfig {
@@ -51,11 +51,7 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
             ToolConfig {
                 name: "echo".to_owned(),
                 description: Some("Echo tool".to_owned()),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": { "msg": { "type": "string" } },
-                    "required": ["msg"],
-                }),
+                input_schema: None,
                 handler: ToolKind::Direct {
                     capability: "host.echo".to_owned(),
                 },
@@ -63,11 +59,11 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
             ToolConfig {
                 name: "deploy_project".to_owned(),
                 description: Some("Deploy workflow".to_owned()),
-                input_schema: json!({
+                input_schema: Some(json!({
                     "type": "object",
                     "properties": { "owner": { "type": "string" } },
                     "required": ["owner"],
-                }),
+                })),
                 handler: ToolKind::Workflow {
                     source: DEPLOY_WORKFLOW.to_owned(),
                     typescript: false,
@@ -76,22 +72,33 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
             ToolConfig {
                 name: "bad_elicit".to_owned(),
                 description: Some("Invalid elicit array workflow".to_owned()),
-                input_schema: json!({ "type": "object", "properties": {} }),
+                input_schema: Some(json!({ "type": "object", "properties": {} })),
                 handler: ToolKind::Workflow {
                     source: BAD_ELICIT_WORKFLOW.to_owned(),
                     typescript: false,
                 },
             },
         ],
-        capabilities: vec![CapabilityConfig {
-            name: "projects.list".to_owned(),
-            input_schema: None,
-            workflow_callable: true,
-        }],
+        capabilities: vec![
+            CapabilityConfig {
+                name: "host.echo".to_owned(),
+                input_schema: Some(json!({
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } },
+                    "required": ["msg"],
+                })),
+                workflow_callable: true,
+            },
+            CapabilityConfig {
+                name: "projects.list".to_owned(),
+                input_schema: None,
+                workflow_callable: true,
+            },
+        ],
         events: vec![EventConfig {
             name: "deploy.finished".to_owned(),
             description: Some("Deploy completion event".to_owned()),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            filterable: None,
             payload_schema: json!({
                 "type": "object",
                 "properties": {
@@ -148,7 +155,7 @@ fn spawn_pipe_server(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let step = eng.start_request(caller.clone(), req, now_ms);
-                run_in_memory(&mut eng, step, &store, handle_cap)
+                run_in_memory(&mut eng, step, &*store, handle_cap)
             };
             if response.is_null() {
                 continue;
@@ -271,9 +278,11 @@ async fn real_rmcp_2026_07_28_client_drives_leary_tools_and_tasks()
             },
             "deploy.finished".to_owned(),
             json!({ "project": "beta", "status": "live" }),
+            Some("delivery-1".to_owned()),
+            None,
             now_ms + 500,
         );
-        run_in_memory(&mut eng, step, &store, handle_cap)
+        run_in_memory(&mut eng, step, &*store, handle_cap)
     };
     assert_eq!(woke["resumedTaskIds"], json!([task_id]));
 

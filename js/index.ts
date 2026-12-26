@@ -1,11 +1,20 @@
+import type { EventDefinition, Infer, Schema } from "./guest.js";
 import { WasmBridge } from "./wasm.js";
 
 export { createHttpHandler, type HttpHandlerOptions } from "./http.js";
+export { defineEvents } from "./guest.js";
 export type {
   ElicitResult,
   EmittedEventReceipt,
+  EventDefinition,
   EventOccurrence,
+  Guest,
+  GuestCapability,
+  GuestEvent,
+  Infer,
+  Jsonify,
   LearyGuestContext,
+  Schema,
 } from "./guest.js";
 
 /** Domain error safe to surface to workflow scripts and MCP tool error responses. */
@@ -13,6 +22,23 @@ export class LearyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "LearyError";
+  }
+}
+
+export type EventRejectionCode =
+  | "unknown_event"
+  | "invalid_payload"
+  | "invalid_scope"
+  | "invalid_key";
+
+/** `ingestEvent` refused the event before appending it. */
+export class EventRejectedError extends LearyError {
+  readonly code: EventRejectionCode;
+
+  constructor(code: EventRejectionCode, message: string) {
+    super(message);
+    this.name = "EventRejectedError";
+    this.code = code;
   }
 }
 
@@ -39,6 +65,8 @@ export type WaitCondition =
       kind: "event";
       eventName: string;
       filter?: Record<string, unknown> | null;
+      /** Event-store head when the waiter registered; events at or before it never wake the task. */
+      afterCursor?: string;
     };
 
 export interface TaskRecord {
@@ -58,6 +86,8 @@ export interface TaskRecord {
   snapshotB64?: string;
   claimedUntilMs?: number;
   claimedInput?: unknown;
+  claimedEventCursor?: string;
+  claimToken?: string;
   lastEventId?: string;
   round: number;
   result?: unknown;
@@ -71,9 +101,41 @@ export interface EventRecord {
   data: unknown;
 }
 
+export interface StoredEvent {
+  scope: EventScope;
+  record: EventRecord;
+  cursor: string;
+}
+
+export interface EventAppended {
+  record: EventRecord;
+  cursor: string;
+  duplicate: boolean;
+}
+
 export interface WaiterPage {
   tasks: TaskRecord[];
-  hasMore?: boolean;
+  hasMore: boolean;
+}
+
+export interface EventAppendInput {
+  scope: EventScope;
+  name: string;
+  timestamp: string;
+  createdAtMs: number;
+  data: unknown;
+  idempotencyKey?: string | null;
+}
+
+export interface EventPollQuery {
+  scope: EventScope;
+  name: string;
+  arguments?: unknown;
+  afterCursor?: string | null;
+  maxAgeMs?: number | null;
+  nowMs: number;
+  limit: number;
+  maxBytes: number;
 }
 
 export interface EventPollResult {
@@ -84,35 +146,34 @@ export interface EventPollResult {
   invalidCursor?: boolean;
 }
 
+type Awaitable<T> = T | Promise<T>;
+
+/**
+ * Host persistence port; each method must be atomic with respect to concurrent callers and every
+ * write (`taskPutIfVersion`, `eventAppend`) must settle so abort compensation can verify ownership.
+ * Custom implementations should round-trip all optional `TaskRecord` fields (including
+ * `claimToken` and `claimedEventCursor`) so abort verification and crash recovery stay exact.
+ */
 export interface LearyStore {
-  taskGet(taskId: string): Promise<TaskRecord | null> | TaskRecord | null;
-  taskPutIfVersion(expectedVersion: number, task: TaskRecord): Promise<boolean> | boolean;
+  taskGet(taskId: string): Awaitable<TaskRecord | null>;
+  /** Writes `task` only if the stored version equals `expectedVersion` (0 = must not exist). */
+  taskPutIfVersion(expectedVersion: number, task: TaskRecord): Awaitable<boolean>;
+  /**
+   * Working tasks waiting on `eventName` in `scope`, ordered by task id after `afterTaskId`.
+   * When `eventCursor` is given, skip waiters whose `wait.afterCursor` is at or past it.
+   */
   taskFindWaiters(
     eventName: string,
     scope: EventScope,
     limit: number,
-    afterTaskId?: string | null,
-  ): Promise<WaiterPage | TaskRecord[]> | WaiterPage | TaskRecord[];
-  eventAppend(input: {
-    scope: EventScope;
-    name: string;
-    timestamp: string;
-    createdAtMs: number;
-    data: unknown;
-    idempotencyKey?: string | null;
-  }):
-    | Promise<{ eventId: string; cursor: string; timestamp?: string }>
-    | { eventId: string; cursor: string; timestamp?: string };
-  eventPoll(input: {
-    scope: EventScope;
-    name: string;
-    arguments?: unknown;
-    afterCursor?: string | null;
-    maxAgeMs?: number | null;
-    nowMs: number;
-    limit: number;
-    maxBytes: number;
-  }): Promise<EventPollResult> | EventPollResult;
+    afterTaskId: string | null,
+    eventCursor?: string | null,
+  ): Awaitable<WaiterPage>;
+  /** With an idempotency key the first append wins; later calls return it with `duplicate: true`. */
+  eventAppend(input: EventAppendInput): Awaitable<EventAppended>;
+  eventPoll(query: EventPollQuery): Awaitable<EventPollResult>;
+  /** Returns `null` unless the event exists in exactly `scope`. */
+  eventGet(scope: EventScope, eventId: string): Awaitable<StoredEvent | null>;
 }
 
 export interface VmLimits {
@@ -129,46 +190,101 @@ export interface CapabilityCallContext {
   signal?: AbortSignal;
 }
 
-export type CapabilityHandler = (args: unknown, ctx: CapabilityCallContext) => unknown;
-
+/** A host capability; build one with `capability(...)` so handler args are inferred from `input`. */
 export interface CapabilityDefinition {
-  name: string;
-  inputSchema?: Record<string, unknown>;
-  workflowCallable?: boolean;
-  handler: CapabilityHandler;
+  readonly input?: Schema;
+  readonly workflowCallable?: boolean;
+  readonly handler: (args: never, ctx: CapabilityCallContext) => unknown;
 }
 
-export type ToolConfig =
-  | {
-      name: string;
-      description?: string;
-      inputSchema?: Record<string, unknown>;
-      kind: "direct";
-      capability: string;
-    }
-  | {
-      name: string;
-      description?: string;
-      inputSchema?: Record<string, unknown>;
-      kind: "workflow";
-      source: string;
-      typescript?: boolean;
-    };
+/** A direct tool runs its capability on the host and inherits the capability's input schema. */
+export interface DirectToolDefinition<CapabilityName extends string = string> {
+  readonly description?: string;
+  readonly capability: CapabilityName;
+}
 
-export interface EventConfig {
-  name: string;
+export interface WorkflowToolDefinition {
+  readonly kind: "workflow";
+  readonly description?: string;
+  readonly inputSchema: Schema;
+  readonly source: string;
+}
+
+export function capability<const S extends Schema, R, const W extends boolean = true>(definition: {
+  input: S;
+  workflowCallable?: W;
+  handler: (args: Infer<S>, ctx: CapabilityCallContext) => R;
+}): {
+  readonly input: S;
+  readonly workflowCallable: W;
+  readonly handler: (args: Infer<S>, ctx: CapabilityCallContext) => R;
+} {
+  return {
+    input: definition.input,
+    workflowCallable: (definition.workflowCallable ?? true) as W,
+    handler: definition.handler,
+  };
+}
+
+/**
+ * Declares a workflow tool from either an inline `run` function (serialized with `run.toString()`,
+ * so it must not capture outer variables) or a standalone `.workflow.ts` module `source`.
+ */
+export function workflow<const S extends Schema, G = unknown>(definition: {
   description?: string;
-  inputSchema?: Record<string, unknown>;
-  payloadSchema?: Record<string, unknown>;
+  input: S;
+  run: (input: Infer<S>, leary: G) => Promise<unknown>;
+}): WorkflowToolDefinition;
+export function workflow<const S extends Schema>(definition: {
+  description?: string;
+  input: S;
+  source: string;
+}): WorkflowToolDefinition;
+export function workflow(definition: {
+  description?: string;
+  input: Schema;
+  run?: (input: never, leary: never) => Promise<unknown>;
+  source?: string;
+}): WorkflowToolDefinition {
+  const source =
+    definition.source ??
+    (definition.run !== undefined ? normalizeWorkflowRun(definition.run.toString()) : undefined);
+  if (source === undefined) {
+    throw new TypeError("workflow requires `run` or `source`");
+  }
+  return {
+    kind: "workflow",
+    ...(definition.description !== undefined ? { description: definition.description } : {}),
+    inputSchema: definition.input,
+    source,
+  };
 }
 
-export interface LearyOptions {
+function normalizeWorkflowRun(source: string): string {
+  const trimmed = source.trimStart();
+  if (
+    trimmed.startsWith("async") &&
+    !/^async\s+(?:function\b|\()/.test(trimmed) &&
+    !/^async\s+[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
+  ) {
+    const match = /^async\s+[A-Za-z_$][\w$]*\s*\(/.exec(trimmed);
+    if (match !== null) {
+      return `async function (${trimmed.slice(match[0].length)}`;
+    }
+  }
+  return source;
+}
+
+export interface LearyOptions<
+  C extends Record<string, CapabilityDefinition> = Record<string, CapabilityDefinition>,
+  E extends Record<string, EventDefinition> = Record<string, EventDefinition>,
+> {
   name: string;
   version: string;
   instructions?: string;
-  tools?: ToolConfig[];
-  capabilities?: CapabilityDefinition[];
-  events?: EventConfig[];
+  capabilities?: C;
+  events?: E;
+  tools?: Record<string, DirectToolDefinition<keyof C & string> | WorkflowToolDefinition>;
   limits?: VmLimits;
   taskTtlMs?: number | null;
   pollIntervalMs?: number;
@@ -181,41 +297,70 @@ export interface LearyOptions {
   store?: LearyStore;
   wasm?: BufferSource | WebAssembly.Module;
   now?: () => number;
+  /**
+   * Receives continuation tokens for events emitted by workflows (pass each to `continueWake`).
+   * When omitted, those wakeups drain inline before `handleRequest` returns. Either way delivery
+   * is best-effort across a crash between the emitter's task persist and the drain.
+   */
+  onWakeContinuation?: (token: string) => void | Promise<void>;
+  /**
+   * Invoked if dispatching or draining an emitted workflow wake fails after the emitter has
+   * already committed. Keeps the emitter's reply intact and hands back the failing token so the
+   * host can log or enqueue it for retry.
+   */
+  onWakeError?: (error: unknown, token: string) => void | Promise<void>;
 }
 
 export interface CallOptions {
+  /**
+   * Cancels this request's own in-flight work. Inline wakes for events already emitted by this
+   * request drain without inheriting `signal` so one caller's disconnect cannot fail another
+   * caller's task; use `onWakeContinuation` to offload wakes under a hard request deadline.
+   */
   signal?: AbortSignal;
 }
 
-export interface IngestEventResult {
-  ok: boolean;
-  eventId?: string;
-  cursor?: string;
-  resumedTaskIds?: string[];
-  failedTaskIds?: string[];
-  hasMore?: boolean;
-  nextAfterTaskId?: string | null;
-  error?: string;
+export interface WakeOptions extends CallOptions {
+  /** Upper bound on waiters resumed or failed by this call (default: all). */
+  maxWake?: number;
 }
 
-export interface LearyInstance {
+export interface IngestEventOptions extends WakeOptions {
+  /** Deduplicates retried deliveries per (scope, event name); 1..=255 UTF-8 bytes. */
+  idempotencyKey?: string;
+}
+
+export interface WakeResult {
+  resumed: string[];
+  failed: string[];
+  /** Continuation token when `maxWake` stopped the fan-out early; pass it to `continueWake`. */
+  pending: string | null;
+}
+
+export interface IngestEventResult extends WakeResult {
+  event: EventRecord;
+  cursor: string;
+  duplicate: boolean;
+}
+
+type EventData<E, K extends keyof E> = E[K] extends { readonly payload: infer S }
+  ? Infer<S>
+  : Record<string, unknown>;
+
+export interface LearyInstance<E = Record<string, EventDefinition>> {
   handleRequest(
     caller: Caller,
     request: unknown,
     options?: CallOptions,
   ): Promise<Record<string, unknown> | null>;
-  ingestEvent(
+  /** Appends a host event and wakes matching waiters; throws `EventRejectedError` on rejection. */
+  ingestEvent<K extends keyof E & string>(
     scope: EventScope,
-    name: string,
-    data: Record<string, unknown>,
-    options?: CallOptions,
+    name: K,
+    data: EventData<E, K>,
+    options?: IngestEventOptions,
   ): Promise<IngestEventResult>;
-  wakeEvent(
-    scope: EventScope,
-    event: EventRecord,
-    cursor: string,
-    options?: CallOptions & { afterTaskId?: string | null },
-  ): Promise<IngestEventResult>;
+  continueWake(token: string, options?: WakeOptions): Promise<WakeResult>;
   activeSteps(): number;
 }
 
@@ -226,29 +371,13 @@ type Effect =
       kind: "task_find_waiters";
       eventName: string;
       scope: EventScope;
+      limit: number;
       afterTaskId?: string | null;
-      limit: number;
+      eventCursor?: string | null;
     }
-  | {
-      kind: "event_append";
-      scope: EventScope;
-      name: string;
-      timestamp: string;
-      createdAtMs: number;
-      data: unknown;
-      idempotencyKey?: string | null;
-    }
-  | {
-      kind: "event_poll";
-      scope: EventScope;
-      name: string;
-      arguments?: unknown;
-      afterCursor?: string | null;
-      maxAgeMs?: number | null;
-      nowMs: number;
-      limit: number;
-      maxBytes: number;
-    }
+  | ({ kind: "event_append" } & EventAppendInput)
+  | ({ kind: "event_poll" } & EventPollQuery)
+  | { kind: "event_get"; scope: EventScope; eventId: string }
   | {
       kind: "call_capability";
       capability: string;
@@ -259,11 +388,30 @@ type Effect =
 
 type StepOutput =
   | { status: "need_effect"; stepId: number; effect: Effect }
-  | { status: "done"; response: Record<string, unknown> | null };
+  | { status: "done"; response: Record<string, unknown> | null; wakes?: string[] };
 
 type WasmReply =
   | { ok: true; output?: StepOutput; count?: number; maxHostStepTurns?: number }
-  | { ok: false; error: string };
+  | { ok: false; error: string; abortStepId?: number; wakes?: string[] };
+
+type WakePage =
+  | {
+      ok: true;
+      resumedTaskIds: string[];
+      failedTaskIds: string[];
+      continuation: string | null;
+      event?: EventRecord;
+      cursor?: string;
+      duplicate?: boolean;
+    }
+  | { ok: false; code?: string; error: string };
+
+const REJECTION_CODES: ReadonlySet<string> = new Set([
+  "unknown_event",
+  "invalid_payload",
+  "invalid_scope",
+  "invalid_key",
+]);
 
 const utf8Encoder = new TextEncoder();
 
@@ -275,10 +423,7 @@ export class InMemoryStore implements LearyStore {
     scope: EventScope;
     record: EventRecord;
   }> = [];
-  private readonly emittedByKey = new Map<
-    string,
-    { eventId: string; cursor: string; timestamp: string }
-  >();
+  private readonly seqByKey = new Map<string, number>();
   private nextSeq = 0;
 
   taskGet(taskId: string): TaskRecord | null {
@@ -288,12 +433,9 @@ export class InMemoryStore implements LearyStore {
 
   taskPutIfVersion(expectedVersion: number, task: TaskRecord): boolean {
     const existing = this.tasks.get(task.taskId);
-    if (existing === undefined) {
-      if (expectedVersion !== 0) return false;
-      this.tasks.set(task.taskId, structuredClone(task));
-      return true;
+    if (existing === undefined ? expectedVersion !== 0 : existing.version !== expectedVersion) {
+      return false;
     }
-    if (existing.version !== expectedVersion) return false;
     this.tasks.set(task.taskId, structuredClone(task));
     return true;
   }
@@ -302,79 +444,70 @@ export class InMemoryStore implements LearyStore {
     eventName: string,
     scope: EventScope,
     limit: number,
-    afterTaskId?: string | null,
+    afterTaskId: string | null,
+    eventCursor?: string | null,
   ): WaiterPage {
     if (!isValidScope(scope) || limit <= 0) {
       return { tasks: [], hasMore: false };
     }
-    const sortedIds = [...this.tasks.keys()].sort();
     const matched: TaskRecord[] = [];
-    let hasMore = false;
-    for (const taskId of sortedIds) {
-      if (afterTaskId !== undefined && afterTaskId !== null && taskId <= afterTaskId) continue;
+    for (const taskId of [...this.tasks.keys()].sort()) {
+      if (afterTaskId !== null && taskId <= afterTaskId) continue;
       const task = this.tasks.get(taskId);
-      if (!task) continue;
-      if (task.status !== "working") continue;
-      if (task.wait?.kind !== "event" || task.wait.eventName !== eventName) continue;
-      if (!scopeMatchesCaller(scope, task.caller)) continue;
+      if (task?.status !== "working" || task.wait?.kind !== "event") continue;
+      if (task.wait.eventName !== eventName || !scopeMatchesCaller(scope, task.caller)) continue;
+      if (!acceptsEventCursor(task.wait.afterCursor, eventCursor)) continue;
       if (matched.length >= limit) {
-        hasMore = true;
-        break;
+        return { tasks: matched, hasMore: true };
       }
       matched.push(structuredClone(task));
     }
-    return { tasks: matched, hasMore };
+    return { tasks: matched, hasMore: false };
   }
 
-  eventAppend(input: {
-    scope: EventScope;
-    name: string;
-    timestamp: string;
-    createdAtMs: number;
-    data: unknown;
-    idempotencyKey?: string | null;
-  }): { eventId: string; cursor: string; timestamp: string } {
-    if (input.idempotencyKey) {
-      const existing = this.emittedByKey.get(input.idempotencyKey);
-      if (existing) {
-        return { ...existing };
-      }
+  eventAppend(input: EventAppendInput): EventAppended {
+    const existingSeq = input.idempotencyKey ? this.seqByKey.get(input.idempotencyKey) : undefined;
+    const existing = existingSeq !== undefined ? this.events[existingSeq - 1] : undefined;
+    if (existing !== undefined) {
+      return {
+        record: structuredClone(existing.record),
+        cursor: String(existing.seq),
+        duplicate: true,
+      };
     }
     this.nextSeq += 1;
     const seq = this.nextSeq;
-    const eventId = `evt_${seq}`;
-    const cursor = String(seq);
-    this.events.push({
-      seq,
-      createdAtMs: input.createdAtMs,
-      scope: { ...input.scope },
-      record: {
-        eventId,
-        name: input.name,
-        timestamp: input.timestamp,
-        data: structuredClone(input.data),
-      },
-    });
+    const record: EventRecord = {
+      eventId: `evt_${seq}`,
+      name: input.name,
+      timestamp: input.timestamp,
+      data: structuredClone(input.data),
+    };
+    this.events.push({ seq, createdAtMs: input.createdAtMs, scope: { ...input.scope }, record });
     if (input.idempotencyKey) {
-      this.emittedByKey.set(input.idempotencyKey, {
-        eventId,
-        cursor,
-        timestamp: input.timestamp,
-      });
+      this.seqByKey.set(input.idempotencyKey, seq);
     }
-    return { eventId, cursor, timestamp: input.timestamp };
+    return { record: structuredClone(record), cursor: String(seq), duplicate: false };
   }
 
-  eventPoll(input: {
-    scope: EventScope;
-    name: string;
-    arguments?: unknown;
-    afterCursor?: string | null;
-    maxAgeMs?: number | null;
-    nowMs: number;
-    limit: number;
-    maxBytes: number;
-  }): EventPollResult {
+  eventGet(scope: EventScope, eventId: string): StoredEvent | null {
+    const seq = /^evt_(\d+)$/.exec(eventId)?.[1];
+    const stored = seq !== undefined ? this.events[Number(seq) - 1] : undefined;
+    if (
+      stored === undefined ||
+      stored.record.eventId !== eventId ||
+      !scopesEqual(stored.scope, scope)
+    ) {
+      return null;
+    }
+    return {
+      scope: { ...stored.scope },
+      record: structuredClone(stored.record),
+      cursor: String(stored.seq),
+    };
+  }
+
+  eventPoll(input: EventPollQuery): EventPollResult {
     if (input.afterCursor === null || input.afterCursor === undefined) {
       return {
         events: [],
@@ -385,24 +518,19 @@ export class InMemoryStore implements LearyStore {
       };
     }
 
+    const invalid = {
+      events: [],
+      cursor: "",
+      truncated: false,
+      hasMore: false,
+      invalidCursor: true,
+    };
     if (!/^\d+$/.test(input.afterCursor)) {
-      return {
-        events: [],
-        cursor: "",
-        truncated: false,
-        hasMore: false,
-        invalidCursor: true,
-      };
+      return invalid;
     }
     const parsedCursor = Number.parseInt(input.afterCursor, 10);
     if (!Number.isSafeInteger(parsedCursor) || parsedCursor > this.nextSeq) {
-      return {
-        events: [],
-        cursor: "",
-        truncated: false,
-        hasMore: false,
-        invalidCursor: true,
-      };
+      return invalid;
     }
     const minTs =
       input.maxAgeMs !== null && input.maxAgeMs !== undefined ? input.nowMs - input.maxAgeMs : null;
@@ -445,44 +573,42 @@ export class InMemoryStore implements LearyStore {
   }
 }
 
-export async function createLeary(options: LearyOptions): Promise<LearyInstance> {
+export async function createLeary<
+  const C extends Record<string, CapabilityDefinition>,
+  const E extends Record<string, EventDefinition>,
+>(options: LearyOptions<C, E>): Promise<LearyInstance<E>> {
   const wasmSource = options.wasm ?? (await loadBundledWasm());
-
-  const capabilities = new Map<string, CapabilityHandler>();
-  for (const cap of options.capabilities ?? []) {
-    if (capabilities.has(cap.name)) {
-      throw new Error(`duplicate capability: ${cap.name}`);
-    }
-    capabilities.set(cap.name, cap.handler);
-  }
+  const capabilities = new Map<string, CapabilityDefinition>(
+    Object.entries(options.capabilities ?? {}),
+  );
 
   const serverConfig = {
     name: options.name,
     version: options.version,
     ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
-    tools: (options.tools ?? []).map((tool) => ({
-      name: tool.name,
+    tools: Object.entries(options.tools ?? {}).map(([name, tool]) => ({
+      name,
       ...(tool.description !== undefined ? { description: tool.description } : {}),
-      ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
-      handler:
-        tool.kind === "direct"
-          ? { kind: "direct", capability: tool.capability }
-          : {
-              kind: "workflow",
-              source: tool.source,
-              typescript: tool.typescript ?? false,
-            },
+      ...("capability" in tool
+        ? {
+            ...("inputSchema" in tool ? { inputSchema: tool.inputSchema } : {}),
+            handler: { kind: "direct", capability: tool.capability },
+          }
+        : {
+            inputSchema: tool.inputSchema,
+            handler: { kind: "workflow", source: tool.source },
+          }),
     })),
-    capabilities: (options.capabilities ?? []).map((cap) => ({
-      name: cap.name,
-      ...(cap.inputSchema !== undefined ? { inputSchema: cap.inputSchema } : {}),
+    capabilities: [...capabilities].map(([name, cap]) => ({
+      name,
+      ...(cap.input !== undefined ? { inputSchema: cap.input } : {}),
       ...(cap.workflowCallable !== undefined ? { workflowCallable: cap.workflowCallable } : {}),
     })),
-    events: (options.events ?? []).map((ev) => ({
-      name: ev.name,
+    events: Object.entries(options.events ?? {}).map(([name, ev]) => ({
+      name,
       ...(ev.description !== undefined ? { description: ev.description } : {}),
-      ...(ev.inputSchema !== undefined ? { inputSchema: ev.inputSchema } : {}),
-      ...(ev.payloadSchema !== undefined ? { payloadSchema: ev.payloadSchema } : {}),
+      ...(ev.payload !== undefined ? { payloadSchema: ev.payload } : {}),
+      ...(ev.filterable !== undefined ? { filterable: ev.filterable } : {}),
     })),
     ...(options.limits !== undefined ? { limits: options.limits } : {}),
     ...(options.taskTtlMs !== undefined ? { taskTtlMs: options.taskTtlMs } : {}),
@@ -541,29 +667,50 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
     return bridge;
   }
 
-  async function abortActiveStep(activeBridge: WasmBridge, stepId: number): Promise<void> {
+  async function abortActiveStep(activeBridge: WasmBridge, stepId: number): Promise<string[]> {
     if (activeBridge.isPoisoned()) {
-      return;
+      return [];
     }
+    const collectedWakes: string[] = [];
     let reply = activeBridge.call<WasmReply>({ cmd: "abort_step", stepId, nowMs: now() });
     for (let i = 0; i < 8; i++) {
-      if (!reply.ok || !reply.output || reply.output.status !== "need_effect") {
-        return;
+      if (!reply.ok || !reply.output) {
+        if (!reply.ok) {
+          if (reply.wakes) {
+            collectedWakes.push(...reply.wakes);
+          }
+          if (reply.abortStepId !== undefined && !activeBridge.isPoisoned()) {
+            reply = activeBridge.call<WasmReply>({
+              cmd: "abort_step",
+              stepId: reply.abortStepId,
+              nowMs: now(),
+            });
+            continue;
+          }
+        }
+        return collectedWakes;
+      }
+      if (reply.output.status !== "need_effect") {
+        if (reply.output.wakes) {
+          collectedWakes.push(...reply.output.wakes);
+        }
+        return collectedWakes;
       }
       const compStepId = reply.output.stepId;
       try {
         const compResult = await executeEffect(reply.output.effect, store, capabilities);
         if (activeBridge.isPoisoned()) {
-          return;
+          return collectedWakes;
         }
         reply = activeBridge.call<WasmReply>({
           cmd: "resume_step",
           stepId: compStepId,
           result: compResult,
+          nowMs: now(),
         });
       } catch {
         if (activeBridge.isPoisoned()) {
-          return;
+          return collectedWakes;
         }
         reply = activeBridge.call<WasmReply>({
           cmd: "abort_step",
@@ -572,22 +719,47 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
         });
       }
     }
+    if (!activeBridge.isPoisoned() && reply.ok && reply.output) {
+      if (reply.output.status === "done" && reply.output.wakes) {
+        collectedWakes.push(...reply.output.wakes);
+      } else if (reply.output.status === "need_effect") {
+        activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: reply.output.stepId });
+      }
+    } else if (!reply.ok) {
+      if (reply.wakes) {
+        collectedWakes.push(...reply.wakes);
+      }
+      if (reply.abortStepId !== undefined && !activeBridge.isPoisoned()) {
+        activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: reply.abortStepId });
+      }
+    }
+    return collectedWakes;
   }
 
   async function drive(
     initialCommand: Record<string, unknown>,
     signal?: AbortSignal,
-  ): Promise<Record<string, unknown> | null> {
+    wakeDepth = 0,
+  ): Promise<{ response: Record<string, unknown> | null; wakes: string[] }> {
     if (signal?.aborted) {
       throw abortError(signal);
     }
 
     const activeBridge = await ensureHealthyBridge();
     let activeStepId: number | null = null;
+    const preservedWakes: string[] = [];
 
     try {
       let reply = activeBridge.call<WasmReply>(initialCommand);
       if (!reply.ok || !reply.output) {
+        if (!reply.ok) {
+          if (reply.abortStepId !== undefined) {
+            activeStepId = reply.abortStepId;
+          }
+          if (reply.wakes) {
+            preservedWakes.push(...reply.wakes);
+          }
+        }
         throw new Error(reply.ok ? "missing step output" : reply.error);
       }
 
@@ -604,12 +776,13 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
           throw abortError(signal);
         }
 
-        const result = await raceWithAbort(
-          executeEffect(step.effect, store, capabilities, signal),
-          signal,
-        );
+        const awaitSettlement =
+          step.effect.kind === "event_append" || step.effect.kind === "task_put_if_version";
+        const result = awaitSettlement
+          ? await executeEffect(step.effect, store, capabilities, signal)
+          : await raceWithAbort(executeEffect(step.effect, store, capabilities, signal), signal);
 
-        if (signal?.aborted) {
+        if (step.effect.kind !== "event_append" && signal?.aborted) {
           throw abortError(signal);
         }
 
@@ -617,52 +790,195 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
           cmd: "resume_step",
           stepId: step.stepId,
           result,
+          nowMs: now(),
         });
         if (!reply.ok || !reply.output) {
+          if (!reply.ok) {
+            if (reply.abortStepId !== undefined) {
+              activeStepId = reply.abortStepId;
+            } else if (reply.wakes !== undefined) {
+              activeStepId = null;
+            }
+            if (reply.wakes) {
+              preservedWakes.push(...reply.wakes);
+            }
+          }
           throw new Error(reply.ok ? "missing step output" : reply.error);
         }
         activeStepId = null;
         step = reply.output;
       }
-      return step.response;
+      return { response: step.response, wakes: step.wakes ?? [] };
     } catch (err) {
       if (activeBridge.isPoisoned()) {
         await recoverBridge(activeBridge);
       } else if (activeStepId !== null) {
-        await abortActiveStep(activeBridge, activeStepId);
+        preservedWakes.push(...(await abortActiveStep(activeBridge, activeStepId)));
+      }
+      if (preservedWakes.length > 0) {
+        await dispatchWakes(preservedWakes, wakeDepth);
       }
       throw err;
     }
   }
 
+  async function dispatchWakes(wakes: readonly string[], startDepth = 0): Promise<void> {
+    const queue: Array<{ token: string; depth: number }> = wakes.map((token) => ({
+      token,
+      depth: startDepth,
+    }));
+    while (queue.length > 0) {
+      const item = queue.shift();
+      if (item === undefined) {
+        break;
+      }
+      if (options.onWakeContinuation !== undefined) {
+        try {
+          await options.onWakeContinuation(item.token);
+        } catch (err) {
+          await reportWakeError(options.onWakeError, err, item.token);
+        }
+        continue;
+      }
+      if (item.depth >= MAX_INLINE_WAKE_DEPTH) {
+        await reportWakeError(
+          options.onWakeError,
+          new Error("inline wake depth limit exceeded"),
+          item.token,
+        );
+        continue;
+      }
+      try {
+        const { page, wakes: childWakes } = await runWakePage(
+          { cmd: "start_continue_wake", token: item.token },
+          Number.POSITIVE_INFINITY,
+          undefined,
+          item.depth + 1,
+        );
+        if (page.continuation !== null) {
+          queue.unshift({ token: page.continuation, depth: item.depth });
+        }
+        for (const child of childWakes) {
+          queue.push({ token: child, depth: item.depth + 1 });
+        }
+      } catch (err) {
+        await reportWakeError(options.onWakeError, err, item.token);
+      }
+    }
+  }
+
+  async function runWakePage(
+    command: Record<string, unknown>,
+    budget: number,
+    signal?: AbortSignal,
+    wakeDepth = 0,
+  ): Promise<{ page: Extract<WakePage, { ok: true }>; wakes: string[] }> {
+    const { response, wakes } = await drive(
+      { ...command, ...(Number.isFinite(budget) ? { maxWake: budget } : {}), nowMs: now() },
+      signal,
+      wakeDepth,
+    );
+    const page = response as WakePage | null;
+    if (page === null || !page.ok) {
+      const code = page?.code ?? "internal";
+      const message = page?.error ?? "missing wake response";
+      if (REJECTION_CODES.has(code)) {
+        throw new EventRejectedError(code as EventRejectionCode, message);
+      }
+      throw code === "invalid_token" || code === "event_not_found"
+        ? new LearyError(message)
+        : new Error(`leary wake failed: ${message}`);
+    }
+    return { page, wakes };
+  }
+
+  async function drainWake(
+    seed: WakeResult,
+    maxWake: number,
+    signal: AbortSignal | undefined,
+    initialWakes: readonly string[],
+  ): Promise<WakeResult> {
+    const result = { resumed: [...seed.resumed], failed: [...seed.failed], pending: seed.pending };
+    const pendingWakes = [...initialWakes];
+    let budget = maxWake - result.resumed.length - result.failed.length;
+    try {
+      while (result.pending !== null && budget > 0) {
+        const { page, wakes } = await runWakePage(
+          { cmd: "start_continue_wake", token: result.pending },
+          budget,
+          signal,
+        );
+        pendingWakes.push(...wakes);
+        result.resumed.push(...page.resumedTaskIds);
+        result.failed.push(...page.failedTaskIds);
+        budget -= page.resumedTaskIds.length + page.failedTaskIds.length;
+        result.pending = page.continuation;
+      }
+    } finally {
+      if (pendingWakes.length > 0) {
+        await dispatchWakes(pendingWakes, 0);
+      }
+    }
+    return result;
+  }
+
   return {
-    handleRequest(caller, request, callOptions) {
-      return drive({ cmd: "start_request", caller, request, nowMs: now() }, callOptions?.signal);
-    },
-
-    async ingestEvent(scope, name, data, callOptions) {
-      const response = await drive(
-        { cmd: "start_ingest_event", scope, name, data, nowMs: now() },
+    async handleRequest(caller, request, callOptions) {
+      const { response, wakes } = await drive(
+        { cmd: "start_request", caller, request, nowMs: now() },
         callOptions?.signal,
       );
-      return response as unknown as IngestEventResult;
+      await dispatchWakes(wakes);
+      return response;
     },
 
-    async wakeEvent(scope, event, cursor, callOptions) {
-      const response = await drive(
+    async ingestEvent(scope, name, data, ingestOptions) {
+      const maxWake = checkMaxWake(ingestOptions?.maxWake);
+      const signal = ingestOptions?.signal;
+      const { page: first, wakes } = await runWakePage(
         {
-          cmd: "start_wake_event",
+          cmd: "start_ingest_event",
           scope,
-          event,
-          cursor,
-          ...(callOptions?.afterTaskId !== undefined
-            ? { afterTaskId: callOptions.afterTaskId }
+          name,
+          data,
+          ...(ingestOptions?.idempotencyKey !== undefined
+            ? { idempotencyKey: ingestOptions.idempotencyKey }
             : {}),
-          nowMs: now(),
         },
-        callOptions?.signal,
+        maxWake,
+        signal,
       );
-      return response as unknown as IngestEventResult;
+      if (first.event === undefined || first.cursor === undefined) {
+        throw new Error("leary ingest response missing event");
+      }
+      const seed = {
+        resumed: first.resumedTaskIds,
+        failed: first.failedTaskIds,
+        pending: first.continuation,
+      };
+      const drained = await drainWake(seed, maxWake, signal, wakes);
+      return {
+        event: first.event,
+        cursor: first.cursor,
+        duplicate: first.duplicate === true,
+        ...drained,
+      };
+    },
+
+    async continueWake(token, wakeOptions) {
+      const maxWake = checkMaxWake(wakeOptions?.maxWake);
+      const signal = wakeOptions?.signal;
+      const { page: first, wakes } = await runWakePage(
+        { cmd: "start_continue_wake", token },
+        maxWake,
+        signal,
+      );
+      const seed = {
+        resumed: first.resumedTaskIds,
+        failed: first.failedTaskIds,
+        pending: first.continuation,
+      };
+      return drainWake(seed, maxWake, signal, wakes);
     },
 
     activeSteps() {
@@ -676,6 +992,35 @@ export async function createLeary(options: LearyOptions): Promise<LearyInstance>
       return reply.count;
     },
   };
+}
+
+const MAX_INLINE_WAKE_DEPTH = 4;
+
+async function reportWakeError(
+  handler: ((error: unknown, token: string) => void | Promise<void>) | undefined,
+  error: unknown,
+  token: string,
+): Promise<void> {
+  if (handler === undefined) {
+    return;
+  }
+  try {
+    await handler(error, token);
+  } catch {
+    // Keep committed emitter replies intact even if the host's error reporter throws.
+  }
+}
+
+const MAX_WASM_WAKE = 0xffff_ffff;
+
+function checkMaxWake(maxWake: number | undefined): number {
+  if (maxWake === undefined || maxWake === Number.POSITIVE_INFINITY) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (!Number.isSafeInteger(maxWake) || maxWake < 0) {
+    throw new TypeError("maxWake must be a non-negative integer or Infinity");
+  }
+  return Math.min(maxWake, MAX_WASM_WAKE);
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -710,44 +1055,32 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
 async function executeEffect(
   effect: Effect,
   store: LearyStore,
-  capabilities: Map<string, CapabilityHandler>,
+  capabilities: Map<string, CapabilityDefinition>,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   switch (effect.kind) {
-    case "task_get": {
-      const task = await store.taskGet(effect.taskId);
-      return { kind: "task", task };
-    }
-    case "task_put_if_version": {
-      const ok = await store.taskPutIfVersion(effect.expectedVersion, effect.task);
-      return { kind: "cas", ok };
-    }
+    case "task_get":
+      return { kind: "task", task: await store.taskGet(effect.taskId) };
+    case "task_put_if_version":
+      return { kind: "cas", ok: await store.taskPutIfVersion(effect.expectedVersion, effect.task) };
     case "task_find_waiters": {
-      const found = await store.taskFindWaiters(
+      const page = await store.taskFindWaiters(
         effect.eventName,
         effect.scope,
         effect.limit,
         effect.afterTaskId ?? null,
+        effect.eventCursor ?? null,
       );
-      if (Array.isArray(found)) {
-        return { kind: "tasks", tasks: found, hasMore: false };
-      }
-      return { kind: "tasks", tasks: found.tasks, hasMore: found.hasMore ?? false };
+      return { kind: "tasks", tasks: page.tasks, hasMore: page.hasMore };
     }
     case "event_append": {
-      const { eventId, cursor, timestamp } = await store.eventAppend({
-        scope: effect.scope,
-        name: effect.name,
-        timestamp: effect.timestamp,
-        createdAtMs: effect.createdAtMs,
-        data: effect.data,
-        ...(effect.idempotencyKey !== undefined ? { idempotencyKey: effect.idempotencyKey } : {}),
-      });
+      const { kind: _kind, ...input } = effect;
+      const appended = await store.eventAppend(input);
       return {
         kind: "event_appended",
-        eventId,
-        cursor,
-        ...(timestamp !== undefined ? { timestamp } : {}),
+        record: appended.record,
+        cursor: appended.cursor,
+        duplicate: appended.duplicate,
       };
     }
     case "event_poll": {
@@ -770,8 +1103,10 @@ async function executeEffect(
         invalidCursor: polled.invalidCursor ?? false,
       };
     }
+    case "event_get":
+      return { kind: "event", event: await store.eventGet(effect.scope, effect.eventId) };
     case "call_capability": {
-      const handler = capabilities.get(effect.capability);
+      const handler = capabilities.get(effect.capability)?.handler;
       if (!handler) {
         return {
           kind: "capability",
@@ -785,7 +1120,7 @@ async function executeEffect(
           idempotencyKey: effect.idempotencyKey,
           ...(signal !== undefined ? { signal } : {}),
         };
-        const value = await handler(effect.args, ctx);
+        const value = await handler(effect.args as never, ctx);
         return { kind: "capability", ok: true, value: value === undefined ? null : value };
       } catch (err) {
         const msg = err instanceof LearyError ? err.message : "capability failed";
@@ -815,6 +1150,19 @@ function scopeMatchesCaller(scope: EventScope, caller: Caller): boolean {
   return isValidScope(scope) && scopesEqual(scope, callerEventScope(caller));
 }
 
+function acceptsEventCursor(
+  afterCursor: string | undefined,
+  eventCursor: string | null | undefined,
+): boolean {
+  if (afterCursor === undefined || eventCursor === null || eventCursor === undefined) {
+    return true;
+  }
+  if (!/^\d+$/.test(afterCursor) || !/^\d+$/.test(eventCursor)) {
+    return true;
+  }
+  return BigInt(eventCursor) > BigInt(afterCursor);
+}
+
 function scopesEqual(a: EventScope, b: EventScope): boolean {
   return (
     (a.tenant ?? undefined) === (b.tenant ?? undefined) &&
@@ -824,19 +1172,23 @@ function scopesEqual(a: EventScope, b: EventScope): boolean {
 
 export function matchesFilter(filter: unknown, data: unknown): boolean {
   if (filter === null || filter === undefined) return true;
+  return matchesValue(filter, data);
+}
+
+function matchesValue(filter: unknown, data: unknown): boolean {
   if (Array.isArray(filter)) {
     if (!Array.isArray(data) || filter.length !== data.length) return false;
     for (let i = 0; i < filter.length; i++) {
-      if (!matchesFilter(filter[i], data[i])) return false;
+      if (!matchesValue(filter[i], data[i])) return false;
     }
     return true;
   }
-  if (typeof filter === "object") {
+  if (typeof filter === "object" && filter !== null) {
     if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
     const fObj = filter as Record<string, unknown>;
     const dObj = data as Record<string, unknown>;
     for (const [key, value] of Object.entries(fObj)) {
-      if (!Object.prototype.hasOwnProperty.call(dObj, key) || !matchesFilter(value, dObj[key])) {
+      if (!Object.prototype.hasOwnProperty.call(dObj, key) || !matchesValue(value, dObj[key])) {
         return false;
       }
     }

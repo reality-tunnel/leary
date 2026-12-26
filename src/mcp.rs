@@ -285,26 +285,51 @@ pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> V
     })
 }
 
+pub(crate) fn build_validator(
+    schema: &Value,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    const MAX_REGEX_BYTES: usize = 64 * 1024;
+    jsonschema::options()
+        .with_pattern_options(
+            jsonschema::PatternOptions::regex()
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES),
+        )
+        .build(schema)
+}
+
 pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
+    const ALLOWED_ROOT_KEYS: &[&str] = &[
+        "$schema",
+        "type",
+        "title",
+        "description",
+        "properties",
+        "required",
+        "additionalProperties",
+    ];
+    const ALLOWED_SCHEMAS: &[&str] = &[
+        "https://json-schema.org/draft/2020-12/schema",
+        "https://json-schema.org/draft/2019-09/schema",
+        "http://json-schema.org/draft-07/schema#",
+        "http://json-schema.org/draft-07/schema",
+        "https://json-schema.org/draft-07/schema#",
+        "https://json-schema.org/draft-07/schema",
+    ];
+    const MAX_ELICIT_PROPERTIES: usize = 64;
     let Some(obj) = schema.as_object() else {
         return false;
     };
     if obj.get("type").and_then(Value::as_str) != Some("object") {
         return false;
     }
-    for forbidden in [
-        "$ref",
-        "$defs",
-        "definitions",
-        "patternProperties",
-        "oneOf",
-        "anyOf",
-        "allOf",
-        "not",
-    ] {
-        if obj.contains_key(forbidden) {
-            return false;
-        }
+    if obj.keys().any(|k| !ALLOWED_ROOT_KEYS.contains(&k.as_str())) {
+        return false;
+    }
+    if let Some(meta) = obj.get("$schema")
+        && !meta.as_str().is_some_and(|s| ALLOWED_SCHEMAS.contains(&s))
+    {
+        return false;
     }
     if let Some(ap) = obj.get("additionalProperties")
         && !ap.is_boolean()
@@ -314,28 +339,74 @@ pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
     let Some(props) = obj.get("properties").and_then(Value::as_object) else {
         return false;
     };
+    if props.len() > MAX_ELICIT_PROPERTIES {
+        return false;
+    }
     for prop in props.values() {
         if !validate_elicit_property(prop) {
             return false;
         }
     }
-    jsonschema::validator_for(schema).is_ok()
+    build_validator(schema).is_ok()
 }
 
 fn validate_elicit_property(prop: &Value) -> bool {
+    const STRING_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "default",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "enum",
+        "oneOf",
+    ];
+    const NUMBER_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ];
+    const BOOLEAN_KEYS: &[&str] = &["type", "title", "description", "default"];
+    const ARRAY_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "default",
+        "items",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+    ];
+    const ITEM_KEYS: &[&str] = &["type", "enum", "anyOf", "title", "description"];
+
     let Some(prop_obj) = prop.as_object() else {
         return false;
     };
-    for forbidden in ["$ref", "properties", "anyOf", "allOf", "not"] {
-        if prop_obj.contains_key(forbidden) {
-            return false;
-        }
-    }
     let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
         return false;
     };
     match ty {
         "string" => {
+            if prop_obj.keys().any(|k| !STRING_KEYS.contains(&k.as_str())) {
+                return false;
+            }
+            if prop_obj.get("default").is_some_and(|v| !v.is_string()) {
+                return false;
+            }
+            if prop_obj
+                .get("pattern")
+                .is_some_and(|v| v.as_str().is_none_or(|p| p.len() > 1_024))
+            {
+                return false;
+            }
             if let Some(one_of) = prop_obj.get("oneOf") {
                 if prop_obj.contains_key("enum") {
                     return false;
@@ -347,18 +418,39 @@ fn validate_elicit_property(prop: &Value) -> bool {
             }
             true
         }
-        "number" | "integer" | "boolean" => !prop_obj.contains_key("oneOf"),
+        "number" => {
+            prop_obj.keys().all(|k| NUMBER_KEYS.contains(&k.as_str()))
+                && prop_obj.get("default").is_none_or(Value::is_number)
+        }
+        "integer" => {
+            prop_obj.keys().all(|k| NUMBER_KEYS.contains(&k.as_str()))
+                && prop_obj
+                    .get("default")
+                    .is_none_or(|v| v.is_i64() || v.is_u64())
+        }
+        "boolean" => {
+            prop_obj.keys().all(|k| BOOLEAN_KEYS.contains(&k.as_str()))
+                && prop_obj.get("default").is_none_or(Value::is_boolean)
+        }
         "array" => {
-            if prop_obj.contains_key("oneOf") {
+            if prop_obj.keys().any(|k| !ARRAY_KEYS.contains(&k.as_str())) {
+                return false;
+            }
+            if prop_obj
+                .get("default")
+                .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+            {
                 return false;
             }
             let Some(items) = prop_obj.get("items").and_then(Value::as_object) else {
                 return false;
             };
-            if items.contains_key("$ref")
-                || items.contains_key("properties")
-                || items.contains_key("allOf")
-                || items.contains_key("not")
+            if items.keys().any(|k| !ITEM_KEYS.contains(&k.as_str())) {
+                return false;
+            }
+            if items
+                .get("type")
+                .is_some_and(|t| t.as_str() != Some("string"))
             {
                 return false;
             }

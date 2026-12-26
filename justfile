@@ -7,10 +7,13 @@ fmt-check:
     cargo fmt --all -- --check
     npm run fmt:check
 
-lint:
+lint: oxc-dedupe
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo clippy -p leary-wasm --target wasm32-wasip1 --locked -- -D warnings
     npm run lint
+
+oxc-dedupe:
+    @out=$(cargo tree -d -e normal --workspace --target all --locked) && if printf '%s\n' "$out" | grep -E '^oxc_'; then echo "duplicate oxc_* crates: pin leary's oxc deps to psychoscript's exact version" >&2; exit 1; fi
 
 wasm-build:
     cargo build -p leary-wasm --target wasm32-wasip1 --release --locked

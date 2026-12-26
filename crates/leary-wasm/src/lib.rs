@@ -4,7 +4,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use leary::{Caller, EffectResult, Engine, EventRecord, EventScope, ServerConfig, StepOutput};
+use leary::{Caller, EffectResult, Engine, EventScope, ServerConfig, StepOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,15 +31,17 @@ enum Command {
         scope: EventScope,
         name: String,
         data: Value,
+        #[serde(rename = "idempotencyKey", default)]
+        idempotency_key: Option<String>,
+        #[serde(rename = "maxWake", default)]
+        max_wake: Option<usize>,
         #[serde(rename = "nowMs")]
         now_ms: u64,
     },
-    StartWakeEvent {
-        scope: EventScope,
-        event: EventRecord,
-        cursor: String,
-        #[serde(rename = "afterTaskId", default)]
-        after_task_id: Option<String>,
+    StartContinueWake {
+        token: String,
+        #[serde(rename = "maxWake", default)]
+        max_wake: Option<usize>,
         #[serde(rename = "nowMs")]
         now_ms: u64,
     },
@@ -47,6 +49,8 @@ enum Command {
         #[serde(rename = "stepId")]
         step_id: u64,
         result: EffectResult,
+        #[serde(rename = "nowMs", default)]
+        now_ms: Option<u64>,
     },
     AbortStep {
         #[serde(rename = "stepId")]
@@ -64,7 +68,7 @@ enum Command {
 #[expect(unsafe_code, reason = "Wasm ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn leary_abi_version() -> u32 {
-    1
+    2
 }
 
 #[expect(unsafe_code, reason = "Wasm linear memory allocator")]
@@ -111,39 +115,50 @@ pub extern "C" fn leary_dealloc(ptr: u32, len: u32) {
     unsafe { dealloc(ptr as usize as *mut u8, layout) };
 }
 
+struct DispatchReply {
+    value: Value,
+    parked_step_id: Option<u64>,
+    done_wakes: Vec<String>,
+}
+
+impl DispatchReply {
+    fn plain(value: Value) -> Self {
+        Self {
+            value,
+            parked_step_id: None,
+            done_wakes: Vec::new(),
+        }
+    }
+}
+
 #[expect(unsafe_code, reason = "Wasm ABI JSON command bridge")]
 #[unsafe(no_mangle)]
 pub extern "C" fn leary_call(ptr: u32, len: u32) -> u64 {
     let size = len as usize;
     let owned = ALLOCS.with(|map| map.borrow().get(&ptr).copied() == Some(size));
-    let (response, parked_step_id) = if !owned || size == 0 || size > MAX_ABI_BYTES {
-        (
-            json!({ "ok": false, "error": "invalid ABI input buffer" }),
-            None,
-        )
+    let reply = if !owned || size == 0 || size > MAX_ABI_BYTES {
+        DispatchReply::plain(json!({ "ok": false, "error": "invalid ABI input buffer" }))
     } else {
         let bytes = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, size) };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch_bytes(bytes))) {
             Ok(res) => res,
-            Err(_) => (json!({ "ok": false, "error": "internal wasm panic" }), None),
+            Err(_) => DispatchReply::plain(json!({ "ok": false, "error": "internal wasm panic" })),
         }
     };
-    write_response(&response, parked_step_id)
+    write_response(reply)
 }
 
-fn dispatch_bytes(bytes: &[u8]) -> (Value, Option<u64>) {
+fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
     if bytes.len() > MAX_ABI_BYTES {
-        return (
+        return DispatchReply::plain(
             json!({ "ok": false, "error": "ABI payload exceeds size limit" }),
-            None,
         );
     }
     let cmd: Command = match serde_json::from_slice(bytes) {
         Ok(cmd) => cmd,
         Err(err) => {
-            return (
+            return DispatchReply::plain(
                 json!({ "ok": false, "error": format!("invalid command JSON: {err}") }),
-                None,
             );
         }
     };
@@ -153,9 +168,9 @@ fn dispatch_bytes(bytes: &[u8]) -> (Value, Option<u64>) {
             Ok(engine) => {
                 let max_turns = engine.max_host_step_turns();
                 ENGINE.with(|slot| *slot.borrow_mut() = Some(engine));
-                (json!({ "ok": true, "maxHostStepTurns": max_turns }), None)
+                DispatchReply::plain(json!({ "ok": true, "maxHostStepTurns": max_turns }))
             }
-            Err(err) => (json!({ "ok": false, "error": err.to_string() }), None),
+            Err(err) => DispatchReply::plain(json!({ "ok": false, "error": err.to_string() })),
         },
         Command::StartRequest {
             caller,
@@ -166,20 +181,27 @@ fn dispatch_bytes(bytes: &[u8]) -> (Value, Option<u64>) {
             scope,
             name,
             data,
-            now_ms,
-        } => with_engine_step(|engine| engine.start_ingest_event(scope, name, data, now_ms)),
-        Command::StartWakeEvent {
-            scope,
-            event,
-            cursor,
-            after_task_id,
+            idempotency_key,
+            max_wake,
             now_ms,
         } => with_engine_step(|engine| {
-            engine.start_wake_event(scope, event, cursor, after_task_id, now_ms)
+            engine.start_ingest_event(scope, name, data, idempotency_key, max_wake, now_ms)
         }),
-        Command::ResumeStep { step_id, result } => {
-            with_engine_step(|engine| engine.resume_step(step_id, result))
-        }
+        Command::StartContinueWake {
+            token,
+            max_wake,
+            now_ms,
+        } => with_engine_step(|engine| engine.start_continue_wake(&token, max_wake, now_ms)),
+        Command::ResumeStep {
+            step_id,
+            result,
+            now_ms,
+        } => with_engine_step(|engine| {
+            if let Some(t) = now_ms {
+                engine.update_clock(t);
+            }
+            engine.resume_step(step_id, result)
+        }),
         Command::AbortStep { step_id, now_ms } => {
             with_engine_step(|engine| engine.abort_step(step_id, now_ms))
         }
@@ -193,27 +215,30 @@ fn dispatch_bytes(bytes: &[u8]) -> (Value, Option<u64>) {
     }
 }
 
-fn with_engine(f: impl FnOnce(&mut Engine) -> Value) -> (Value, Option<u64>) {
+fn with_engine(f: impl FnOnce(&mut Engine) -> Value) -> DispatchReply {
     let val = ENGINE.with(|slot| match slot.borrow_mut().as_mut() {
         Some(engine) => f(engine),
         None => json!({ "ok": false, "error": "engine not initialized; call init first" }),
     });
-    (val, None)
+    DispatchReply::plain(val)
 }
 
-fn with_engine_step(f: impl FnOnce(&mut Engine) -> StepOutput) -> (Value, Option<u64>) {
+fn with_engine_step(f: impl FnOnce(&mut Engine) -> StepOutput) -> DispatchReply {
     ENGINE.with(|slot| match slot.borrow_mut().as_mut() {
         Some(engine) => {
             let output = f(engine);
-            let parked = match &output {
-                StepOutput::NeedEffect { step_id, .. } => Some(*step_id),
-                StepOutput::Done { .. } => None,
+            let (parked_step_id, done_wakes) = match &output {
+                StepOutput::NeedEffect { step_id, .. } => (Some(*step_id), Vec::new()),
+                StepOutput::Done { wakes, .. } => (None, wakes.clone()),
             };
-            (json!({ "ok": true, "output": output }), parked)
+            DispatchReply {
+                value: json!({ "ok": true, "output": output }),
+                parked_step_id,
+                done_wakes,
+            }
         }
-        None => (
+        None => DispatchReply::plain(
             json!({ "ok": false, "error": "engine not initialized; call init first" }),
-            None,
         ),
     })
 }
@@ -228,28 +253,53 @@ fn cancel_parked(parked_step_id: Option<u64>) {
     }
 }
 
+fn encode_oversize_fallback(parked_step_id: Option<u64>, done_wakes: &[String]) -> Vec<u8> {
+    let mut obj = json!({
+        "ok": false,
+        "error": "ABI response exceeded size limit",
+    });
+    if let Some(step_id) = parked_step_id {
+        obj["abortStepId"] = json!(step_id);
+    }
+    if !done_wakes.is_empty() {
+        obj["wakes"] = json!(done_wakes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&obj)
+        && bytes.len() <= MAX_ABI_BYTES
+    {
+        return bytes;
+    }
+    if let Some(step_id) = parked_step_id
+        && let Ok(bytes) = serde_json::to_vec(&json!({
+            "ok": false,
+            "error": "ABI response exceeded size limit",
+            "abortStepId": step_id,
+        }))
+    {
+        return bytes;
+    }
+    br#"{"ok":false,"error":"ABI response exceeded size limit"}"#.to_vec()
+}
+
 #[expect(
     unsafe_code,
     reason = "Copy serialized JSON response into Wasm linear memory"
 )]
-fn write_response(value: &Value, parked_step_id: Option<u64>) -> u64 {
-    let encoded = serde_json::to_vec(value)
+fn write_response(reply: DispatchReply) -> u64 {
+    let encoded = serde_json::to_vec(&reply.value)
         .ok()
         .filter(|b| b.len() <= MAX_ABI_BYTES);
     let bytes = match encoded {
         Some(b) => b,
-        None => {
-            cancel_parked(parked_step_id);
-            br#"{"ok":false,"error":"ABI response exceeded size limit"}"#.to_vec()
-        }
+        None => encode_oversize_fallback(reply.parked_step_id, &reply.done_wakes),
     };
     let Ok(len) = u32::try_from(bytes.len()) else {
-        cancel_parked(parked_step_id);
+        cancel_parked(reply.parked_step_id);
         return 0;
     };
     let ptr = leary_alloc(len);
     if ptr == 0 {
-        cancel_parked(parked_step_id);
+        cancel_parked(reply.parked_step_id);
         return 0;
     }
     unsafe {

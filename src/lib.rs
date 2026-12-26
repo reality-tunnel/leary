@@ -6,11 +6,12 @@ mod vm;
 
 pub use engine::{
     CapabilityConfig, CapabilityError, ConfigError, Effect, EffectResult, Engine, EventConfig,
-    ServerConfig, StepOutput, ToolConfig, ToolKind, run_in_memory,
+    ServerConfig, StepOutput, ToolConfig, ToolKind, execute_store_effect, run_in_memory,
 };
 pub use mcp::TaskStatus;
 pub use store::{
-    Caller, EventPollQuery, EventRecord, EventScope, InMemoryStore, PollPage, TaskRecord,
-    WaitCondition, matches_filter,
+    Caller, EventAppendInput, EventAppended, EventPollQuery, EventRecord, EventScope,
+    InMemoryStore, PollPage, Store, StoredEvent, TaskRecord, WaitCondition, WaiterPage,
+    matches_filter,
 };
 pub use vm::{VmError, VmLimits};

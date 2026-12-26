@@ -1,9 +1,10 @@
 use std::cell::RefCell;
 
 use leary::{
-    Caller, CapabilityConfig, CapabilityError, Effect, EffectResult, Engine, EventConfig,
-    EventRecord, EventScope, InMemoryStore, ServerConfig, StepOutput, TaskStatus, ToolConfig,
-    ToolKind, VmLimits, matches_filter, run_in_memory,
+    Caller, CapabilityConfig, CapabilityError, Effect, EffectResult, Engine, EventAppended,
+    EventConfig, EventRecord, EventScope, InMemoryStore, ServerConfig, StepOutput, Store,
+    TaskStatus, ToolConfig, ToolKind, VmLimits, WaiterPage, execute_store_effect, matches_filter,
+    run_in_memory,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,6 +28,10 @@ const receipt = await leary.call("projects.record", {
 return { project: pick.content.project, status: finished.data.status, receipt };
 "#;
 
+fn wf(body: &str) -> String {
+    format!("async (input, leary) => {{\n{body}\n}}")
+}
+
 fn test_config(workflow_source: &str) -> ServerConfig {
     ServerConfig {
         name: "leary-test".to_owned(),
@@ -36,11 +41,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
             ToolConfig {
                 name: "echo".to_owned(),
                 description: Some("Direct host tool".to_owned()),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": { "msg": { "type": "string" } },
-                    "required": ["msg"],
-                }),
+                input_schema: None,
                 handler: ToolKind::Direct {
                     capability: "host.echo".to_owned(),
                 },
@@ -48,13 +49,13 @@ fn test_config(workflow_source: &str) -> ServerConfig {
             ToolConfig {
                 name: "deploy_project".to_owned(),
                 description: Some("Multi-step deploy workflow".to_owned()),
-                input_schema: json!({
+                input_schema: Some(json!({
                     "type": "object",
                     "properties": { "owner": { "type": "string" } },
                     "required": ["owner"],
-                }),
+                })),
                 handler: ToolKind::Workflow {
-                    source: workflow_source.to_owned(),
+                    source: wf(workflow_source),
                     typescript: false,
                 },
             },
@@ -95,10 +96,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
             EventConfig {
                 name: "deploy.requested".to_owned(),
                 description: Some("Emitted when a deploy is requested".to_owned()),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": { "project": { "type": "string" } },
-                }),
+                filterable: None,
                 payload_schema: json!({
                     "type": "object",
                     "properties": { "project": { "type": "string" } },
@@ -108,10 +106,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
             EventConfig {
                 name: "deploy.finished".to_owned(),
                 description: Some("Emitted when a deploy completes".to_owned()),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": { "project": { "type": "string" } },
-                }),
+                filterable: None,
                 payload_schema: json!({
                     "type": "object",
                     "properties": {
@@ -192,11 +187,24 @@ fn direct_tool_capability_schema_and_error_hygiene() -> Result<(), Box<dyn std::
     cfg.tools.push(ToolConfig {
         name: "admin_only".to_owned(),
         description: None,
-        input_schema: json!({ "type": "object" }),
+        input_schema: None,
         handler: ToolKind::Direct {
             capability: "host.admin".to_owned(),
         },
     });
+    assert!(
+        Engine::new(cfg.clone())
+            .err()
+            .is_some_and(|e| e.0.contains("unknown capability host.admin"))
+    );
+    cfg.tools.pop();
+    let mut explicit = cfg.clone();
+    explicit.tools[0].input_schema = Some(json!({ "type": "object" }));
+    assert!(
+        Engine::new(explicit)
+            .err()
+            .is_some_and(|e| e.0.contains("inherits inputSchema"))
+    );
     let mut engine = Engine::new(cfg)?;
     let store = InMemoryStore::new();
     let now = 1_700_000_000_000;
@@ -296,7 +304,7 @@ fn direct_tool_capability_schema_and_error_hygiene() -> Result<(), Box<dyn std::
     wf_cfg.tools.push(ToolConfig {
         name: "admin_only".to_owned(),
         description: None,
-        input_schema: json!({ "type": "object" }),
+        input_schema: None,
         handler: ToolKind::Direct {
             capability: "host.admin".to_owned(),
         },
@@ -383,6 +391,8 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
         acme_scope.clone(),
         "deploy.requested".to_owned(),
         json!({ "project": "old" }),
+        None,
+        None,
         t0 - 10_000,
     );
     let _ = run_in_memory(&mut engine_a, step, &store, exec_cap);
@@ -469,6 +479,8 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
         acme_scope.clone(),
         "deploy.finished".to_owned(),
         json!({ "project": "alpha", "status": "ok" }),
+        None,
+        None,
         t0 + 500,
     );
     let no_wake = run_in_memory(&mut engine_a, step, &store, exec_cap);
@@ -478,6 +490,8 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
         acme_scope.clone(),
         "deploy.finished".to_owned(),
         json!({ "project": "beta", "status": "deployed" }),
+        None,
+        None,
         t0 + 700,
     );
     let woke = run_in_memory(&mut engine_a, step, &store, exec_cap);
@@ -503,6 +517,8 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
         acme_scope.clone(),
         "deploy.requested".to_owned(),
         json!({ "project": "beta2" }),
+        None,
+        None,
         t0 + 810,
     );
     let _ = run_in_memory(&mut engine_a, step, &store, exec_cap);
@@ -510,6 +526,8 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
         acme_scope,
         "deploy.requested".to_owned(),
         json!({ "project": "beta3" }),
+        None,
+        None,
         t0 + 820,
     );
     let _ = run_in_memory(&mut engine_a, step, &store, exec_cap);
@@ -595,6 +613,7 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
     };
     let StepOutput::Done {
         response: opaque_res,
+        ..
     } = engine_a.resume_step(
         step_id,
         EffectResult::EventsPolled {
@@ -635,12 +654,15 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
     ) else {
         return Err("expected TaskGet".into());
     };
-    let StepOutput::Done { response: mismatch } = engine_b.resume_step(
+    let StepOutput::Done {
+        response: mismatch, ..
+    } = engine_b.resume_step(
         step_id,
         EffectResult::Task {
             task: Some(Box::new(real_task)),
         },
-    ) else {
+    )
+    else {
         return Err("expected task mismatch rejection".into());
     };
     assert_eq!(mismatch["error"]["code"], -32602);
@@ -669,9 +691,9 @@ fn event_scope_isolation_and_workflow_emit_wakeups() -> Result<(), Box<dyn std::
     cfg.tools.push(ToolConfig {
         name: "emit_now".to_owned(),
         description: None,
-        input_schema: json!({ "type": "object" }),
+        input_schema: None,
         handler: ToolKind::Workflow {
-            source: emitter_src.to_owned(),
+            source: wf(emitter_src),
             typescript: false,
         },
     });
@@ -717,9 +739,11 @@ fn event_scope_isolation_and_workflow_emit_wakeups() -> Result<(), Box<dyn std::
         },
         "deploy.finished".to_owned(),
         json!({ "project": "p1", "status": "leak" }),
+        None,
+        None,
         t0 + 10,
     );
-    assert!(matches!(empty_res, StepOutput::Done { ref response } if response["ok"] == false));
+    assert!(matches!(empty_res, StepOutput::Done { ref response, .. } if response["ok"] == false));
 
     let step = engine.start_ingest_event(
         EventScope {
@@ -728,6 +752,8 @@ fn event_scope_isolation_and_workflow_emit_wakeups() -> Result<(), Box<dyn std::
         },
         "deploy.finished".to_owned(),
         json!({ "project": "p1", "status": "secret" }),
+        None,
+        None,
         t0 + 20,
     );
     let sub_res = run_in_memory(&mut engine, step, &store, |_, _, _, _| Ok(json!({})));
@@ -741,26 +767,33 @@ fn event_scope_isolation_and_workflow_emit_wakeups() -> Result<(), Box<dyn std::
         },
         "deploy.finished".to_owned(),
         json!({ "project": "p1", "status": "t1-only" }),
+        None,
+        None,
         t0 + 30,
     ) else {
         return Err("expected EventAppend".into());
     };
     let StepOutput::NeedEffect { step_id, .. } = engine.resume_step(
         step_id,
-        EffectResult::EventAppended {
-            event_id: "evt_x".to_owned(),
+        EffectResult::EventAppended(EventAppended {
+            record: EventRecord {
+                event_id: "evt_x".to_owned(),
+                name: "deploy.finished".to_owned(),
+                timestamp: "2023-11-14T22:13:20.030Z".to_owned(),
+                data: json!({ "project": "p1", "status": "t1-only" }),
+            },
             cursor: "99".to_owned(),
-            timestamp: None,
-        },
+            duplicate: false,
+        }),
     ) else {
         return Err("expected TaskFindWaiters".into());
     };
-    let StepOutput::Done { response } = engine.resume_step(
+    let StepOutput::Done { response, .. } = engine.resume_step(
         step_id,
-        EffectResult::Tasks {
+        EffectResult::Tasks(WaiterPage {
             tasks: vec![foreign_task],
             has_more: false,
-        },
+        }),
     ) else {
         return Err("foreign task must not be claimed".into());
     };
@@ -900,11 +933,111 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     );
     let _ = run_in_memory(&mut engine, cancel_step, &store, |_, _, _, _| Ok(json!({})));
     let abort_unack = engine.abort_step(unack_claim_id, t0 + 14);
-    assert!(matches!(abort_unack, StepOutput::Done { .. }));
+    assert!(matches!(
+        abort_unack,
+        StepOutput::NeedEffect {
+            effect: Effect::TaskGet { .. },
+            ..
+        }
+    ));
+    let _ = run_in_memory(&mut engine, abort_unack, &store, |_, _, _, _| Ok(json!({})));
     assert_eq!(
         store.task_get(&cancel_race_id).map(|t| t.status),
         Some(TaskStatus::Cancelled)
     );
+
+    // Aborting right after a TaskUpdateClaim CAS commits verifies claim_token and rolls it back,
+    // while a losing claimant's abort leaves the winning claimant's active claim untouched.
+    let step = engine.start_request(
+        alice(),
+        call_with_caps(191, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let claim_abort_id =
+        run_in_memory(&mut engine, step, &store, |_, _, _, _| Ok(json!([])))["result"]["taskId"]
+            .as_str()
+            .ok_or("missing claim_abort task")?
+            .to_owned();
+    let StepOutput::NeedEffect {
+        step_id: ca_get1, ..
+    } = engine.start_request(
+        alice(),
+        rpc(
+            192,
+            "tasks/update",
+            json!({
+                "taskId": claim_abort_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }),
+        ),
+        t0 + 10,
+    )
+    else {
+        return Err("expected TaskGet for claim abort".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: ca_get2, ..
+    } = engine.start_request(
+        alice(),
+        rpc(
+            193,
+            "tasks/update",
+            json!({
+                "taskId": claim_abort_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }),
+        ),
+        t0 + 10,
+    )
+    else {
+        return Err("expected second TaskGet for claim abort".into());
+    };
+    let loaded_ca = store.task_get(&claim_abort_id).ok_or("missing ca task")?;
+    let StepOutput::NeedEffect {
+        step_id: ca_winner,
+        effect:
+            Effect::TaskPutIfVersion {
+                expected_version: ca_ver,
+                task: ca_win_task,
+            },
+    } = engine.resume_step(
+        ca_get1,
+        EffectResult::Task {
+            task: Some(Box::new(loaded_ca.clone())),
+        },
+    )
+    else {
+        return Err("expected winner claim".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: ca_loser, ..
+    } = engine.resume_step(
+        ca_get2,
+        EffectResult::Task {
+            task: Some(Box::new(loaded_ca)),
+        },
+    )
+    else {
+        return Err("expected loser claim".into());
+    };
+    assert!(store.task_put_if_version(ca_ver, *ca_win_task));
+    // Loser aborts at identical timestamp/payload: distinct claim_token protects winner's claim.
+    let loser_abort = engine.abort_step(ca_loser, t0 + 11);
+    let _ = run_in_memory(&mut engine, loser_abort, &store, |_, _, _, _| Ok(json!({})));
+    assert!(
+        store
+            .task_get(&claim_abort_id)
+            .is_some_and(|t| t.is_claim_active(t0 + 11))
+    );
+    // Winner aborts before resume_step: matching claim_token rolls back cleanly.
+    let winner_abort = engine.abort_step(ca_winner, t0 + 12);
+    let _ = run_in_memory(&mut engine, winner_abort, &store, |_, _, _, _| {
+        Ok(json!({}))
+    });
+    let ca_after = store.task_get(&claim_abort_id).ok_or("missing ca after")?;
+    assert_eq!(ca_after.status, TaskStatus::InputRequired);
+    assert_eq!(ca_after.claimed_until_ms, None);
+    assert_eq!(ca_after.claim_token, None);
 
     let StepOutput::NeedEffect {
         step_id: race_a, ..
@@ -978,7 +1111,7 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     assert!(!store.task_put_if_version(ver_b, *task_b));
     let loser = engine.resume_step(claim_b, EffectResult::Cas { ok: false });
     assert!(
-        matches!(loser, StepOutput::Done { ref response } if response["error"]["code"] == -32602)
+        matches!(loser, StepOutput::Done { ref response, .. } if response["error"]["code"] == -32602)
     );
     engine.cancel_step(claim_a);
 
@@ -1056,7 +1189,7 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         cur = engine.resume_step(step_id, res);
     }
     assert!(
-        matches!(cur, StepOutput::Done { ref response } if response["error"]["code"] == -32602)
+        matches!(cur, StepOutput::Done { ref response, .. } if response["error"]["code"] == -32602)
     );
     assert_eq!(cap_calls.len(), 1);
     assert_eq!(cap_calls[0].0, "projects.list");
@@ -1085,14 +1218,13 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     replay_cfg.tools.push(ToolConfig {
         name: "two_waits".to_owned(),
         description: None,
-        input_schema: json!({ "type": "object" }),
+        input_schema: None,
         handler: ToolKind::Workflow {
-            source: r#"
+            source: wf(r#"
                 const e1 = await leary.waitEvent("deploy.requested");
                 const e2 = await leary.waitEvent("deploy.requested");
                 return { e1: e1.eventId, ts1: e1.timestamp, e2: e2.eventId };
-            "#
-            .to_owned(),
+            "#),
             typescript: false,
         },
     });
@@ -1149,62 +1281,18 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         t0 + 10,
     );
     while let StepOutput::NeedEffect { step_id, effect } = cur {
-        let res = match effect {
-            Effect::TaskGet { task_id: tid } => EffectResult::Task {
-                task: replay_store.task_get(&tid).map(Box::new),
-            },
-            Effect::TaskPutIfVersion {
-                expected_version,
-                task,
-            } => EffectResult::Cas {
-                ok: replay_store.task_put_if_version(expected_version, *task),
-            },
-            Effect::EventAppend {
-                scope,
-                name,
-                timestamp,
-                created_at_ms,
-                data,
-                idempotency_key,
-            } => {
-                let (event_id, cursor, stored_ts) = replay_store.event_append(
-                    scope,
-                    name,
-                    timestamp,
-                    created_at_ms,
-                    data,
-                    idempotency_key.as_deref(),
-                );
-                EffectResult::EventAppended {
-                    event_id,
-                    cursor,
-                    timestamp: Some(stored_ts),
-                }
-            }
-            Effect::TaskFindWaiters {
-                event_name,
-                scope,
-                after_task_id,
-                limit,
-            } => {
-                let (tasks, has_more) = replay_store.task_find_waiters(
-                    &event_name,
-                    &scope,
-                    after_task_id.as_deref(),
-                    limit,
-                );
-                EffectResult::Tasks { tasks, has_more }
-            }
-            Effect::CallCapability {
+        let res = match execute_store_effect(&replay_store, effect).map_err(|e| *e) {
+            Ok(res) => res,
+            Err(Effect::CallCapability {
                 args,
                 idempotency_key,
                 ..
-            } => {
+            }) => {
                 first_cap = Some((args, idempotency_key));
                 replay_engine.cancel_step(step_id);
                 break;
             }
-            _ => return Err("unexpected replay effect".into()),
+            Err(_) => return Err("unexpected replay effect".into()),
         };
         cur = replay_engine.resume_step(step_id, res);
     }
@@ -1308,7 +1396,10 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         .task_get(&late_waiter_tid)
         .ok_or("missing late waiter")?;
     assert_eq!(late_after.status, TaskStatus::Working);
-    assert!(late_after.last_event_id.is_some());
+    assert_eq!(
+        late_after.last_event_id, None,
+        "a replayed (duplicate) emit must not wake a waiter registered after the event"
+    );
 
     let polled_step = replay_engine.start_request(
         bob(),
@@ -1341,22 +1432,19 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         },
         "deploy.requested".to_owned(),
         json!({ "project": "second" }),
+        None,
+        None,
         t0 + 11_000,
     );
     let _ = run_in_memory(&mut replay_engine, step, &replay_store, |_, _, _, _| {
         Ok(json!({}))
     });
-    let late_done = replay_store
+    let late_waiting = replay_store
         .task_get(&late_waiter_tid)
-        .ok_or("missing late done")?;
-    assert_eq!(late_done.status, TaskStatus::Completed);
-    assert_eq!(
-        late_done
-            .result
-            .as_ref()
-            .and_then(|r| r["structuredContent"]["ts1"].as_str()),
-        Some(orig_ts.as_str())
-    );
+        .ok_or("missing late waiter")?;
+    assert_eq!(late_waiting.status, TaskStatus::Working);
+    assert_eq!(late_waiting.last_event_id.as_deref(), Some("evt_2"));
+    assert_ne!(orig_ts, "");
     let two_wait_done = replay_store
         .task_get(&two_wait_tid)
         .ok_or("missing two_wait done")?;
@@ -1378,14 +1466,13 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     dual_cfg.tools.push(ToolConfig {
         name: "emit_twice".to_owned(),
         description: None,
-        input_schema: json!({ "type": "object" }),
+        input_schema: None,
         handler: ToolKind::Workflow {
-            source: r#"
+            source: wf(r#"
                 await leary.emitEvent("deploy.requested", { project: "a" });
                 await leary.emitEvent("deploy.requested", { project: "b" });
                 return { ok: true };
-            "#
-            .to_owned(),
+            "#),
             typescript: false,
         },
     });
@@ -1432,7 +1519,10 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
                 .is_some_and(|t| t.status == TaskStatus::Completed)
         })
         .count();
-    assert_eq!(completed_count, 1);
+    assert_eq!(
+        completed_count, 2,
+        "every waiter wakes even though maxWakeBatch is 1"
+    );
 
     let nested_waiter_src = r#"
         await leary.waitEvent("deploy.finished");
@@ -1447,9 +1537,9 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     nested_cfg.tools.push(ToolConfig {
         name: "emit_nested".to_owned(),
         description: None,
-        input_schema: json!({ "type": "object" }),
+        input_schema: None,
         handler: ToolKind::Workflow {
-            source: nested_emitter_src.to_owned(),
+            source: wf(nested_emitter_src),
             typescript: false,
         },
     });
@@ -1490,64 +1580,38 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         ),
         t0 + 20,
     );
-    let mut aborted_nested_step = None;
     while let StepOutput::NeedEffect { step_id, effect } = cur {
-        let res = match effect {
-            Effect::TaskGet { task_id: tid } => EffectResult::Task {
-                task: nested_store.task_get(&tid).map(Box::new),
-            },
-            Effect::TaskPutIfVersion {
-                expected_version,
-                task,
-            } => EffectResult::Cas {
-                ok: nested_store.task_put_if_version(expected_version, *task),
-            },
-            Effect::EventAppend {
-                scope,
-                name,
-                timestamp,
-                created_at_ms,
-                data,
-                idempotency_key,
-            } => {
-                let (event_id, cursor, stored_ts) = nested_store.event_append(
-                    scope,
-                    name,
-                    timestamp,
-                    created_at_ms,
-                    data,
-                    idempotency_key.as_deref(),
-                );
-                EffectResult::EventAppended {
-                    event_id,
-                    cursor,
-                    timestamp: Some(stored_ts),
-                }
-            }
-            Effect::TaskFindWaiters {
-                event_name,
-                scope,
-                after_task_id,
-                limit,
-            } => {
-                let (tasks, has_more) = nested_store.task_find_waiters(
-                    &event_name,
-                    &scope,
-                    after_task_id.as_deref(),
-                    limit,
-                );
-                EffectResult::Tasks { tasks, has_more }
-            }
-            Effect::CallCapability { .. } => {
-                aborted_nested_step = Some(step_id);
-                break;
-            }
-            _ => return Err("unexpected nested effect".into()),
-        };
+        let res = execute_store_effect(&nested_store, effect)
+            .map_err(|_| "emitter must not run child capabilities inline")?;
         cur = nested_engine.resume_step(step_id, res);
     }
-    let nested_sid = aborted_nested_step.ok_or("expected child capability")?;
-    let abort_chain = nested_engine.abort_step(nested_sid, t0 + 30);
+    let StepOutput::Done { response, wakes } = cur else {
+        return Err("expected emitter done".into());
+    };
+    assert_eq!(response["result"]["resultType"], "complete");
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(
+        nested_store.task_get(&emitter_id).map(|t| t.status),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(
+        nested_store.task_get(&child_id).map(|t| t.status),
+        Some(TaskStatus::Working)
+    );
+
+    let mut cur = nested_engine.start_continue_wake(&wakes[0], None, t0 + 25);
+    let mut child_cap_step = None;
+    while let StepOutput::NeedEffect { step_id, effect } = cur {
+        match execute_store_effect(&nested_store, effect) {
+            Ok(res) => cur = nested_engine.resume_step(step_id, res),
+            Err(_) => {
+                child_cap_step = Some(step_id);
+                break;
+            }
+        }
+    }
+    let child_sid = child_cap_step.ok_or("expected child capability")?;
+    let abort_chain = nested_engine.abort_step(child_sid, t0 + 30);
     let _ = run_in_memory(
         &mut nested_engine,
         abort_chain,
@@ -1562,10 +1626,8 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
         Some((TaskStatus::Failed, None))
     );
     assert_eq!(
-        nested_store
-            .task_get(&emitter_id)
-            .map(|t| (t.status, t.claimed_until_ms)),
-        Some((TaskStatus::Failed, None))
+        nested_store.task_get(&emitter_id).map(|t| t.status),
+        Some(TaskStatus::Completed)
     );
 
     let mut fan_cfg = test_config(
@@ -1594,61 +1656,54 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
             Ok(json!({}))
         });
     }
-    let scope = EventScope {
-        tenant: Some("acme".to_owned()),
-        subject: None,
-    };
     let step = fan_engine.start_ingest_event(
-        scope.clone(),
+        acme(),
         "deploy.finished".to_owned(),
         json!({ "project": "target", "status": "ok" }),
+        None,
+        None,
         t0 + 50,
     );
     let mut page = run_in_memory(&mut fan_engine, step, &fan_store, |_, _, _, _| {
         Ok(json!({}))
     });
+    assert_eq!(page["event"]["name"], "deploy.finished");
     let mut total_resumed = Vec::new();
-    let mut total_failed = Vec::new();
-    let event = EventRecord {
-        event_id: page["eventId"]
-            .as_str()
-            .ok_or("missing eventId")?
-            .to_owned(),
-        name: "deploy.finished".to_owned(),
-        timestamp: "2023-11-14T22:13:20.050Z".to_owned(),
-        data: json!({ "project": "target", "status": "ok" }),
-    };
-    let cursor = page["cursor"].as_str().ok_or("missing cursor")?.to_owned();
     let mut pages_seen = 0u32;
     loop {
         pages_seen += 1;
         assert!(pages_seen <= 5);
-        if let Some(ids) = page["resumedTaskIds"].as_array() {
-            total_resumed.extend(ids.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-        }
-        if let Some(ids) = page["failedTaskIds"].as_array() {
-            total_failed.extend(ids.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-        }
-        if page["hasMore"] != true {
+        total_resumed.extend(ids(&page["resumedTaskIds"]));
+        assert!(ids(&page["failedTaskIds"]).is_empty());
+        let Some(token) = page["continuation"].as_str() else {
             break;
-        }
-        let after_task_id = page["nextAfterTaskId"].as_str().map(str::to_owned);
-        assert!(after_task_id.is_some());
-        let step = fan_engine.start_wake_event(
-            scope.clone(),
-            event.clone(),
-            cursor.clone(),
-            after_task_id,
-            t0 + 60,
-        );
+        };
+        let step = fan_engine.start_continue_wake(token, None, t0 + 60);
         page = run_in_memory(&mut fan_engine, step, &fan_store, |_, _, _, _| {
             Ok(json!({}))
         });
     }
     assert_eq!(total_resumed.len(), 3);
-    assert!(total_failed.is_empty());
     assert_eq!(fan_engine.active_steps(), 0);
     Ok(())
+}
+
+fn acme() -> EventScope {
+    EventScope {
+        tenant: Some("acme".to_owned()),
+        subject: None,
+    }
+}
+
+fn ids(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
@@ -1756,5 +1811,636 @@ fn shared_filter_fixture_matches_expected() -> Result<(), Box<dyn std::error::Er
             case.name
         );
     }
+    Ok(())
+}
+
+#[test]
+fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let mut cfg = test_config(
+        r#"const e = await leary.waitEvent("deploy.finished", { project: input.owner }); return { got: e.eventId };"#,
+    );
+    cfg.max_wake_batch = 2;
+    cfg.tools.push(ToolConfig {
+        name: "bad_filter".to_owned(),
+        description: None,
+        input_schema: None,
+        handler: ToolKind::Workflow {
+            source: wf(r#"await leary.waitEvent("deploy.finished", { secret: 1 }); return {};"#),
+            typescript: false,
+        },
+    });
+    let mut engine = Engine::new(cfg)?;
+    let store = InMemoryStore::new();
+    let t0 = 1_700_000_000_000;
+    let noop = |_: &str, _: &Caller, _: Value, _: &str| Ok(json!({}));
+    let start_waiter = |engine: &mut Engine, id: u64, at: u64| -> Result<String, String> {
+        let step = engine.start_request(
+            alice(),
+            call_with_caps(id, "deploy_project", json!({ "owner": "p" }), true, true),
+            at,
+        );
+        run_in_memory(engine, step, &store, noop)["result"]["taskId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "missing waiter task".to_owned())
+    };
+    let originals: Vec<String> = (0..3)
+        .map(|i| start_waiter(&mut engine, 10 + i, t0))
+        .collect::<Result<_, _>>()?;
+
+    let ingest = |engine: &mut Engine, key: &str, max_wake: Option<usize>, at: u64| {
+        let step = engine.start_ingest_event(
+            acme(),
+            "deploy.finished".to_owned(),
+            json!({ "project": "p", "status": "ok" }),
+            Some(key.to_owned()),
+            max_wake,
+            at,
+        );
+        run_in_memory(engine, step, &store, noop)
+    };
+    let status = |id: &str| store.task_get(id).map(|t| t.status);
+
+    let first = ingest(&mut engine, "delivery-1", Some(1), t0 + 10);
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(ids(&first["resumedTaskIds"]).len(), 1);
+    assert!(first["continuation"].is_string());
+    let event_id = first["event"]["eventId"].clone();
+
+    let late = start_waiter(&mut engine, 20, t0 + 20)?;
+    let retry = ingest(&mut engine, "delivery-1", None, t0 + 30);
+    assert_eq!(retry["duplicate"], true);
+    assert_eq!(retry["event"]["eventId"], event_id);
+    assert_eq!(retry["cursor"], first["cursor"]);
+    let mut woken = ids(&first["resumedTaskIds"]);
+    woken.extend(ids(&retry["resumedTaskIds"]));
+    woken.sort();
+    let mut expected = originals.clone();
+    expected.sort();
+    assert_eq!(
+        woken, expected,
+        "duplicate ingest resumes the interrupted fan-out"
+    );
+    assert_eq!(retry["continuation"], Value::Null);
+    assert_eq!(status(&late), Some(TaskStatus::Working));
+
+    let stale_token = first["continuation"].as_str().ok_or("missing token")?;
+    let step = engine.start_continue_wake(stale_token, None, t0 + 35);
+    let stale = run_in_memory(&mut engine, step, &store, noop);
+    assert_eq!(stale["resumedTaskIds"], json!([]));
+    assert_eq!(status(&late), Some(TaskStatus::Working));
+
+    let early: Vec<String> = (0..2)
+        .map(|i| start_waiter(&mut engine, 30 + i, t0 + 40))
+        .collect::<Result<_, _>>()?;
+    let deferred = ingest(&mut engine, "delivery-2", Some(0), t0 + 50);
+    assert_eq!(deferred["resumedTaskIds"], json!([]));
+    let mut token = deferred["continuation"]
+        .as_str()
+        .ok_or("maxWake 0 must hand back a continuation")?
+        .to_owned();
+    let after_event = start_waiter(&mut engine, 40, t0 + 60)?;
+
+    let mut drained = Vec::new();
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        assert!(pages <= 4);
+        let step = engine.start_continue_wake(&token, None, t0 + 70);
+        let page = run_in_memory(&mut engine, step, &store, noop);
+        assert_eq!(page["ok"], true);
+        drained.extend(ids(&page["resumedTaskIds"]));
+        match page["continuation"].as_str() {
+            Some(next) => token = next.to_owned(),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 2);
+    drained.sort();
+    let mut expected = vec![late.clone()];
+    expected.extend(early);
+    expected.sort();
+    assert_eq!(drained, expected);
+    assert_eq!(status(&after_event), Some(TaskStatus::Working));
+
+    let other = EventScope {
+        tenant: Some("other".to_owned()),
+        subject: None,
+    };
+    let evt = deferred["event"]["eventId"].as_str().ok_or("missing id")?;
+    assert!(store.event_get(&acme(), evt).is_some());
+    assert_eq!(store.event_get(&other, evt), None);
+    let mut forged: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&token)?)?;
+    forged["scope"] = json!(other);
+    let forged = URL_SAFE_NO_PAD.encode(forged.to_string());
+    let step = engine.start_continue_wake(&forged, None, t0 + 80);
+    let rejected = run_in_memory(&mut engine, step, &store, noop);
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["code"], "event_not_found");
+    let StepOutput::Done { response, .. } = engine.start_continue_wake("not-a-token", None, t0)
+    else {
+        return Err("expected token rejection".into());
+    };
+    assert_eq!(response["code"], "invalid_token");
+
+    let mut seen = Vec::new();
+    for (tenant, key) in [("a:b", "c"), ("a", "b:c"), ("a\"b", "c"), ("a", "b\u{1f}c")] {
+        let step = engine.start_ingest_event(
+            EventScope {
+                tenant: Some(tenant.to_owned()),
+                subject: None,
+            },
+            "deploy.finished".to_owned(),
+            json!({ "project": "x", "status": "ok" }),
+            Some(key.to_owned()),
+            Some(0),
+            t0 + 90,
+        );
+        let res = run_in_memory(&mut engine, step, &store, noop);
+        assert_eq!(res["duplicate"], false, "{tenant:?}/{key:?} collided");
+        seen.push(res["event"]["eventId"].clone());
+    }
+    seen.dedup();
+    assert_eq!(seen.len(), 4);
+
+    // Control characters in scope/caller identities are rejected so continuation tokens stay bounded.
+    let StepOutput::Done { response, .. } = engine.start_ingest_event(
+        EventScope {
+            tenant: Some("a\u{1f}b".to_owned()),
+            subject: None,
+        },
+        "deploy.finished".to_owned(),
+        json!({ "project": "x", "status": "ok" }),
+        None,
+        None,
+        t0 + 91,
+    ) else {
+        return Err("control char scope must reject immediately".into());
+    };
+    assert_eq!(response["code"], "invalid_scope");
+
+    for (scope, name, data, key, code) in [
+        (
+            EventScope {
+                tenant: None,
+                subject: None,
+            },
+            "deploy.finished",
+            json!({ "project": "x", "status": "ok" }),
+            None,
+            "invalid_scope",
+        ),
+        (acme(), "nope", json!({}), None, "unknown_event"),
+        (
+            acme(),
+            "deploy.finished",
+            json!({ "project": 1 }),
+            None,
+            "invalid_payload",
+        ),
+        (
+            acme(),
+            "deploy.finished",
+            json!({ "project": "x", "status": "ok" }),
+            Some(String::new()),
+            "invalid_key",
+        ),
+        (
+            acme(),
+            "deploy.finished",
+            json!({ "project": "x", "status": "ok" }),
+            Some("k".repeat(256)),
+            "invalid_key",
+        ),
+    ] {
+        let StepOutput::Done { response, .. } =
+            engine.start_ingest_event(scope, name.to_owned(), data, key, None, t0)
+        else {
+            return Err(format!("{code} must reject before effects").into());
+        };
+        assert_eq!(response["code"], code);
+    }
+
+    let step = engine.start_request(
+        alice(),
+        rpc(
+            90,
+            "events/poll",
+            json!({ "name": "deploy.finished", "arguments": { "secret": 1 } }),
+        ),
+        t0,
+    );
+    assert_eq!(
+        run_in_memory(&mut engine, step, &store, noop)["error"]["code"],
+        -32602
+    );
+    let step = engine.start_request(
+        alice(),
+        call_with_caps(91, "bad_filter", json!({}), true, true),
+        t0,
+    );
+    let bad_filter = run_in_memory(&mut engine, step, &store, noop);
+    assert_eq!(bad_filter["result"]["isError"], true);
+
+    // Payload schemas with $defs/$ref derive valid filter schemas.
+    let mut defs_cfg = ServerConfig {
+        name: "defs-and-bounds".to_owned(),
+        version: "0.1.0".to_owned(),
+        instructions: None,
+        tools: vec![
+            ToolConfig {
+                name: "emit_ordered".to_owned(),
+                description: None,
+                input_schema: Some(json!({ "type": "object" })),
+                handler: ToolKind::Workflow {
+                    source: r#"async (_input, leary) => {
+                        await leary.emitEvent("seq", { n: 1 });
+                        await leary.emitEvent("seq", { n: 2 });
+                        return { ok: true };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+            ToolConfig {
+                name: "wait_seq".to_owned(),
+                description: None,
+                input_schema: Some(json!({ "type": "object" })),
+                handler: ToolKind::Workflow {
+                    source: r#"async (_input, leary) => {
+                        const ev = await leary.waitEvent("seq");
+                        return { first: ev.data.n };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+            ToolConfig {
+                name: "relay".to_owned(),
+                description: None,
+                input_schema: Some(
+                    json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] }),
+                ),
+                handler: ToolKind::Workflow {
+                    source: r#"async (input, leary) => {
+                        await leary.waitEvent("hop", { n: input.n });
+                        await leary.emitEvent("hop", { n: input.n + 1 });
+                        return { done: input.n };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+            ToolConfig {
+                name: "spam_errors".to_owned(),
+                description: None,
+                input_schema: Some(json!({ "type": "object" })),
+                handler: ToolKind::Workflow {
+                    source: r#"async (_input, leary) => {
+                        let caught = 0;
+                        for (let i = 0; i < 20; i++) {
+                            try { await leary.call("missing.cap", {}); } catch { caught += 1; }
+                        }
+                        return { caught };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+        ],
+        capabilities: vec![],
+        events: vec![
+            EventConfig {
+                name: "seq".to_owned(),
+                description: None,
+                payload_schema: json!({
+                    "$defs": { "num": { "type": "integer" } },
+                    "type": "object",
+                    "properties": { "n": { "$ref": "#/$defs/num" } },
+                    "required": ["n"],
+                }),
+                filterable: Some(vec!["n".to_owned()]),
+            },
+            EventConfig {
+                name: "hop".to_owned(),
+                description: None,
+                payload_schema: json!({
+                    "type": "object",
+                    "properties": { "n": { "type": "integer" } },
+                    "required": ["n"],
+                }),
+                filterable: Some(vec!["n".to_owned()]),
+            },
+        ],
+        limits: VmLimits::default(),
+        task_ttl_ms: Some(60_000),
+        poll_interval_ms: Some(1_000),
+        claim_lease_ms: 30_000,
+        max_event_poll_limit: 50,
+        max_event_poll_bytes: 256 * 1024,
+        max_step_turns: 64,
+        max_wake_batch: 8,
+        max_active_steps: 64,
+    };
+    defs_cfg.max_step_turns = 64;
+    let mut b_engine = Engine::new(defs_cfg)?;
+    let b_store = InMemoryStore::new();
+
+    // Native run_in_memory drains emitted wakes in FIFO order (1 before 2).
+    let w_step = b_engine.start_request(
+        alice(),
+        call_with_caps(200, "wait_seq", json!({}), true, true),
+        t0,
+    );
+    let w_id = run_in_memory(&mut b_engine, w_step, &b_store, noop)["result"]["taskId"]
+        .as_str()
+        .ok_or("missing wait_seq taskId")?
+        .to_owned();
+    let e_step = b_engine.start_request(
+        alice(),
+        call_with_caps(201, "emit_ordered", json!({}), true, true),
+        t0 + 10,
+    );
+    let _ = run_in_memory(&mut b_engine, e_step, &b_store, noop);
+    assert_eq!(
+        b_store
+            .task_get(&w_id)
+            .and_then(|t| t.result)
+            .map(|r| r["structuredContent"]["first"].clone()),
+        Some(json!(1))
+    );
+
+    // Native run_in_memory bounds nested relay wake depth (stops at depth 4).
+    let mut relay_ids = Vec::new();
+    for n in 0..6 {
+        let s = b_engine.start_request(
+            alice(),
+            call_with_caps(210 + n, "relay", json!({ "n": n }), true, true),
+            t0 + 20,
+        );
+        let tid = run_in_memory(&mut b_engine, s, &b_store, noop)["result"]["taskId"]
+            .as_str()
+            .ok_or("missing relay taskId")?
+            .to_owned();
+        relay_ids.push(tid);
+    }
+    let seed = b_engine.start_ingest_event(
+        acme(),
+        "hop".to_owned(),
+        json!({ "n": 0 }),
+        None,
+        None,
+        t0 + 30,
+    );
+    let mut seed_page = run_in_memory(&mut b_engine, seed, &b_store, noop);
+    while let Some(next) = seed_page["continuation"].as_str() {
+        let step = b_engine.start_continue_wake(next, None, t0 + 30);
+        seed_page = run_in_memory(&mut b_engine, step, &b_store, noop);
+    }
+    assert_eq!(
+        b_store.task_get(&relay_ids[0]).map(|t| t.status),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(
+        b_store.task_get(&relay_ids[5]).map(|t| t.status),
+        Some(TaskStatus::Working)
+    );
+
+    // Synchronous validation-error loop is capped instead of amplifying max_steps.
+    let spam_step = b_engine.start_request(
+        alice(),
+        call_with_caps(220, "spam_errors", json!({}), true, true),
+        t0 + 40,
+    );
+    let spam_res = run_in_memory(&mut b_engine, spam_step, &b_store, noop);
+    assert_eq!(spam_res["result"]["isError"], true);
+    assert!(
+        spam_res["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|m| m.contains("validation error limit"))
+    );
+
+    // Oversized identity is rejected before creating an undecodable continuation token.
+    let huge_scope = EventScope {
+        tenant: None,
+        subject: Some("a".repeat(600)),
+    };
+    let StepOutput::Done { response, .. } = b_engine.start_ingest_event(
+        huge_scope,
+        "seq".to_owned(),
+        json!({ "n": 1 }),
+        None,
+        None,
+        t0,
+    ) else {
+        return Err("oversized scope must reject immediately".into());
+    };
+    assert_eq!(response["code"], "invalid_scope");
+
+    // ContinueGet independently verifies stored.scope even against a misbehaving Store.
+    let seed_tok = b_engine.start_ingest_event(
+        acme(),
+        "seq".to_owned(),
+        json!({ "n": 9 }),
+        None,
+        Some(0),
+        t0 + 50,
+    );
+    let seed_res = run_in_memory(&mut b_engine, seed_tok, &b_store, noop);
+    let tok = seed_res["continuation"].as_str().ok_or("missing token")?;
+    let StepOutput::NeedEffect { step_id, .. } = b_engine.start_continue_wake(tok, None, t0 + 51)
+    else {
+        return Err("expected EventGet effect".into());
+    };
+    let wrong_scope_stored = leary::StoredEvent {
+        scope: EventScope {
+            tenant: Some("other_tenant".to_owned()),
+            subject: None,
+        },
+        record: leary::EventRecord {
+            event_id: seed_res["event"]["eventId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            name: "seq".to_owned(),
+            timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            data: json!({ "n": 9 }),
+        },
+        cursor: "1".to_owned(),
+    };
+    let StepOutput::Done { response, .. } = b_engine.resume_step(
+        step_id,
+        EffectResult::Event {
+            event: Some(wrong_scope_stored),
+        },
+    ) else {
+        return Err("mismatched eventGet scope must fail closed".into());
+    };
+    assert_eq!(response["code"], "event_not_found");
+
+    // A newer event recovers an expired claim with its original event, preserves the claimed
+    // event cursor for the next wait, and delivers the newer event cleanly without losing either.
+    let mut rec_cfg = test_config(
+        r#"
+            const e1 = await leary.waitEvent("deploy.requested");
+            const e2 = await leary.waitEvent("deploy.requested");
+            return { e1: e1.eventId, e2: e2.eventId };
+        "#,
+    );
+    rec_cfg.tools.push(ToolConfig {
+        name: "wait_one".to_owned(),
+        description: None,
+        input_schema: Some(json!({ "type": "object" })),
+        handler: ToolKind::Workflow {
+            source: r#"async (_input, leary) => {
+                const e1 = await leary.waitEvent("deploy.requested");
+                return { got: e1.eventId };
+            }"#
+            .to_owned(),
+            typescript: false,
+        },
+    });
+    rec_cfg.claim_lease_ms = 1_000;
+    let mut rec_engine = Engine::new(rec_cfg)?;
+    let rec_store = InMemoryStore::new();
+    let start_wt = rec_engine.start_request(
+        alice(),
+        call_with_caps(300, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let wt_id = run_in_memory(&mut rec_engine, start_wt, &rec_store, noop)["result"]["taskId"]
+        .as_str()
+        .ok_or("missing wt_id")?
+        .to_owned();
+    // Simulate crash right after claiming evt_1 (keyless ingest, lease until t0 + 1_000).
+    let mut ing1 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p1" }),
+        None,
+        None,
+        t0 + 10,
+    );
+    while let StepOutput::NeedEffect { step_id, effect } = ing1 {
+        let is_claim = matches!(effect, Effect::TaskPutIfVersion { .. });
+        let res = execute_store_effect(&rec_store, effect).map_err(|_| "unexpected cap")?;
+        if is_claim {
+            rec_engine.cancel_step(step_id);
+            break;
+        }
+        ing1 = rec_engine.resume_step(step_id, res);
+    }
+    // After lease expiry, ingesting evt_2 recovers evt_1 for wait #1 AND delivers evt_2 to wait #2.
+    let ing2 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p2" }),
+        Some("k2".to_owned()),
+        None,
+        t0 + 2_000,
+    );
+    let ing2_res = run_in_memory(&mut rec_engine, ing2, &rec_store, noop);
+    assert_eq!(ing2_res["resumedTaskIds"], json!([wt_id]));
+    let wt_done = rec_store.task_get(&wt_id).ok_or("missing wt")?;
+    assert_eq!(wt_done.status, TaskStatus::Completed);
+    assert_eq!(
+        wt_done.result.as_ref().map(|r| &r["structuredContent"]),
+        Some(&json!({ "e1": "evt_1", "e2": "evt_2" }))
+    );
+
+    // Single-waiter task crashed after keyless ingest claim also recovers on a later event.
+    let start_w1 = rec_engine.start_request(
+        alice(),
+        call_with_caps(3001, "wait_one", json!({}), true, true),
+        t0 + 2_100,
+    );
+    let w1_id = run_in_memory(&mut rec_engine, start_w1, &rec_store, noop)["result"]["taskId"]
+        .as_str()
+        .ok_or("missing w1_id")?
+        .to_owned();
+    let mut ing3 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p3" }),
+        None,
+        None,
+        t0 + 2_110,
+    );
+    while let StepOutput::NeedEffect { step_id, effect } = ing3 {
+        let is_claim = matches!(effect, Effect::TaskPutIfVersion { .. });
+        let res = execute_store_effect(&rec_store, effect).map_err(|_| "unexpected cap")?;
+        if is_claim {
+            rec_engine.cancel_step(step_id);
+            break;
+        }
+        ing3 = rec_engine.resume_step(step_id, res);
+    }
+    let ing4 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p4" }),
+        None,
+        None,
+        t0 + 4_000,
+    );
+    let ing4_res = run_in_memory(&mut rec_engine, ing4, &rec_store, noop);
+    assert_eq!(ing4_res["resumedTaskIds"], json!([w1_id]));
+    let w1_done = rec_store.task_get(&w1_id).ok_or("missing w1")?;
+    assert_eq!(w1_done.status, TaskStatus::Completed);
+    assert_eq!(
+        w1_done.result.as_ref().map(|r| &r["structuredContent"]),
+        Some(&json!({ "got": "evt_3" }))
+    );
+
+    // Backtracking regex patterns, invalid default types, Draft-04, and unknown elicit keywords are rejected.
+    for bad_schema in [
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "dependentSchemas": { "a": { "required": ["b"] } },
+        }),
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "pattern": "^(?:(a|a?)+\\1!|.*)$" } },
+        }),
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "default": { "nested": 1 } } },
+        }),
+        json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "object",
+            "properties": { "a": { "type": "number", "exclusiveMinimum": true, "minimum": 1 } },
+        }),
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "pattern": "x_\\p{L}{450}" } },
+        }),
+    ] {
+        let mut bad_elicit_engine = new_engine(&format!(
+            "await leary.elicit(\"bad\", {bad_schema}); return {{ ok: true }};"
+        ))?;
+        let bad_elicit_store = InMemoryStore::new();
+        let bad_elicit_step = bad_elicit_engine.start_request(
+            alice(),
+            call_with_caps(301, "deploy_project", json!({ "owner": "a" }), true, true),
+            t0,
+        );
+        let bad_elicit_res = run_in_memory(
+            &mut bad_elicit_engine,
+            bad_elicit_step,
+            &bad_elicit_store,
+            noop,
+        );
+        assert_eq!(bad_elicit_res["result"]["isError"], true, "{bad_schema}");
+    }
+
+    assert_eq!(rec_engine.active_steps(), 0);
+    assert_eq!(b_engine.active_steps(), 0);
+    assert_eq!(engine.active_steps(), 0);
     Ok(())
 }

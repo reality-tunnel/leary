@@ -1,6 +1,6 @@
 import { WasiExitError, createWasiImports } from "./wasi.js";
 
-const EXPECTED_ABI_VERSION = 1;
+const EXPECTED_ABI_VERSION = 2;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -80,11 +80,17 @@ export class WasmBridge {
       throw err;
     } finally {
       if (!this.poisoned) {
-        if (inPtr !== 0) {
-          this.exports.leary_dealloc(inPtr, input.byteLength);
-        }
-        if (outPtr !== 0 && outLen !== 0) {
-          this.exports.leary_dealloc(outPtr, outLen);
+        try {
+          if (inPtr !== 0) {
+            this.exports.leary_dealloc(inPtr, input.byteLength);
+          }
+          if (outPtr !== 0 && outLen !== 0) {
+            this.exports.leary_dealloc(outPtr, outLen);
+          }
+        } catch (err) {
+          if (err instanceof WebAssembly.RuntimeError || err instanceof WasiExitError) {
+            this.poisoned = true;
+          }
         }
       }
     }

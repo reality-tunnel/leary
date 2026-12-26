@@ -1934,6 +1934,243 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
     );
     let bad_filter = run_in_memory(&mut engine, step, &store, noop);
     assert_eq!(bad_filter["result"]["isError"], true);
+
+    // Payload schemas with $defs/$ref derive valid filter schemas.
+    let mut defs_cfg = ServerConfig {
+        name: "defs-and-bounds".to_owned(),
+        version: "0.1.0".to_owned(),
+        instructions: None,
+        tools: vec![
+            ToolConfig {
+                name: "emit_ordered".to_owned(),
+                description: None,
+                input_schema: Some(json!({ "type": "object" })),
+                handler: ToolKind::Workflow {
+                    source: r#"async (_input, leary) => {
+                        await leary.emitEvent("seq", { n: 1 });
+                        await leary.emitEvent("seq", { n: 2 });
+                        return { ok: true };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+            ToolConfig {
+                name: "wait_seq".to_owned(),
+                description: None,
+                input_schema: Some(json!({ "type": "object" })),
+                handler: ToolKind::Workflow {
+                    source: r#"async (_input, leary) => {
+                        const ev = await leary.waitEvent("seq");
+                        return { first: ev.data.n };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+            ToolConfig {
+                name: "relay".to_owned(),
+                description: None,
+                input_schema: Some(
+                    json!({ "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] }),
+                ),
+                handler: ToolKind::Workflow {
+                    source: r#"async (input, leary) => {
+                        await leary.waitEvent("hop", { n: input.n });
+                        await leary.emitEvent("hop", { n: input.n + 1 });
+                        return { done: input.n };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+            ToolConfig {
+                name: "spam_errors".to_owned(),
+                description: None,
+                input_schema: Some(json!({ "type": "object" })),
+                handler: ToolKind::Workflow {
+                    source: r#"async (_input, leary) => {
+                        let caught = 0;
+                        for (let i = 0; i < 20; i++) {
+                            try { await leary.call("missing.cap", {}); } catch { caught += 1; }
+                        }
+                        return { caught };
+                    }"#
+                    .to_owned(),
+                    typescript: false,
+                },
+            },
+        ],
+        capabilities: vec![],
+        events: vec![
+            EventConfig {
+                name: "seq".to_owned(),
+                description: None,
+                payload_schema: json!({
+                    "$defs": { "num": { "type": "integer" } },
+                    "type": "object",
+                    "properties": { "n": { "$ref": "#/$defs/num" } },
+                    "required": ["n"],
+                }),
+                filterable: Some(vec!["n".to_owned()]),
+            },
+            EventConfig {
+                name: "hop".to_owned(),
+                description: None,
+                payload_schema: json!({
+                    "type": "object",
+                    "properties": { "n": { "type": "integer" } },
+                    "required": ["n"],
+                }),
+                filterable: Some(vec!["n".to_owned()]),
+            },
+        ],
+        limits: VmLimits::default(),
+        task_ttl_ms: Some(60_000),
+        poll_interval_ms: Some(1_000),
+        claim_lease_ms: 30_000,
+        max_event_poll_limit: 50,
+        max_event_poll_bytes: 256 * 1024,
+        max_step_turns: 64,
+        max_wake_batch: 8,
+        max_active_steps: 64,
+    };
+    defs_cfg.max_step_turns = 64;
+    let mut b_engine = Engine::new(defs_cfg)?;
+    let b_store = InMemoryStore::new();
+
+    // Native run_in_memory drains emitted wakes in FIFO order (1 before 2).
+    let w_step = b_engine.start_request(
+        alice(),
+        call_with_caps(200, "wait_seq", json!({}), true, true),
+        t0,
+    );
+    let w_id = run_in_memory(&mut b_engine, w_step, &b_store, noop)["result"]["taskId"]
+        .as_str()
+        .ok_or("missing wait_seq taskId")?
+        .to_owned();
+    let e_step = b_engine.start_request(
+        alice(),
+        call_with_caps(201, "emit_ordered", json!({}), true, true),
+        t0 + 10,
+    );
+    let _ = run_in_memory(&mut b_engine, e_step, &b_store, noop);
+    assert_eq!(
+        b_store
+            .task_get(&w_id)
+            .and_then(|t| t.result)
+            .map(|r| r["structuredContent"]["first"].clone()),
+        Some(json!(1))
+    );
+
+    // Native run_in_memory bounds nested relay wake depth (stops at depth 4).
+    let mut relay_ids = Vec::new();
+    for n in 0..6 {
+        let s = b_engine.start_request(
+            alice(),
+            call_with_caps(210 + n, "relay", json!({ "n": n }), true, true),
+            t0 + 20,
+        );
+        let tid = run_in_memory(&mut b_engine, s, &b_store, noop)["result"]["taskId"]
+            .as_str()
+            .ok_or("missing relay taskId")?
+            .to_owned();
+        relay_ids.push(tid);
+    }
+    let seed = b_engine.start_ingest_event(
+        acme(),
+        "hop".to_owned(),
+        json!({ "n": 0 }),
+        None,
+        None,
+        t0 + 30,
+    );
+    let mut seed_page = run_in_memory(&mut b_engine, seed, &b_store, noop);
+    while let Some(next) = seed_page["continuation"].as_str() {
+        let step = b_engine.start_continue_wake(next, None, t0 + 30);
+        seed_page = run_in_memory(&mut b_engine, step, &b_store, noop);
+    }
+    assert_eq!(
+        b_store.task_get(&relay_ids[0]).map(|t| t.status),
+        Some(TaskStatus::Completed)
+    );
+    assert_eq!(
+        b_store.task_get(&relay_ids[5]).map(|t| t.status),
+        Some(TaskStatus::Working)
+    );
+
+    // Synchronous validation-error loop is capped instead of amplifying max_steps.
+    let spam_step = b_engine.start_request(
+        alice(),
+        call_with_caps(220, "spam_errors", json!({}), true, true),
+        t0 + 40,
+    );
+    let spam_res = run_in_memory(&mut b_engine, spam_step, &b_store, noop);
+    assert_eq!(spam_res["result"]["isError"], true);
+    assert!(
+        spam_res["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|m| m.contains("validation error limit"))
+    );
+
+    // Oversized identity is rejected before creating an undecodable continuation token.
+    let huge_scope = EventScope {
+        tenant: None,
+        subject: Some("a".repeat(600)),
+    };
+    let StepOutput::Done { response, .. } = b_engine.start_ingest_event(
+        huge_scope,
+        "seq".to_owned(),
+        json!({ "n": 1 }),
+        None,
+        None,
+        t0,
+    ) else {
+        return Err("oversized scope must reject immediately".into());
+    };
+    assert_eq!(response["code"], "invalid_scope");
+
+    // ContinueGet independently verifies stored.scope even against a misbehaving Store.
+    let seed_tok = b_engine.start_ingest_event(
+        acme(),
+        "seq".to_owned(),
+        json!({ "n": 9 }),
+        None,
+        Some(0),
+        t0 + 50,
+    );
+    let seed_res = run_in_memory(&mut b_engine, seed_tok, &b_store, noop);
+    let tok = seed_res["continuation"].as_str().ok_or("missing token")?;
+    let StepOutput::NeedEffect { step_id, .. } = b_engine.start_continue_wake(tok, None, t0 + 51)
+    else {
+        return Err("expected EventGet effect".into());
+    };
+    let wrong_scope_stored = leary::StoredEvent {
+        scope: EventScope {
+            tenant: Some("other_tenant".to_owned()),
+            subject: None,
+        },
+        record: leary::EventRecord {
+            event_id: seed_res["event"]["eventId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            name: "seq".to_owned(),
+            timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            data: json!({ "n": 9 }),
+        },
+        cursor: "1".to_owned(),
+    };
+    let StepOutput::Done { response, .. } = b_engine.resume_step(
+        step_id,
+        EffectResult::Event {
+            event: Some(wrong_scope_stored),
+        },
+    ) else {
+        return Err("mismatched eventGet scope must fail closed".into());
+    };
+    assert_eq!(response["code"], "event_not_found");
+    assert_eq!(b_engine.active_steps(), 0);
     assert_eq!(engine.active_steps(), 0);
     Ok(())
 }

@@ -66,7 +66,7 @@ enum Command {
 #[expect(unsafe_code, reason = "Wasm ABI export")]
 #[unsafe(no_mangle)]
 pub extern "C" fn leary_abi_version() -> u32 {
-    1
+    2
 }
 
 #[expect(unsafe_code, reason = "Wasm linear memory allocator")]

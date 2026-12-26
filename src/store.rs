@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use crate::mcp::{TaskStatus, elicit_input_request};
 
+const MAX_IDENTITY_BYTES: usize = 512;
+
 /// Verified caller identity supplied by the host on every request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,7 +19,12 @@ pub struct Caller {
 
 impl Caller {
     pub fn is_valid(&self) -> bool {
-        !self.subject.is_empty() && !matches!(self.tenant.as_deref(), Some(""))
+        !self.subject.is_empty()
+            && self.subject.len() <= MAX_IDENTITY_BYTES
+            && match self.tenant.as_deref() {
+                None => true,
+                Some(t) => !t.is_empty() && t.len() <= MAX_IDENTITY_BYTES,
+            }
     }
 
     pub fn event_scope(&self) -> EventScope {
@@ -48,10 +55,10 @@ impl EventScope {
     pub fn is_valid(&self) -> bool {
         matches!(
             (self.tenant.as_deref(), self.subject.as_deref()),
-            (Some(t), None) if !t.is_empty()
+            (Some(t), None) if !t.is_empty() && t.len() <= MAX_IDENTITY_BYTES
         ) || matches!(
             (self.tenant.as_deref(), self.subject.as_deref()),
-            (None, Some(s)) if !s.is_empty()
+            (None, Some(s)) if !s.is_empty() && s.len() <= MAX_IDENTITY_BYTES
         )
     }
 
@@ -231,9 +238,10 @@ pub struct EventRecord {
     pub data: Value,
 }
 
-/// A stored event together with its position in the scope's event stream.
+/// A stored event together with its scope and position in the event stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredEvent {
+    pub scope: EventScope,
     pub record: EventRecord,
     pub cursor: String,
 }
@@ -537,6 +545,7 @@ impl Store for InMemoryStore {
         let seq = event_id.strip_prefix("evt_")?.parse::<u64>().ok()?;
         let row = guard.row(seq)?;
         (row.scope == *scope && row.record.event_id == event_id).then(|| StoredEvent {
+            scope: row.scope.clone(),
             record: row.record.clone(),
             cursor: row.seq.to_string(),
         })

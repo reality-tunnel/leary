@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64URL};
@@ -27,6 +27,11 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 const MAX_ELICIT_MESSAGE_CHARS: usize = 2_048;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 const MAX_WAKE_TOKEN_CHARS: usize = 4_096;
+const MAX_STEP_TURNS_LIMIT: u32 = 256;
+const MAX_SYNC_ERROR_RESUMES: u32 = 8;
+const MAX_INLINE_WAKE_DEPTH: usize = 4;
+const MAX_WAITER_PAGE_BYTES: usize = 3 * 1024 * 1024;
+const WAITER_RECORD_OVERHEAD_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -345,8 +350,10 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: ServerConfig) -> Result<Self, ConfigError> {
         config.limits.validate().map_err(ConfigError)?;
-        if config.max_step_turns == 0 {
-            return Err(ConfigError("maxStepTurns must be >= 1".to_owned()));
+        if config.max_step_turns == 0 || config.max_step_turns > MAX_STEP_TURNS_LIMIT {
+            return Err(ConfigError(format!(
+                "maxStepTurns must be in 1..={MAX_STEP_TURNS_LIMIT}"
+            )));
         }
         if config.max_event_poll_limit == 0 {
             return Err(ConfigError("maxEventPollLimit must be >= 1".to_owned()));
@@ -499,7 +506,8 @@ impl Engine {
         self.pending.remove(&step_id);
     }
 
-    /// Compensates acknowledged claimed tasks when the host aborts a step mid-flight.
+    /// Compensates acknowledged claimed tasks when the host aborts a step mid-flight,
+    /// preserving any wake tokens already committed during the interrupted step.
     pub fn abort_step(&mut self, step_id: u64, now_ms: u64) -> StepOutput {
         let Some(step) = self.pending.remove(&step_id) else {
             return StepOutput::done(json!({ "ok": true }));
@@ -509,13 +517,18 @@ impl Engine {
         } else {
             now_ms
         };
-        let aborts = collect_claimed_aborts(step);
-        self.drive_abort_chain(aborts, effective_now)
+        let (aborts, wakes) = collect_abort_state(step);
+        self.drive_abort_chain(aborts, wakes, effective_now)
     }
 
-    fn drive_abort_chain(&mut self, mut remaining: Vec<ClaimedAbort>, now_ms: u64) -> StepOutput {
+    fn drive_abort_chain(
+        &mut self,
+        mut remaining: Vec<ClaimedAbort>,
+        wakes: Vec<String>,
+        now_ms: u64,
+    ) -> StepOutput {
         if remaining.is_empty() {
-            return StepOutput::done(json!({ "ok": true }));
+            return StepOutput::done_with(json!({ "ok": true }), wakes);
         }
         let mut abort = remaining.remove(0);
         abort.task.version = abort.task.version.saturating_add(1);
@@ -543,7 +556,14 @@ impl Engine {
             expected_version: abort.expected_version,
             task: Box::new(abort.task),
         };
-        self.park(PendingStep::AbortPersist { remaining, now_ms }, effect)
+        self.park(
+            PendingStep::AbortPersist {
+                remaining,
+                wakes,
+                now_ms,
+            },
+            effect,
+        )
     }
 
     pub fn start_request(&mut self, caller: Caller, request: Value, now_ms: u64) -> StepOutput {
@@ -633,7 +653,8 @@ impl Engine {
     /// matching waiters (`max_wake`: `Some(0)` appends only; otherwise capped at `maxWakeBatch`).
     ///
     /// With an `idempotency_key` (1..=255 bytes) the first append wins; a duplicate still fans out
-    /// using the stored event, so retrying an interrupted ingest resumes the remaining waiters.
+    /// using the stored event, so retrying an interrupted ingest resumes any un-claimed waiters
+    /// (and recovers crashed in-flight claims once `claimLeaseMs` expires).
     /// The response carries an opaque `continuation` token for [`Engine::start_continue_wake`].
     pub fn start_ingest_event(
         &mut self,
@@ -720,7 +741,16 @@ impl Engine {
     }
 
     fn page_limit(&self, max_wake: Option<usize>) -> usize {
-        max_wake.map_or(self.max_wake_batch, |n| n.min(self.max_wake_batch))
+        if max_wake == Some(0) {
+            return 0;
+        }
+        let per_waiter = self
+            .limits
+            .max_snapshot_base64_len()
+            .saturating_add(WAITER_RECORD_OVERHEAD_BYTES);
+        let safe_max = (MAX_WAITER_PAGE_BYTES / per_waiter).max(1);
+        let effective = self.max_wake_batch.min(safe_max);
+        max_wake.map_or(effective, |n| n.min(effective))
     }
 
     fn start_wake_page(
@@ -733,12 +763,8 @@ impl Engine {
         origin: WakeOrigin,
     ) -> StepOutput {
         if page_limit == 0 {
-            let continuation = WakeToken {
-                scope,
-                event_id: stored.record.event_id.clone(),
-                after_task_id,
-            }
-            .encode();
+            let continuation =
+                WakeToken::new(scope, stored.record.event_id.clone(), after_task_id).encode();
             let wake = WakeLoop {
                 event: stored.record,
                 cursor: stored.cursor,
@@ -782,9 +808,11 @@ impl Engine {
         };
 
         match step {
-            PendingStep::AbortPersist { remaining, now_ms } => {
-                self.drive_abort_chain(remaining, now_ms)
-            }
+            PendingStep::AbortPersist {
+                remaining,
+                wakes,
+                now_ms,
+            } => self.drive_abort_chain(remaining, wakes, now_ms),
 
             PendingStep::DirectTool { rpc_id } => match result {
                 EffectResult::Capability { ok, value } => {
@@ -984,8 +1012,12 @@ impl Engine {
                     cursor,
                     duplicate,
                 }) => self.start_wake_page(
-                    scope,
-                    StoredEvent { record, cursor },
+                    scope.clone(),
+                    StoredEvent {
+                        scope,
+                        record,
+                        cursor,
+                    },
                     None,
                     page_limit,
                     now_ms,
@@ -1001,7 +1033,8 @@ impl Engine {
             } => match result {
                 EffectResult::Event {
                     event: Some(stored),
-                } if stored.record.event_id == token.event_id
+                } if stored.scope == token.scope
+                    && stored.record.event_id == token.event_id
                     && self.events.contains_key(&stored.record.name) =>
                 {
                     self.start_wake_page(
@@ -1031,14 +1064,12 @@ impl Engine {
                     let page_truncated = tasks.len() > page_limit;
                     let page: Vec<TaskRecord> = tasks.into_iter().take(page_limit).collect();
                     let last_seen = page.last().map(|t| t.task_id.clone());
-                    let advanced = last_seen.is_some() && last_seen != after_task_id;
+                    let advanced = last_seen.as_deref().is_some_and(|last| {
+                        after_task_id.as_deref().is_none_or(|after| last > after)
+                    });
                     let continuation = ((has_more || page_truncated) && advanced).then(|| {
-                        WakeToken {
-                            scope: scope.clone(),
-                            event_id: stored.record.event_id.clone(),
-                            after_task_id: last_seen,
-                        }
-                        .encode()
+                        WakeToken::new(scope.clone(), stored.record.event_id.clone(), last_seen)
+                            .encode()
                     });
 
                     let event = stored.record;
@@ -1791,166 +1822,218 @@ impl Engine {
         self.drive_workflow_turn(state, turn)
     }
 
-    fn drive_workflow_turn(&mut self, mut state: WorkflowState, turn: VmTurn) -> StepOutput {
-        if state.turns >= self.max_step_turns {
-            return self.finish_workflow_infra_error(state, "workflow exceeded step limit");
-        }
-        state.turns = state.turns.saturating_add(1);
+    fn drive_workflow_turn(&mut self, mut state: WorkflowState, mut turn: VmTurn) -> StepOutput {
+        let mut sync_errors = 0u32;
+        loop {
+            if state.turns >= self.max_step_turns {
+                return self.finish_workflow_infra_error(state, "workflow exceeded step limit");
+            }
+            state.turns = state.turns.saturating_add(1);
 
-        match turn {
-            VmTurn::Done { value } => self.finish_workflow_tool_result(state, value, false),
-            VmTurn::Error { message } => self.finish_workflow_tool_result(
-                state,
-                Value::String(sanitize_error(&message)),
-                true,
-            ),
-            VmTurn::Call { name, args } => {
-                if let Err(msg) = self.validate_capability_args(&name, &args, false) {
-                    return self.resume_workflow_with_error(state, &msg);
+            let sync_err_msg = match turn {
+                VmTurn::Done { value } => {
+                    return self.finish_workflow_tool_result(state, value, false);
                 }
-                if state.needs_cancel_fence() {
-                    let task_id = state.task_id.clone();
-                    return self.park(
-                        PendingStep::WorkflowFence {
-                            state: Box::new(state),
-                            pending: FencedAction::Call { name, args },
-                        },
-                        Effect::TaskGet { task_id },
-                    );
-                }
-                self.dispatch_workflow_call(state, name, args)
-            }
-            VmTurn::EmitEvent {
-                event_name,
-                payload,
-            } => {
-                let Some(ev) = self.events.get(&event_name) else {
-                    return self.resume_workflow_with_error(
+                VmTurn::Error { message } => {
+                    return self.finish_workflow_tool_result(
                         state,
-                        &format!("unknown event type: {event_name}"),
-                    );
-                };
-                if !ev.payload_validator.is_valid(&payload) {
-                    return self.resume_workflow_with_error(
-                        state,
-                        "event payload does not match payloadSchema",
+                        Value::String(sanitize_error(&message)),
+                        true,
                     );
                 }
-                if state.needs_cancel_fence() {
-                    let task_id = state.task_id.clone();
-                    return self.park(
-                        PendingStep::WorkflowFence {
-                            state: Box::new(state),
-                            pending: FencedAction::EmitEvent {
-                                event_name,
-                                payload,
+                VmTurn::Call { name, args } => {
+                    if let Err(msg) = self.validate_capability_args(&name, &args, false) {
+                        msg
+                    } else if state.needs_cancel_fence() {
+                        let task_id = state.task_id.clone();
+                        return self.park(
+                            PendingStep::WorkflowFence {
+                                state: Box::new(state),
+                                pending: FencedAction::Call { name, args },
                             },
-                        },
-                        Effect::TaskGet { task_id },
-                    );
-                }
-                self.dispatch_workflow_emit(state, event_name, payload)
-            }
-            VmTurn::Elicit {
-                message,
-                requested_schema,
-            } => {
-                if let WorkflowMode::Fresh {
-                    rpc_id,
-                    client_caps,
-                } = &state.mode
-                    && (!client_caps.tasks || !client_caps.elicitation)
-                {
-                    let response = missing_capabilities_error(
-                        rpc_id.clone(),
-                        !client_caps.tasks,
-                        !client_caps.elicitation,
-                    );
-                    return StepOutput::done_with(response, state.pending_wakes);
-                }
-                if message.is_empty() || message.chars().count() > MAX_ELICIT_MESSAGE_CHARS {
-                    return self.resume_workflow_with_error(
-                        state,
-                        "elicitation message must be non-empty and bounded",
-                    );
-                }
-                if !validate_elicit_schema(&requested_schema) {
-                    return self.resume_workflow_with_error(
-                        state,
-                        "elicitation requestedSchema must be a valid flat JSON Schema object",
-                    );
-                }
-                let snapshot_b64 = match state.session.save() {
-                    Ok(bytes) => BASE64.encode(bytes),
-                    Err(err) => {
-                        return self.finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                            Effect::TaskGet { task_id },
+                        );
+                    } else {
+                        return self.dispatch_workflow_call(state, name, args);
                     }
-                };
-                let key = format!("req_{}", state.round.saturating_add(1));
-                let wait = WaitCondition::InputRequired {
-                    key,
-                    message: message.clone(),
+                }
+                VmTurn::EmitEvent {
+                    event_name,
+                    payload,
+                } => {
+                    let Some(ev) = self.events.get(&event_name) else {
+                        sync_errors = sync_errors.saturating_add(1);
+                        if sync_errors > MAX_SYNC_ERROR_RESUMES {
+                            return self.finish_workflow_infra_error(
+                                state,
+                                "workflow exceeded validation error limit",
+                            );
+                        }
+                        match state.session.resume(
+                            false,
+                            &Value::String(sanitize_error(&format!(
+                                "unknown event type: {event_name}"
+                            ))),
+                        ) {
+                            Ok(next) => {
+                                turn = next;
+                                continue;
+                            }
+                            Err(err) => {
+                                return self
+                                    .finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                            }
+                        }
+                    };
+                    if !ev.payload_validator.is_valid(&payload) {
+                        "event payload does not match payloadSchema".to_owned()
+                    } else if state.needs_cancel_fence() {
+                        let task_id = state.task_id.clone();
+                        return self.park(
+                            PendingStep::WorkflowFence {
+                                state: Box::new(state),
+                                pending: FencedAction::EmitEvent {
+                                    event_name,
+                                    payload,
+                                },
+                            },
+                            Effect::TaskGet { task_id },
+                        );
+                    } else {
+                        return self.dispatch_workflow_emit(state, event_name, payload);
+                    }
+                }
+                VmTurn::Elicit {
+                    message,
                     requested_schema,
-                };
-                self.persist_suspended_workflow(
-                    state,
-                    TaskStatus::InputRequired,
-                    Some(message),
-                    wait,
-                    snapshot_b64,
-                )
-            }
-            VmTurn::WaitEvent { event_name, filter } => {
-                if let WorkflowMode::Fresh {
-                    rpc_id,
-                    client_caps,
-                } = &state.mode
-                    && !client_caps.tasks
-                {
-                    let response = missing_capabilities_error(rpc_id.clone(), true, false);
-                    return StepOutput::done_with(response, state.pending_wakes);
-                }
-                let Some(ev) = self.events.get(&event_name) else {
-                    return self.resume_workflow_with_error(
-                        state,
-                        &format!("unknown event type: {event_name}"),
-                    );
-                };
-                let filter = filter.filter(|f| !f.is_null());
-                if filter
-                    .as_ref()
-                    .is_some_and(|f| !ev.filter_validator.is_valid(f))
-                {
-                    return self.resume_workflow_with_error(
-                        state,
-                        &format!("waitEvent filter does not match {event_name} inputSchema"),
-                    );
-                }
-                let snapshot_b64 = match state.session.save() {
-                    Ok(bytes) => BASE64.encode(bytes),
-                    Err(err) => {
-                        return self.finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                } => {
+                    if let WorkflowMode::Fresh {
+                        rpc_id,
+                        client_caps,
+                    } = &state.mode
+                        && (!client_caps.tasks || !client_caps.elicitation)
+                    {
+                        let response = missing_capabilities_error(
+                            rpc_id.clone(),
+                            !client_caps.tasks,
+                            !client_caps.elicitation,
+                        );
+                        return StepOutput::done_with(response, state.pending_wakes);
                     }
-                };
-                let effect = Effect::EventPoll {
-                    scope: state.caller.event_scope(),
-                    name: event_name.clone(),
-                    arguments: None,
-                    after_cursor: None,
-                    max_age_ms: None,
-                    now_ms: state.now_ms,
-                    limit: 0,
-                    max_bytes: self.max_event_poll_bytes,
-                };
-                self.park(
-                    PendingStep::WorkflowHead {
-                        state: Box::new(state),
-                        event_name,
-                        filter,
-                        snapshot_b64,
-                    },
-                    effect,
-                )
+                    if message.is_empty() || message.chars().count() > MAX_ELICIT_MESSAGE_CHARS {
+                        "elicitation message must be non-empty and bounded".to_owned()
+                    } else if !validate_elicit_schema(&requested_schema) {
+                        "elicitation requestedSchema must be a valid flat JSON Schema object"
+                            .to_owned()
+                    } else {
+                        let snapshot_b64 = match state.session.save() {
+                            Ok(bytes) => BASE64.encode(bytes),
+                            Err(err) => {
+                                return self
+                                    .finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                            }
+                        };
+                        let key = format!("req_{}", state.round.saturating_add(1));
+                        let wait = WaitCondition::InputRequired {
+                            key,
+                            message: message.clone(),
+                            requested_schema,
+                        };
+                        return self.persist_suspended_workflow(
+                            state,
+                            TaskStatus::InputRequired,
+                            Some(message),
+                            wait,
+                            snapshot_b64,
+                        );
+                    }
+                }
+                VmTurn::WaitEvent { event_name, filter } => {
+                    if let WorkflowMode::Fresh {
+                        rpc_id,
+                        client_caps,
+                    } = &state.mode
+                        && !client_caps.tasks
+                    {
+                        let response = missing_capabilities_error(rpc_id.clone(), true, false);
+                        return StepOutput::done_with(response, state.pending_wakes);
+                    }
+                    let Some(ev) = self.events.get(&event_name) else {
+                        sync_errors = sync_errors.saturating_add(1);
+                        if sync_errors > MAX_SYNC_ERROR_RESUMES {
+                            return self.finish_workflow_infra_error(
+                                state,
+                                "workflow exceeded validation error limit",
+                            );
+                        }
+                        match state.session.resume(
+                            false,
+                            &Value::String(sanitize_error(&format!(
+                                "unknown event type: {event_name}"
+                            ))),
+                        ) {
+                            Ok(next) => {
+                                turn = next;
+                                continue;
+                            }
+                            Err(err) => {
+                                return self
+                                    .finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                            }
+                        }
+                    };
+                    let filter = filter.filter(|f| !f.is_null());
+                    if filter
+                        .as_ref()
+                        .is_some_and(|f| !ev.filter_validator.is_valid(f))
+                    {
+                        format!("waitEvent filter does not match {event_name} inputSchema")
+                    } else {
+                        let snapshot_b64 = match state.session.save() {
+                            Ok(bytes) => BASE64.encode(bytes),
+                            Err(err) => {
+                                return self
+                                    .finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                            }
+                        };
+                        let effect = Effect::EventPoll {
+                            scope: state.caller.event_scope(),
+                            name: event_name.clone(),
+                            arguments: None,
+                            after_cursor: None,
+                            max_age_ms: None,
+                            now_ms: state.now_ms,
+                            limit: 0,
+                            max_bytes: self.max_event_poll_bytes,
+                        };
+                        return self.park(
+                            PendingStep::WorkflowHead {
+                                state: Box::new(state),
+                                event_name,
+                                filter,
+                                snapshot_b64,
+                            },
+                            effect,
+                        );
+                    }
+                }
+            };
+
+            sync_errors = sync_errors.saturating_add(1);
+            if sync_errors > MAX_SYNC_ERROR_RESUMES {
+                return self.finish_workflow_infra_error(
+                    state,
+                    "workflow exceeded validation error limit",
+                );
+            }
+            match state
+                .session
+                .resume(false, &Value::String(sanitize_error(&sync_err_msg)))
+            {
+                Ok(next) => turn = next,
+                Err(err) => {
+                    return self.finish_workflow_infra_error(state, &sanitize_vm_error(&err));
+                }
             }
         }
     }
@@ -2098,12 +2181,8 @@ impl Engine {
             ) => {
                 let mut state = state;
                 state.pending_wakes.push(
-                    WakeToken {
-                        scope: state.caller.event_scope(),
-                        event_id: record.event_id.clone(),
-                        after_task_id: None,
-                    }
-                    .encode(),
+                    WakeToken::new(state.caller.event_scope(), record.event_id.clone(), None)
+                        .encode(),
                 );
                 let receipt = json!({ "eventId": record.event_id, "cursor": cursor });
                 self.resume_workflow_ok(state, &receipt)
@@ -2521,20 +2600,26 @@ pub fn execute_store_effect(
 }
 
 /// Runs a step-loop to completion against a [`Store`] and capability callback, then drains any
-/// emitted-event wakeups (`StepOutput::Done.wakes`) inline before returning the response.
+/// emitted-event wakeups (`StepOutput::Done.wakes`) inline in FIFO emission order up to
+/// `MAX_INLINE_WAKE_DEPTH` before returning the response.
 pub fn run_in_memory(
     engine: &mut Engine,
     step: StepOutput,
     store: &impl Store,
     mut call_capability: impl FnMut(&str, &Caller, Value, &str) -> Result<Value, CapabilityError>,
 ) -> Value {
-    let (response, mut wakes) = drive_to_done(engine, step, store, &mut call_capability);
-    while let Some(token) = wakes.pop() {
+    let (response, wakes) = drive_to_done(engine, step, store, &mut call_capability);
+    let mut queue: VecDeque<(String, usize)> = wakes.into_iter().map(|t| (t, 0)).collect();
+    while let Some((token, depth)) = queue.pop_front() {
         let step = engine.start_continue_wake(&token, None, engine.last_now_ms);
         let (page, more) = drive_to_done(engine, step, store, &mut call_capability);
-        wakes.extend(more);
         if let Some(next) = page["continuation"].as_str() {
-            wakes.push(next.to_owned());
+            queue.push_front((next.to_owned(), depth));
+        }
+        if depth + 1 < MAX_INLINE_WAKE_DEPTH {
+            for child in more {
+                queue.push_back((child, depth + 1));
+            }
         }
     }
     response
@@ -2552,24 +2637,47 @@ fn drive_to_done(
         turns = turns.saturating_add(1);
         if turns > max_turns {
             let mut abort_step = engine.abort_step(step_id, 0);
+            let mut preserved_wakes = Vec::new();
             for _ in 0..8 {
-                let StepOutput::NeedEffect {
-                    step_id: abort_id,
-                    effect:
-                        Effect::TaskPutIfVersion {
-                            expected_version,
-                            task,
-                        },
-                } = abort_step
-                else {
-                    break;
-                };
-                let ok = store.task_put_if_version(expected_version, *task);
-                abort_step = engine.resume_step(abort_id, EffectResult::Cas { ok });
+                match abort_step {
+                    StepOutput::NeedEffect {
+                        step_id: abort_id,
+                        effect:
+                            Effect::TaskPutIfVersion {
+                                expected_version,
+                                task,
+                            },
+                    } => {
+                        let ok = store.task_put_if_version(expected_version, *task);
+                        abort_step = engine.resume_step(abort_id, EffectResult::Cas { ok });
+                    }
+                    StepOutput::Done { wakes, .. } => {
+                        preserved_wakes = wakes;
+                        abort_step = StepOutput::done(Value::Null);
+                        break;
+                    }
+                    StepOutput::NeedEffect {
+                        step_id: rem_id, ..
+                    } => {
+                        engine.cancel_step(rem_id);
+                        abort_step = StepOutput::done(Value::Null);
+                        break;
+                    }
+                }
+            }
+            if let StepOutput::NeedEffect {
+                step_id: rem_id, ..
+            } = abort_step
+            {
+                engine.cancel_step(rem_id);
+            } else if let StepOutput::Done { wakes, .. } = abort_step
+                && preserved_wakes.is_empty()
+            {
+                preserved_wakes = wakes;
             }
             return (
                 json_rpc_error(Value::Null, ERR_INTERNAL, "host step limit exceeded"),
-                Vec::new(),
+                preserved_wakes,
             );
         }
         let result = match execute_store_effect(store, effect).map_err(|e| *e) {
@@ -2606,6 +2714,7 @@ fn drive_to_done(
 enum PendingStep {
     AbortPersist {
         remaining: Vec<ClaimedAbort>,
+        wakes: Vec<String>,
         now_ms: u64,
     },
     DirectTool {
@@ -2712,13 +2821,22 @@ impl PendingStep {
     }
 }
 
-fn collect_claimed_aborts(step: PendingStep) -> Vec<ClaimedAbort> {
+fn collect_abort_state(step: PendingStep) -> (Vec<ClaimedAbort>, Vec<String>) {
     match step {
         PendingStep::WorkflowEffect { state, .. }
         | PendingStep::WorkflowFence { state, .. }
-        | PendingStep::WorkflowHead { state, .. } => state.into_claimed_aborts(),
-        PendingStep::WorkflowPersist { abort, .. } => abort.map(|a| vec![*a]).unwrap_or_default(),
-        PendingStep::AbortPersist { remaining, .. } => remaining,
+        | PendingStep::WorkflowHead { state, .. } => state.into_abort_state(),
+        PendingStep::WorkflowPersist {
+            wake, wakes, abort, ..
+        } => {
+            let mut all_wakes = wake.map(|w| w.wakes).unwrap_or_default();
+            all_wakes.extend(wakes);
+            (abort.map(|a| vec![*a]).unwrap_or_default(), all_wakes)
+        }
+        PendingStep::IngestClaimWaiter { wake, .. } => (Vec::new(), wake.wakes),
+        PendingStep::AbortPersist {
+            remaining, wakes, ..
+        } => (remaining, wakes),
         PendingStep::TaskUpdateClaim(_)
         | PendingStep::DirectTool { .. }
         | PendingStep::TaskGet { .. }
@@ -2728,8 +2846,7 @@ fn collect_claimed_aborts(step: PendingStep) -> Vec<ClaimedAbort> {
         | PendingStep::EventPoll { .. }
         | PendingStep::IngestAppend { .. }
         | PendingStep::ContinueGet { .. }
-        | PendingStep::IngestFindWaiters { .. }
-        | PendingStep::IngestClaimWaiter { .. } => Vec::new(),
+        | PendingStep::IngestFindWaiters { .. } => (Vec::new(), Vec::new()),
     }
 }
 
@@ -2807,22 +2924,27 @@ struct WakeLoop {
 
 /// Opaque, host-side cursor into an event's waiter fan-out (`base64url` JSON).
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WakeToken {
+    v: u8,
     scope: EventScope,
     event_id: String,
     after_task_id: Option<String>,
 }
 
 impl WakeToken {
+    fn new(scope: EventScope, event_id: String, after_task_id: Option<String>) -> Self {
+        Self {
+            v: 1,
+            scope,
+            event_id,
+            after_task_id,
+        }
+    }
+
     fn encode(&self) -> String {
-        let body = json!({
-            "v": 1,
-            "scope": self.scope,
-            "eventId": self.event_id,
-            "afterTaskId": self.after_task_id,
-        });
-        BASE64URL.encode(body.to_string())
+        let raw = serde_json::to_string(self).unwrap_or_default();
+        BASE64URL.encode(raw)
     }
 
     fn decode(token: &str) -> Option<Self> {
@@ -2830,12 +2952,8 @@ impl WakeToken {
             return None;
         }
         let bytes = BASE64URL.decode(token).ok()?;
-        let body: Value = serde_json::from_slice(&bytes).ok()?;
-        if body.get("v") != Some(&json!(1)) {
-            return None;
-        }
-        let parsed: Self = serde_json::from_value(body).ok()?;
-        (parsed.scope.is_valid() && !parsed.event_id.is_empty()).then_some(parsed)
+        let parsed: Self = serde_json::from_slice(&bytes).ok()?;
+        (parsed.v == 1 && parsed.scope.is_valid() && !parsed.event_id.is_empty()).then_some(parsed)
     }
 }
 
@@ -2902,34 +3020,45 @@ impl WorkflowState {
         }
     }
 
-    fn into_claimed_aborts(self) -> Vec<ClaimedAbort> {
+    fn into_abort_state(self) -> (Vec<ClaimedAbort>, Vec<String>) {
         let side_effects_started = self.side_effects_started;
         let recovered = self.recovered;
+        let pending_wakes = self.pending_wakes;
         match self.mode {
             WorkflowMode::UpdateTask {
                 expected_version,
                 prior_status,
                 base_task,
                 ..
-            } => vec![ClaimedAbort {
-                expected_version,
-                task: *base_task,
-                prior_status,
-                recovered,
-                side_effects_started,
-            }],
+            } => (
+                vec![ClaimedAbort {
+                    expected_version,
+                    task: *base_task,
+                    prior_status,
+                    recovered,
+                    side_effects_started,
+                }],
+                pending_wakes,
+            ),
             WorkflowMode::WakeTask {
                 expected_version,
                 base_task,
-                ..
-            } => vec![ClaimedAbort {
-                expected_version,
-                task: *base_task,
-                prior_status: TaskStatus::Working,
-                recovered,
-                side_effects_started,
-            }],
-            WorkflowMode::Fresh { .. } => Vec::new(),
+                wake,
+            } => {
+                let mut all_wakes = wake.wakes;
+                all_wakes.extend(pending_wakes);
+                (
+                    vec![ClaimedAbort {
+                        expected_version,
+                        task: *base_task,
+                        prior_status: TaskStatus::Working,
+                        recovered,
+                        side_effects_started,
+                    }],
+                    all_wakes,
+                )
+            }
+            WorkflowMode::Fresh { .. } => (Vec::new(), pending_wakes),
         }
     }
 }
@@ -3012,11 +3141,20 @@ fn derive_filter_schema(
             out
         }
     };
-    Ok(json!({
-        "type": "object",
-        "properties": selected,
-        "additionalProperties": false,
-    }))
+    let mut schema = serde_json::Map::new();
+    if let Some(meta) = payload_schema.get("$schema") {
+        schema.insert("$schema".to_owned(), meta.clone());
+    }
+    if let Some(defs) = payload_schema.get("$defs") {
+        schema.insert("$defs".to_owned(), defs.clone());
+    }
+    if let Some(defs) = payload_schema.get("definitions") {
+        schema.insert("definitions".to_owned(), defs.clone());
+    }
+    schema.insert("type".to_owned(), json!("object"));
+    schema.insert("properties".to_owned(), Value::Object(selected));
+    schema.insert("additionalProperties".to_owned(), json!(false));
+    Ok(Value::Object(schema))
 }
 
 fn missing_capabilities_error(id: Value, need_tasks: bool, need_elicitation: bool) -> Value {

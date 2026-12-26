@@ -100,8 +100,15 @@ export interface EventRecord {
 }
 
 export interface StoredEvent {
+  scope: EventScope;
   record: EventRecord;
   cursor: string;
+}
+
+export interface EventAppended {
+  record: EventRecord;
+  cursor: string;
+  duplicate: boolean;
 }
 
 export interface WaiterPage {
@@ -156,7 +163,7 @@ export interface LearyStore {
     eventCursor?: string | null,
   ): Awaitable<WaiterPage>;
   /** With an idempotency key the first append wins; later calls return it with `duplicate: true`. */
-  eventAppend(input: EventAppendInput): Awaitable<StoredEvent & { duplicate: boolean }>;
+  eventAppend(input: EventAppendInput): Awaitable<EventAppended>;
   eventPoll(query: EventPollQuery): Awaitable<EventPollResult>;
   /** Returns `null` unless the event exists in exactly `scope`. */
   eventGet(scope: EventScope, eventId: string): Awaitable<StoredEvent | null>;
@@ -232,7 +239,9 @@ export function workflow(definition: {
   run?: (input: never, leary: never) => Promise<unknown>;
   source?: string;
 }): WorkflowToolDefinition {
-  const source = definition.source ?? definition.run?.toString();
+  const source =
+    definition.source ??
+    (definition.run !== undefined ? normalizeWorkflowRun(definition.run.toString()) : undefined);
   if (source === undefined) {
     throw new TypeError("workflow requires `run` or `source`");
   }
@@ -242,6 +251,21 @@ export function workflow(definition: {
     inputSchema: definition.input,
     source,
   };
+}
+
+function normalizeWorkflowRun(source: string): string {
+  const trimmed = source.trimStart();
+  if (
+    trimmed.startsWith("async") &&
+    !/^async\s+(?:function\b|\()/.test(trimmed) &&
+    !/^async\s+[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
+  ) {
+    const match = /^async\s+[A-Za-z_$][\w$]*\s*\(/.exec(trimmed);
+    if (match !== null) {
+      return `async function (${trimmed.slice(match[0].length)}`;
+    }
+  }
+  return source;
 }
 
 export interface LearyOptions<
@@ -429,7 +453,7 @@ export class InMemoryStore implements LearyStore {
     return { tasks: matched, hasMore: false };
   }
 
-  eventAppend(input: EventAppendInput): StoredEvent & { duplicate: boolean } {
+  eventAppend(input: EventAppendInput): EventAppended {
     const existingSeq = input.idempotencyKey ? this.seqByKey.get(input.idempotencyKey) : undefined;
     const existing = existingSeq !== undefined ? this.events[existingSeq - 1] : undefined;
     if (existing !== undefined) {
@@ -457,10 +481,18 @@ export class InMemoryStore implements LearyStore {
   eventGet(scope: EventScope, eventId: string): StoredEvent | null {
     const seq = /^evt_(\d+)$/.exec(eventId)?.[1];
     const stored = seq !== undefined ? this.events[Number(seq) - 1] : undefined;
-    if (stored === undefined || !scopesEqual(stored.scope, scope)) {
+    if (
+      stored === undefined ||
+      stored.record.eventId !== eventId ||
+      !scopesEqual(stored.scope, scope)
+    ) {
       return null;
     }
-    return { record: structuredClone(stored.record), cursor: String(stored.seq) };
+    return {
+      scope: { ...stored.scope },
+      record: structuredClone(stored.record),
+      cursor: String(stored.seq),
+    };
   }
 
   eventPoll(input: EventPollQuery): EventPollResult {
@@ -623,20 +655,27 @@ export async function createLeary<
     return bridge;
   }
 
-  async function abortActiveStep(activeBridge: WasmBridge, stepId: number): Promise<void> {
+  async function abortActiveStep(activeBridge: WasmBridge, stepId: number): Promise<string[]> {
     if (activeBridge.isPoisoned()) {
-      return;
+      return [];
     }
+    const collectedWakes: string[] = [];
     let reply = activeBridge.call<WasmReply>({ cmd: "abort_step", stepId, nowMs: now() });
     for (let i = 0; i < 8; i++) {
-      if (!reply.ok || !reply.output || reply.output.status !== "need_effect") {
-        return;
+      if (!reply.ok || !reply.output) {
+        return collectedWakes;
+      }
+      if (reply.output.status !== "need_effect") {
+        if (reply.output.wakes) {
+          collectedWakes.push(...reply.output.wakes);
+        }
+        return collectedWakes;
       }
       const compStepId = reply.output.stepId;
       try {
         const compResult = await executeEffect(reply.output.effect, store, capabilities);
         if (activeBridge.isPoisoned()) {
-          return;
+          return collectedWakes;
         }
         reply = activeBridge.call<WasmReply>({
           cmd: "resume_step",
@@ -645,7 +684,7 @@ export async function createLeary<
         });
       } catch {
         if (activeBridge.isPoisoned()) {
-          return;
+          return collectedWakes;
         }
         reply = activeBridge.call<WasmReply>({
           cmd: "abort_step",
@@ -654,6 +693,14 @@ export async function createLeary<
         });
       }
     }
+    if (!activeBridge.isPoisoned() && reply.ok && reply.output) {
+      if (reply.output.status === "done" && reply.output.wakes) {
+        collectedWakes.push(...reply.output.wakes);
+      } else if (reply.output.status === "need_effect") {
+        activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: reply.output.stepId });
+      }
+    }
+    return collectedWakes;
   }
 
   async function drive(
@@ -711,7 +758,10 @@ export async function createLeary<
       if (activeBridge.isPoisoned()) {
         await recoverBridge(activeBridge);
       } else if (activeStepId !== null) {
-        await abortActiveStep(activeBridge, activeStepId);
+        const preservedWakes = await abortActiveStep(activeBridge, activeStepId);
+        if (preservedWakes.length > 0) {
+          await dispatchWakes(preservedWakes);
+        }
       }
       throw err;
     }
@@ -742,10 +792,14 @@ export async function createLeary<
       let currentToken: string | null = token;
       try {
         while (currentToken !== null) {
+          if (signal?.aborted) {
+            await reportWakeError(options.onWakeError, abortError(signal), currentToken);
+            break;
+          }
           const page = await runWakePage(
             { cmd: "start_continue_wake", token: currentToken },
             Number.POSITIVE_INFINITY,
-            signal,
+            undefined,
             depth + 1,
           );
           currentToken = page.continuation;
@@ -885,6 +939,8 @@ function pendingOnly(token: string): WakeResult {
   return { resumed: [], failed: [], pending: token };
 }
 
+const MAX_WASM_WAKE = 0xffff_ffff;
+
 function checkMaxWake(maxWake: number | undefined): number {
   if (maxWake === undefined || maxWake === Number.POSITIVE_INFINITY) {
     return Number.POSITIVE_INFINITY;
@@ -892,7 +948,7 @@ function checkMaxWake(maxWake: number | undefined): number {
   if (!Number.isSafeInteger(maxWake) || maxWake < 0) {
     throw new TypeError("maxWake must be a non-negative integer or Infinity");
   }
-  return maxWake;
+  return Math.min(maxWake, MAX_WASM_WAKE);
 }
 
 function abortError(signal: AbortSignal): Error {

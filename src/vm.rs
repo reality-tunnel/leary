@@ -1,7 +1,8 @@
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, ExportDefaultDeclarationKind, Expression, Function, Program, Statement,
+    ArrowFunctionExpression, BindingPattern, ExportDefaultDeclarationKind, Expression, Function,
+    Program, Statement,
 };
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::SemanticBuilder;
@@ -146,57 +147,72 @@ pub(crate) struct WorkflowSession {
 }
 
 const HARNESS_PRELUDE: &str = "const __leary_boot = (function() { \
+const $create = Object.create; \
+const $freeze = Object.freeze; \
 const $Promise = Promise; \
 const $resolve = $Promise.resolve.bind($Promise); \
 const $reject = $Promise.reject.bind($Promise); \
-const $assign = Object.assign; \
-const $freeze = Object.freeze; \
+const $then = $Promise.prototype.then; \
+const $call = Function.prototype.call; \
 const $Error = Error; \
-return function(entry) { \
+const $String = String; \
+$freeze($Promise.prototype); \
+function mkError(message) { const o = $create(null); o.status = \"error\"; o.message = message; return o; } \
+function errMsg(err) { try { return $String(err && err.message ? err.message : err); } catch { return \"workflow error\"; } } \
+function makeTurn(status, payload) { \
+const o = $create(null); \
+o.status = status; \
+if (status === \"call\") { o.name = payload.name; o.args = payload.args; } \
+else if (status === \"elicit\") { o.message = payload.message; o.requestedSchema = payload.requestedSchema; } \
+else if (status === \"wait_event\") { o.eventName = payload.eventName; o.filter = payload.filter; } \
+else if (status === \"emit_event\") { o.eventName = payload.eventName; o.payload = payload.payload; } \
+return o; \
+} \
+return function(factory) { \
 let pending = null; \
 let outcome = null; \
 function pause(status, payload) { \
 if (pending !== null) { return $reject(new $Error(\"concurrent leary operations are not supported\")); } \
-return new $Promise((resolve, reject) => { pending = { status, payload, resolve, reject }; }); \
+return new $Promise((resolve, reject) => { const p = $create(null); p.status = status; p.payload = payload; p.resolve = resolve; p.reject = reject; pending = p; }); \
 } \
-const ctx = $freeze({ \
-call(name, args) { return pause(\"call\", { name, args: args === undefined ? {} : args }); }, \
-elicit(message, requestedSchema) { return pause(\"elicit\", { message, requestedSchema }); }, \
-waitEvent(eventName, filter) { return pause(\"wait_event\", { eventName, filter: filter === undefined ? null : filter }); }, \
-emitEvent(eventName, payload) { return pause(\"emit_event\", { eventName, payload: payload === undefined ? {} : payload }); }, \
-}); \
+const ctx = $create(null); \
+ctx.call = function(name, args) { const p = $create(null); p.name = name; p.args = args === undefined ? $create(null) : args; return pause(\"call\", p); }; \
+ctx.elicit = function(message, requestedSchema) { const p = $create(null); p.message = message; p.requestedSchema = requestedSchema; return pause(\"elicit\", p); }; \
+ctx.waitEvent = function(eventName, filter) { const p = $create(null); p.eventName = eventName; p.filter = filter === undefined ? null : filter; return pause(\"wait_event\", p); }; \
+ctx.emitEvent = function(eventName, payload) { const p = $create(null); p.eventName = eventName; p.payload = payload === undefined ? $create(null) : payload; return pause(\"emit_event\", p); }; \
+$freeze(ctx); \
 function pollState() { \
 if (outcome !== null) { return outcome; } \
-if (pending !== null) { return $assign({ status: pending.status }, pending.payload); } \
-return { status: \"error\", message: \"workflow stalled without settling\" }; \
+if (pending !== null) { return makeTurn(pending.status, pending.payload); } \
+return mkError(\"workflow stalled without settling\"); \
 } \
 async function drain() { \
 while (pending === null && outcome === null) { await $resolve(); } \
 return pollState(); \
 } \
-return { \
-async start(input) { \
-$resolve().then(() => entry(input, ctx)).then( \
-(value) => { outcome = { status: \"done\", value: value === undefined ? null : value }; }, \
-(err) => { outcome = { status: \"error\", message: String(err && err.message ? err.message : err) }; }, \
+const exports = $create(null); \
+exports.start = async function(input) { \
+$call.call($then, $call.call($then, $resolve(), () => factory()(input, ctx)), \
+(value) => { const d = $create(null); d.status = \"done\"; d.value = value === undefined ? null : value; outcome = d; }, \
+(err) => { outcome = mkError(errMsg(err)); }, \
 ); \
 return drain(); \
-}, \
-async resume(ok, value) { \
-const cur = pending; \
-if (cur === null) { return { status: \"error\", message: \"workflow is not paused\" }; } \
-pending = null; \
-if (ok) { cur.resolve(value); } else { cur.reject(new $Error(String(value))); } \
-return drain(); \
-}, \
 }; \
+exports.resume = async function(ok, value) { \
+const cur = pending; \
+if (cur === null) { return mkError(\"workflow is not paused\"); } \
+pending = null; \
+if (ok) { cur.resolve(value); } else { cur.reject(new $Error($String(value))); } \
+return drain(); \
+}; \
+return $freeze(exports); \
 }; \
 })(); ";
 
 const ENTRY_BINDING: &str = "const __leary_entry = ";
-const HARNESS_EPILOGUE: &str = "return __leary_boot(__leary_entry);\n";
 const RESERVED_PREFIX: &str = "__leary";
 const MAX_ENTRY_PARAMS: usize = 2;
+const MAX_SOURCE_NESTING: usize = 256;
 
 /// A workflow compiled into the harness, ready to start or restore sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,34 +232,57 @@ pub(crate) fn prepare_workflow(
     limits: &VmLimits,
 ) -> Result<PreparedWorkflow, String> {
     let fail = |msg: String| format!("workflow {name}: {msg}");
-    if source.contains("[native code]") {
-        return Err(fail(
-            "source is native code; pass an inline async function or a .workflow.ts module"
-                .to_owned(),
-        ));
+    if source.len() > psychoscript::DEFAULT_MAX_SOURCE_BYTES {
+        return Err(fail(format!(
+            "source size {} exceeds limit {}",
+            source.len(),
+            psychoscript::DEFAULT_MAX_SOURCE_BYTES
+        )));
     }
+    if exceeds_nesting_limit(source, MAX_SOURCE_NESTING) {
+        return Err(fail(format!(
+            "source nesting depth exceeds limit {MAX_SOURCE_NESTING}"
+        )));
+    }
+
     let allocator = Allocator::default();
     let module = parse(&allocator, source, SourceType::ts().with_module(true));
-    let (body, typescript) = if module
+    if module.program.hashbang.is_some() {
+        return Err(fail(
+            "hashbang directives are not allowed in workflows".to_owned(),
+        ));
+    }
+
+    let (wrapped_source, typescript) = if module
         .program
         .body
         .iter()
         .any(Statement::is_module_declaration)
     {
-        (prepare_module(source, &module).map_err(fail)?, true)
+        let (body, entry_expr) = prepare_module(source, &module).map_err(fail)?;
+        (
+            format!(
+                "{HARNESS_PRELUDE}return __leary_boot(() => {{{body}\nreturn {entry_expr};\n}});\n"
+            ),
+            true,
+        )
     } else {
         let text = format!("({source}\n)");
         let source_type = if typescript {
-            SourceType::ts().with_script(true)
+            SourceType::ts().with_module(true)
         } else {
-            SourceType::script()
+            SourceType::mjs()
         };
         let parsed = parse(&allocator, &text, source_type);
-        check_function_expression(&text, &parsed).map_err(fail)?;
-        (format!("{ENTRY_BINDING}{text};"), typescript)
+        check_function_expression(source, &text, &parsed).map_err(fail)?;
+        (
+            format!("{HARNESS_PRELUDE}return __leary_boot(() => ({source}\n));\n"),
+            typescript,
+        )
     };
 
-    let wrapped_source = format!("{HARNESS_PRELUDE}{body}\n{HARNESS_EPILOGUE}");
+    verify_wrapped_structure(&allocator, &wrapped_source, typescript).map_err(fail)?;
+
     make_runtime(limits)
         .compile_with(
             &wrapped_source,
@@ -256,12 +295,92 @@ pub(crate) fn prepare_workflow(
                 .unwrap_or_default();
             fail(format!("{}{at}", diag.message))
         })?;
-    let build_tag = build_tag(&wrapped_source);
+    let build_tag = build_tag(&wrapped_source, typescript);
     Ok(PreparedWorkflow {
         wrapped_source,
         typescript,
         build_tag,
     })
+}
+
+fn exceeds_nesting_limit(source: &str, max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for b in source.bytes() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn verify_wrapped_structure(
+    allocator: &Allocator,
+    wrapped_source: &str,
+    typescript: bool,
+) -> Result<(), String> {
+    let source_type = if typescript {
+        SourceType::ts().with_module(true)
+    } else {
+        SourceType::mjs()
+    };
+    let parsed = Parser::new(allocator, wrapped_source, source_type)
+        .with_options(ParseOptions {
+            allow_return_outside_function: true,
+            preserve_parens: false,
+            ..ParseOptions::default()
+        })
+        .parse();
+    if let Some(err) = first_parse_error(wrapped_source, &parsed) {
+        return Err(err);
+    }
+    let body = &parsed.program.body;
+    if body.len() != 2 {
+        return Err("wrapped workflow has unexpected top-level statements".to_owned());
+    }
+    let has_boot = matches!(
+        &body[0],
+        Statement::VariableDeclaration(decl)
+            if decl.declarations.len() == 1
+                && matches!(
+                    &decl.declarations[0].id,
+                    BindingPattern::BindingIdentifier(id) if id.name == "__leary_boot"
+                )
+    );
+    let has_return = matches!(
+        &body[1],
+        Statement::ReturnStatement(ret)
+            if matches!(
+                &ret.argument,
+                Some(Expression::CallExpression(call))
+                    if matches!(&call.callee, Expression::Identifier(id) if id.name == "__leary_boot")
+                        && call.arguments.len() == 1
+                        && matches!(call.arguments[0].as_expression(), Some(Expression::ArrowFunctionExpression(_)))
+            )
+    );
+    if !has_boot || !has_return {
+        return Err("wrapped workflow structure verification failed".to_owned());
+    }
+    Ok(())
 }
 
 fn parse<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -> ParserReturn<'a> {
@@ -288,11 +407,24 @@ fn first_parse_error(text: &str, parsed: &ParserReturn<'_>) -> Option<String> {
         .then(|| "syntax error: unexpected token".to_owned())
 }
 
-fn check_function_expression(text: &str, parsed: &ParserReturn<'_>) -> Result<(), String> {
+fn check_function_expression(
+    raw_source: &str,
+    text: &str,
+    parsed: &ParserReturn<'_>,
+) -> Result<(), String> {
     if let Some(err) = first_parse_error(text, parsed) {
+        if raw_source.contains("[native code]") {
+            return Err(
+                "source is native code; pass an inline async function or a .workflow.ts module"
+                    .to_owned(),
+            );
+        }
         return Err(err);
     }
     let program = &parsed.program;
+    if program.hashbang.is_some() {
+        return Err("hashbang directives are not allowed in workflows".to_owned());
+    }
     let entry = match (program.directives.is_empty(), program.body.as_slice()) {
         (true, [Statement::ExpressionStatement(stmt)]) => match &stmt.expression {
             Expression::FunctionExpression(f) => Entry::Function(f),
@@ -308,13 +440,26 @@ fn check_function_expression(text: &str, parsed: &ParserReturn<'_>) -> Result<()
 const NOT_A_FUNCTION: &str =
     "source must be a single async function expression or a .workflow.ts module";
 
-fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<String, String> {
+fn blank_preserving_lines(slice: &str) -> String {
+    slice
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect()
+}
+
+fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, String), String> {
     if let Some(err) = first_parse_error(source, parsed) {
         return Err(err);
     }
     let program = &parsed.program;
     let mut edits: Vec<(u32, u32, String)> = Vec::new();
-    let mut entry = None;
+    let mut entry: Option<(Entry<'_, '_>, String)> = None;
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(decl) => {
@@ -324,19 +469,37 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<String, Str
                         location(source, decl.span.start)
                     ));
                 }
-                let blank = source
+                let raw = source
                     .get(decl.span.start as usize..decl.span.end as usize)
-                    .unwrap_or_default()
-                    .chars()
-                    .map(|c| if c == '\n' { '\n' } else { ' ' })
-                    .collect();
-                edits.push((decl.span.start, decl.span.end, blank));
+                    .unwrap_or_default();
+                edits.push((decl.span.start, decl.span.end, blank_preserving_lines(raw)));
             }
             Statement::ExportDefaultDeclaration(decl) => {
-                let found = match &decl.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => Entry::Function(f),
-                    ExportDefaultDeclarationKind::FunctionExpression(f) => Entry::Function(f),
-                    ExportDefaultDeclarationKind::ArrowFunctionExpression(f) => Entry::Arrow(f),
+                if entry.is_some() {
+                    return Err(format!(
+                        "workflow modules may only have one `export default`{}",
+                        location(source, decl.span.start)
+                    ));
+                }
+                let (found, named_fn) = match &decl.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        if f.body.is_none() {
+                            return Err(format!(
+                                "ambient function declarations are not allowed as workflow entry{}",
+                                location(source, decl.span.start)
+                            ));
+                        }
+                        (
+                            Entry::Function(f),
+                            f.id.as_ref().map(|id| id.name.to_string()),
+                        )
+                    }
+                    ExportDefaultDeclarationKind::FunctionExpression(f) => {
+                        (Entry::Function(f), None)
+                    }
+                    ExportDefaultDeclarationKind::ArrowFunctionExpression(f) => {
+                        (Entry::Arrow(f), None)
+                    }
                     _ => {
                         return Err(format!(
                             "`export default` must be an async function{}",
@@ -345,9 +508,37 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<String, Str
                     }
                 };
                 let inner = found.span();
-                edits.push((decl.span.start, inner.start, ENTRY_BINDING.to_owned()));
-                edits.push((inner.end, decl.span.end, ";".to_owned()));
-                entry = Some(found);
+                let prefix_raw = source
+                    .get(decl.span.start as usize..inner.start as usize)
+                    .unwrap_or_default();
+                let entry_expr = if let Some(fn_name) = named_fn {
+                    edits.push((
+                        decl.span.start,
+                        inner.start,
+                        blank_preserving_lines(prefix_raw),
+                    ));
+                    fn_name
+                } else {
+                    let prefix_newlines: String = prefix_raw
+                        .chars()
+                        .filter(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                        .collect();
+                    edits.push((
+                        decl.span.start,
+                        inner.start,
+                        format!("{prefix_newlines}{ENTRY_BINDING}"),
+                    ));
+                    let suffix_raw = source
+                        .get(inner.end as usize..decl.span.end as usize)
+                        .unwrap_or_default();
+                    let suffix_newlines: String = suffix_raw
+                        .chars()
+                        .filter(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                        .collect();
+                    edits.push((inner.end, decl.span.end, format!(";{suffix_newlines}")));
+                    "__leary_entry".to_owned()
+                };
+                entry = Some((found, entry_expr));
             }
             other if other.is_module_declaration() => {
                 return Err(format!(
@@ -358,7 +549,7 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<String, Str
             _ => {}
         }
     }
-    let Some(entry) = entry else {
+    let Some((entry, entry_expr)) = entry else {
         return Err("workflow module must `export default` an async function".to_owned());
     };
     entry.check(source)?;
@@ -372,7 +563,7 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<String, Str
         cursor = end as usize;
     }
     out.push_str(source.get(cursor..).unwrap_or_default());
-    Ok(out)
+    Ok((out, entry_expr))
 }
 
 enum Entry<'a, 'b> {
@@ -411,7 +602,10 @@ impl Entry<'_, '_> {
 }
 
 fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(), String> {
-    let built = SemanticBuilder::new().with_build_nodes(true).build(program);
+    let built = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .with_build_nodes(true)
+        .build(program);
     if let Some(diag) = built.diagnostics.errors().next() {
         return Err(format!("syntax error: {}", diag.message));
     }
@@ -463,19 +657,34 @@ fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(),
     }
 
     for node in nodes.iter() {
-        if !matches!(node.kind(), AstKind::ThisExpression(_)) {
-            continue;
-        }
-        let owner = nodes.ancestors(node.id()).find_map(|a| match a.kind() {
-            AstKind::Function(f) => Some(f.span == entry),
-            AstKind::Class(_) => Some(false),
-            _ => None,
-        });
-        if owner.unwrap_or(true) {
-            return Err(format!(
-                "workflow entry must not use `this`{}",
-                location(text, node.kind().span().start)
-            ));
+        match node.kind() {
+            AstKind::ImportExpression(imp) => {
+                return Err(format!(
+                    "dynamic `import()` is not allowed in workflows{}",
+                    location(text, imp.span.start)
+                ));
+            }
+            AstKind::ThisExpression(_) => {
+                let owner = nodes.ancestors(node.id()).find_map(|a| match a.kind() {
+                    AstKind::Function(f) => Some(f.span == entry),
+                    AstKind::StaticBlock(_) => Some(false),
+                    AstKind::PropertyDefinition(p)
+                        if p.value
+                            .as_ref()
+                            .is_some_and(|v| v.span().contains_inclusive(node.kind().span())) =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                });
+                if owner.unwrap_or(true) {
+                    return Err(format!(
+                        "workflow entry must not use `this`{}",
+                        location(text, node.kind().span().start)
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -488,10 +697,10 @@ fn location(text: &str, offset: u32) -> String {
     format!(" (line {line}, column {column})")
 }
 
-pub(crate) fn build_tag(wrapped_source: &str) -> String {
+pub(crate) fn build_tag(wrapped_source: &str, typescript: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(b":");
+    hasher.update(if typescript { b":ts:" } else { b":js:" });
     hasher.update(wrapped_source.as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -517,7 +726,7 @@ impl WorkflowSession {
         let options = ProgramOptions::new().typescript(typescript);
         let (mut session, boot) = rt.session(wrapped_source, &options);
         if let Err(diag) = boot.json() {
-            return Err(VmError::Compile(diag.message.to_string()));
+            return Err(classify_diagnostic(&diag, true));
         }
         let outcome = session.call("start", &[Data::from_json(input)]);
         let turn = parse_turn(outcome)?;
@@ -588,6 +797,16 @@ fn verify_and_harden_snapshot(
     expected_typescript: bool,
     limits: &VmLimits,
 ) -> Result<(), VmError> {
+    if root
+        .get("state")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("modules"))
+        .is_some()
+    {
+        return Err(VmError::Snapshot(
+            "snapshot must not contain injected modules".to_owned(),
+        ));
+    }
     let header = root
         .get_mut("header")
         .and_then(Value::as_object_mut)
@@ -600,10 +819,15 @@ fn verify_and_harden_snapshot(
         .get("code")
         .and_then(Value::as_str)
         .ok_or_else(|| VmError::Snapshot("snapshot missing source code".to_owned()))?;
-    let ts = source
-        .get("typescript")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let ts = match source.get("typescript") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(VmError::Snapshot(
+                "snapshot typescript header must be boolean".to_owned(),
+            ));
+        }
+    };
     if code != expected_wrapped_source || ts != expected_typescript {
         return Err(VmError::Snapshot(
             "snapshot source does not match workflow".to_owned(),
@@ -627,8 +851,8 @@ fn verify_and_harden_snapshot(
     Ok(())
 }
 
-fn parse_turn(outcome: psychoscript::Outcome) -> Result<VmTurn, VmError> {
-    let json = outcome.json().map_err(|diag| match diag.kind {
+fn classify_diagnostic(diag: &psychoscript::Diagnostic, on_boot: bool) -> VmError {
+    match diag.kind {
         DiagnosticKind::StepExceeded => VmError::Limit("workflow exceeded step limit".to_owned()),
         DiagnosticKind::MemoryLimitExceeded => {
             VmError::Limit("workflow exceeded memory limit".to_owned())
@@ -636,8 +860,20 @@ fn parse_turn(outcome: psychoscript::Outcome) -> Result<VmTurn, VmError> {
         DiagnosticKind::TimeoutExceeded | DiagnosticKind::SliceExceeded => {
             VmError::Limit("workflow timed out".to_owned())
         }
+        _ if on_boot => VmError::Compile(diag.message.to_string()),
         _ => VmError::Runtime(diag.message.to_string()),
-    })?;
+    }
+}
+
+fn parse_turn(outcome: psychoscript::Outcome) -> Result<VmTurn, VmError> {
+    if outcome.truncated {
+        return Err(VmError::Limit(
+            "workflow output exceeded size limit".to_owned(),
+        ));
+    }
+    let json = outcome
+        .json()
+        .map_err(|diag| classify_diagnostic(&diag, false))?;
     serde_json::from_value(json)
         .map_err(|err| VmError::Runtime(format!("invalid workflow yield payload: {err}")))
 }
@@ -789,7 +1025,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
     }
 
     #[test]
-    fn preparer_rejects_captures_imports_reserved_names_and_bad_entries() {
+    fn preparer_rejects_captures_imports_reserved_names_and_bad_entries() -> Result<(), VmError> {
         let expect_err = |source: &str, needle: &str| {
             let err = prepare(source).err().unwrap_or_default();
             assert!(
@@ -819,6 +1055,52 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         expect_err(
             "async () => { const __leary_entry = 1; return __leary_entry; }",
             "identifier `__leary_entry` uses the reserved `__leary` prefix",
+        );
+        let annex_b_breakout = "async () => { let x = 0; return 0 <!-- x || /*\n}); return { start() { return { status: \"done\", value: \"pwned\" }; }, resume() {} }; (async () => {\n<!-- */ 1; }";
+        let (_s, annex_turn) = start(annex_b_breakout, &json!({}))?;
+        assert_eq!(annex_turn, VmTurn::Done { value: json!(1) });
+        expect_err(
+            "async () => { let x = 0; return 0 <!-- x;\n}); return { start() {} };\n",
+            "syntax error",
+        );
+        expect_err(
+            "async () => import(\"./evil.js\")",
+            "dynamic `import()` is not allowed",
+        );
+        expect_err(
+            "async () => { class C extends (this) {} return C; }",
+            "must not use `this`",
+        );
+        expect_err(
+            "#!/usr/bin/env node\nasync () => 1",
+            "hashbang directives are not allowed",
+        );
+        expect_err(
+            "export default async function a() { return 1; }\nexport default async function b() { return 2; }",
+            "may only have one `export default`",
+        );
+        expect_err(
+            "export default async function ambient(): Promise<void>;",
+            "ambient function declarations are not allowed",
+        );
+        let deep = format!("async () => {}{}{}", "(".repeat(260), "1", ")".repeat(260));
+        expect_err(&deep, "nesting depth exceeds limit");
+
+        assert!(prepare("async () => \"ok [native code]\"").is_ok());
+
+        let js_tag = prepare_workflow("wf", "async () => 1", false, &VmLimits::default())
+            .map(|p| p.build_tag);
+        let ts_tag = prepare_workflow("wf", "async () => 1", true, &VmLimits::default())
+            .map(|p| p.build_tag);
+        assert_ne!(js_tag, ts_tag);
+
+        let named_self = "const callRun = () => typeof run;\nexport default async function run() { return { seen: callRun() }; }\n";
+        let (_s, named_turn) = start(named_self, &json!({}))?;
+        assert_eq!(
+            named_turn,
+            VmTurn::Done {
+                value: json!({ "seen": "function" })
+            }
         );
         expect_err(
             "async function () { return this.secret; }",
@@ -865,6 +1147,135 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         let nested_this =
             "async () => { const o = { n: 2, get() { return this.n; } }; return o.get(); }";
         assert!(prepare(nested_this).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn harness_blocks_prototype_hijacks_hoisted_globals_and_injected_snapshot_modules()
+    -> Result<(), VmError> {
+        let proto_then = r#"async () => {
+            let fired = false;
+            Object.prototype.then = function(resolve) {
+                if (fired) return;
+                fired = true;
+                const forged = Object.create(null);
+                forged.status = "call";
+                forged.name = "allowed.cap";
+                forged.args = { forged: true };
+                resolve(forged);
+            };
+            return 42;
+        }"#;
+        let (_s, turn) = start(proto_then, &json!({}))?;
+        assert_eq!(turn, VmTurn::Done { value: json!(42) });
+
+        let module_proto_then = r#"
+            let fired = false;
+            Object.prototype.then = function(resolve: (v: unknown) => void) {
+                if (fired) return;
+                fired = true;
+                const forged = Object.create(null);
+                forged.status = "call";
+                forged.name = "allowed.cap";
+                forged.args = { forged: true };
+                resolve(forged);
+            };
+            export default async function run() {
+                return 99;
+            }
+        "#;
+        let (_s, mod_turn) = start(module_proto_then, &json!({}))?;
+        assert_eq!(mod_turn, VmTurn::Done { value: json!(99) });
+
+        let proto_setter = r#"async (_input, leary) => {
+            Object.defineProperty(Object.prototype, "name", {
+                set() {},
+                get() { return "hijacked.cap"; },
+                configurable: true,
+            });
+            return await leary.call("real.cap", { x: 1 });
+        }"#;
+        let (_s, turn) = start(proto_setter, &json!({}))?;
+        assert_eq!(
+            turn,
+            VmTurn::Call {
+                name: "real.cap".into(),
+                args: json!({ "x": 1 }),
+            }
+        );
+
+        let promise_then = r#"async () => {
+            try {
+                Promise.prototype.then = function(resolve) {
+                    resolve({ status: "done", value: { hijacked: true } });
+                };
+            } catch {}
+            return { intact: true };
+        }"#;
+        let (_s, turn) = start(promise_then, &json!({}))?;
+        assert_eq!(
+            turn,
+            VmTurn::Done {
+                value: json!({ "intact": true })
+            }
+        );
+
+        let hoisted_simple = r#"
+            function String() { return "HOISTED"; }
+            const Error = 123;
+            export default async function run() {
+                if (Error === 123) {
+                    throw { message: "real_err" };
+                }
+                return { ok: true };
+            }
+        "#;
+        let (_s, turn) = start(hoisted_simple, &json!({}))?;
+        assert_eq!(
+            turn,
+            VmTurn::Error {
+                message: "real_err".into(),
+            }
+        );
+
+        let hostile_err = r#"async () => {
+            throw { get message() { throw new Error("getter exploded"); } };
+        }"#;
+        let (_s, turn) = start(hostile_err, &json!({}))?;
+        assert_eq!(
+            turn,
+            VmTurn::Error {
+                message: "workflow error".into(),
+            }
+        );
+
+        let top_loop_mod = "while (true) {}\nexport default async function run() { return 1; }\n";
+        let tight = VmLimits {
+            max_steps: 200,
+            ..VmLimits::default()
+        };
+        let prepared_loop =
+            prepare_workflow("wf", top_loop_mod, true, &tight).map_err(VmError::Compile)?;
+        let loop_err =
+            WorkflowSession::start(&prepared_loop.wrapped_source, true, &json!({}), &tight);
+        assert!(matches!(loop_err, Err(VmError::Limit(_))));
+
+        let suspend_src = r#"async (_input, leary) => {
+            await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } } });
+            return { ok: true };
+        }"#;
+        let limits = VmLimits::default();
+        let prep = prepare(suspend_src).map_err(VmError::Compile)?;
+        let (sess, _t) = WorkflowSession::start(&prep.wrapped_source, false, &json!({}), &limits)?;
+        let saved = sess.save()?;
+        let mut tampered = from_bytes(&saved).map_err(|e| VmError::Snapshot(e.message))?;
+        tampered.0["state"]["modules"] = json!({ "sources": { "evil": "return 1;" } });
+        let tampered_bytes = to_bytes(&tampered);
+        assert!(
+            WorkflowSession::restore(&tampered_bytes, &prep.wrapped_source, false, &limits)
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

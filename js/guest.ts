@@ -38,7 +38,11 @@ export type Infer<S> = S extends { readonly const: infer C }
                 : S extends { readonly type: "object"; readonly properties: infer P }
                   ? InferObject<
                       P,
-                      S extends { readonly required: readonly (infer R)[] } ? R : never
+                      S extends { readonly required: readonly (infer R)[] }
+                        ? string extends R
+                          ? never
+                          : R
+                        : never
                     >
                   : unknown;
 
@@ -94,6 +98,7 @@ export function defineEvents<const E extends Record<string, EventDefinition>>(ev
 /** Structural view of a `defineEvents(...)` entry, as seen from workflows. */
 export interface GuestEvent {
   readonly payload?: unknown;
+  readonly filterable?: readonly string[];
 }
 
 type CallableNames<C> = {
@@ -106,6 +111,11 @@ type CapabilityResult<D> = D extends { readonly handler: (...args: never[]) => i
   ? Jsonify<Awaited<R>>
   : unknown;
 type EventPayload<D> = D extends { readonly payload: infer S } ? Infer<S> : Record<string, unknown>;
+type EventFilter<D> = D extends { readonly filterable: readonly (infer F)[] }
+  ? string extends F
+    ? Partial<EventPayload<D>>
+    : Partial<Pick<EventPayload<D>, Extract<F, keyof EventPayload<D>>>>
+  : Partial<EventPayload<D>>;
 
 /**
  * The `leary` context handed to a workflow. `C` is the server's capability map and `E` its event map,
@@ -123,7 +133,7 @@ export interface Guest<C = Record<string, GuestCapability>, E = Record<string, G
   ): Promise<ElicitResult<[T] extends [never] ? Infer<S> : T>>;
   waitEvent<K extends keyof E & string>(
     eventName: K,
-    filter?: Partial<EventPayload<E[K]>> | null,
+    filter?: EventFilter<E[K]> | null,
   ): Promise<EventOccurrence<EventPayload<E[K]>>>;
   emitEvent<K extends keyof E & string>(
     eventName: K,

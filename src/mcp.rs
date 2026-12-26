@@ -286,25 +286,23 @@ pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> V
 }
 
 pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
+    const ALLOWED_ROOT_KEYS: &[&str] = &[
+        "$schema",
+        "type",
+        "title",
+        "description",
+        "properties",
+        "required",
+        "additionalProperties",
+    ];
     let Some(obj) = schema.as_object() else {
         return false;
     };
     if obj.get("type").and_then(Value::as_str) != Some("object") {
         return false;
     }
-    for forbidden in [
-        "$ref",
-        "$defs",
-        "definitions",
-        "patternProperties",
-        "oneOf",
-        "anyOf",
-        "allOf",
-        "not",
-    ] {
-        if obj.contains_key(forbidden) {
-            return false;
-        }
+    if obj.keys().any(|k| !ALLOWED_ROOT_KEYS.contains(&k.as_str())) {
+        return false;
     }
     if let Some(ap) = obj.get("additionalProperties")
         && !ap.is_boolean()
@@ -323,19 +321,53 @@ pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
 }
 
 fn validate_elicit_property(prop: &Value) -> bool {
+    const STRING_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "default",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "enum",
+        "oneOf",
+    ];
+    const NUMBER_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ];
+    const BOOLEAN_KEYS: &[&str] = &["type", "title", "description", "default"];
+    const ARRAY_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "default",
+        "items",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+    ];
+    const ITEM_KEYS: &[&str] = &["type", "enum", "anyOf", "title", "description"];
+
     let Some(prop_obj) = prop.as_object() else {
         return false;
     };
-    for forbidden in ["$ref", "properties", "anyOf", "allOf", "not"] {
-        if prop_obj.contains_key(forbidden) {
-            return false;
-        }
-    }
     let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
         return false;
     };
     match ty {
         "string" => {
+            if prop_obj.keys().any(|k| !STRING_KEYS.contains(&k.as_str())) {
+                return false;
+            }
             if let Some(one_of) = prop_obj.get("oneOf") {
                 if prop_obj.contains_key("enum") {
                     return false;
@@ -347,19 +379,16 @@ fn validate_elicit_property(prop: &Value) -> bool {
             }
             true
         }
-        "number" | "integer" | "boolean" => !prop_obj.contains_key("oneOf"),
+        "number" | "integer" => prop_obj.keys().all(|k| NUMBER_KEYS.contains(&k.as_str())),
+        "boolean" => prop_obj.keys().all(|k| BOOLEAN_KEYS.contains(&k.as_str())),
         "array" => {
-            if prop_obj.contains_key("oneOf") {
+            if prop_obj.keys().any(|k| !ARRAY_KEYS.contains(&k.as_str())) {
                 return false;
             }
             let Some(items) = prop_obj.get("items").and_then(Value::as_object) else {
                 return false;
             };
-            if items.contains_key("$ref")
-                || items.contains_key("properties")
-                || items.contains_key("allOf")
-                || items.contains_key("not")
-            {
+            if items.keys().any(|k| !ITEM_KEYS.contains(&k.as_str())) {
                 return false;
             }
             if let Some(any_of) = items.get("anyOf") {

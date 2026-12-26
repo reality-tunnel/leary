@@ -680,6 +680,205 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
   assert.equal(preserveStore.taskGet(w1Id)?.status, "completed");
   assert.equal(preserveStore.taskGet(bWaitId)?.status, "completed");
   assert.equal(preserveStore.taskGet(w2Id)?.status, "failed");
+
+  // Aborting while an async eventAppend is in flight still registers & preserves the wake.
+  const asyncAppendBacking = new InMemoryStore();
+  let abortDuringAppend: AbortController | null = null;
+  const asyncAppendStore: NonNullable<LearyOptions["store"]> = {
+    taskGet: (id) => asyncAppendBacking.taskGet(id),
+    taskPutIfVersion: (v, task) => asyncAppendBacking.taskPutIfVersion(v, task),
+    taskFindWaiters: (name, scope, limit, after, cursor) =>
+      asyncAppendBacking.taskFindWaiters(name, scope, limit, after, cursor),
+    eventAppend: async (input) => {
+      const out = asyncAppendBacking.eventAppend(input);
+      abortDuringAppend?.abort(new Error("client disconnected during eventAppend"));
+      await Promise.resolve();
+      return out;
+    },
+    eventPoll: (q) => asyncAppendBacking.eventPoll(q),
+    eventGet: (s, id) => asyncAppendBacking.eventGet(s, id),
+  };
+  const asyncAppendLeary = await createLeary({
+    name: "async-append-abort-test",
+    version: "0.1.0",
+    wasm,
+    store: asyncAppendStore,
+    events: { ping: {} },
+    capabilities: {
+      after_emit: { handler: () => ({ ok: true }) },
+    },
+    tools: {
+      waiter: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          const ev = await leary.waitEvent("ping");
+          return { got: ev.eventId };
+        },
+      }),
+      emitter: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          await leary.emitEvent("ping", {});
+          return await leary.call("after_emit", {});
+        },
+      }),
+    },
+  });
+  const asyncWaiter = (await startTask(asyncAppendLeary, alice, "waiter", {})).taskId;
+  abortDuringAppend = new AbortController();
+  await assert.rejects(
+    asyncAppendLeary.handleRequest(
+      alice,
+      {
+        jsonrpc: "2.0",
+        id: 40,
+        method: "tools/call",
+        params: { name: "emitter", arguments: {}, _meta: TASKS_META },
+      },
+      { signal: abortDuringAppend.signal },
+    ),
+    /client disconnected during eventAppend/,
+  );
+  assert.equal(asyncAppendLeary.activeSteps(), 0);
+  assert.equal(asyncAppendBacking.taskGet(asyncWaiter)?.status, "completed");
+
+  // continueWake validates invalid tokens even when maxWake is 0.
+  await assert.rejects(
+    asyncAppendLeary.continueWake("not-a-valid-token", { maxWake: 0 }),
+    (err: unknown) => err instanceof LearyError,
+  );
+
+  await assert.rejects(
+    createLeary({
+      name: "nesting-bomb-test",
+      version: "0.1.0",
+      wasm,
+      tools: {
+        bomb: workflow({
+          input: { type: "object" },
+          source: `// don't\nasync () => ${"(".repeat(5_000)}1${")".repeat(5_000)}`,
+        }),
+      },
+    }),
+    /nesting depth exceeds limit/,
+  );
+  await assert.rejects(
+    createLeary({
+      name: "unary-bomb-test",
+      version: "0.1.0",
+      wasm,
+      tools: {
+        bomb: workflow({
+          input: { type: "object" },
+          source: `async () => ${"!".repeat(5_000)}1`,
+        }),
+      },
+    }),
+    /nesting depth exceeds limit/,
+  );
+
+  // Oversized ABI reply during a claimed tasks/update compensates the claim & delivers wakes.
+  const oversizeStore = new InMemoryStore();
+  const oversizeLeary = await createLeary({
+    name: "oversize-abi-test",
+    version: "0.1.0",
+    wasm,
+    store: oversizeStore,
+    limits: { maxHeapBytes: 32 * 1024 * 1024, maxOutputBytes: 8 * 1024 * 1024 },
+    events: { ping: {} },
+    capabilities: {
+      big: capability({
+        input: { type: "object", properties: { blob: { type: "string" } }, required: ["blob"] },
+        handler: () => ({ ok: true }),
+      }),
+    },
+    tools: {
+      waiter: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          const ev = await leary.waitEvent("ping");
+          return { got: ev.eventId };
+        },
+      }),
+      oversize: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          await leary.elicit("go", {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+          });
+          await leary.emitEvent("ping", {});
+          let s = "x";
+          for (let i = 0; i < 22; i++) s = s + s;
+          return await leary.call("big", { blob: s });
+        },
+      }),
+    },
+  });
+  const osWaiterId = (await startTask(oversizeLeary, alice, "waiter", {})).taskId;
+  const osEmitterId = (await startTask(oversizeLeary, alice, "oversize", {})).taskId;
+  await assert.rejects(
+    oversizeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 41,
+      method: "tasks/update",
+      params: {
+        taskId: osEmitterId,
+        inputResponses: { req_1: { action: "accept", content: { ok: true } } },
+      },
+    }),
+    /ABI response exceeded size limit/,
+  );
+  assert.equal(oversizeLeary.activeSteps(), 0);
+  assert.equal(oversizeStore.taskGet(osEmitterId)?.status, "failed");
+  assert.equal(oversizeStore.taskGet(osEmitterId)?.claimedUntilMs, undefined);
+  assert.equal(oversizeStore.taskGet(osWaiterId)?.status, "completed");
+
+  // JS inline wake dispatch matches native FIFO ordering: A then B(2) beats A->B(3).
+  const fifoStore = new InMemoryStore();
+  const fifoLeary = await createLeary({
+    name: "fifo-wake-order-test",
+    version: "0.1.0",
+    wasm,
+    store: fifoStore,
+    events: {
+      a: {},
+      b: { payload: { type: "object", properties: { v: { type: "integer" } }, required: ["v"] } },
+    },
+    tools: {
+      wait_a: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          await leary.waitEvent("a");
+          await leary.emitEvent("b", { v: 3 });
+          return { ok: true };
+        },
+      }),
+      wait_b: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          const ev = await leary.waitEvent("b");
+          return { v: (ev.data as { v: number }).v };
+        },
+      }),
+      emit_ab: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          await leary.emitEvent("a", {});
+          await leary.emitEvent("b", { v: 2 });
+          return { ok: true };
+        },
+      }),
+    },
+  });
+  await startTask(fifoLeary, alice, "wait_a", {});
+  const waitBId = (await startTask(fifoLeary, alice, "wait_b", {})).taskId;
+  await startTask(fifoLeary, alice, "emit_ab", {});
+  assert.deepEqual(
+    (fifoStore.taskGet(waitBId)?.result as Record<string, unknown>)?.["structuredContent"],
+    { v: 2 },
+  );
 });
 
 const pingEvents = defineEvents({
@@ -1011,6 +1210,57 @@ test("workflow emits drain every waiter past maxWakeBatch, inline or via onWakeC
   const tail = await chainLeary.continueWake(chainErrors[0]?.token ?? "");
   assert.deepEqual(tail.resumed, [relays[4]]);
   assert.equal(statusOf(chainStore, relays[4] ?? ""), "completed");
+
+  // Abort recovery inside a nested relay preserves wakeDepth instead of resetting to 0.
+  const depthStore = new InMemoryStore();
+  const depthErrors: Array<{ message: string; token: string }> = [];
+  const depthRelays: string[] = [];
+  let relay3FailedOnce = false;
+  const origDepthPut = depthStore.taskPutIfVersion.bind(depthStore);
+  depthStore.taskPutIfVersion = (expectedVersion, task) => {
+    if (!relay3FailedOnce && task.taskId === depthRelays[3] && task.status === "completed") {
+      relay3FailedOnce = true;
+      throw new Error("relay 3 persist failure");
+    }
+    return origDepthPut(expectedVersion, task);
+  };
+  const depthLeary = await createLeary({
+    name: "depth-abort-test",
+    version: "0.1.0",
+    wasm,
+    store: depthStore,
+    events: {
+      hop: { payload: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] } },
+    },
+    onWakeError: (err, tok) => {
+      depthErrors.push({ message: err instanceof Error ? err.message : String(err), token: tok });
+    },
+    tools: {
+      relay: workflow({
+        input: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
+        async run(input, leary: LearyGuestContext) {
+          await leary.waitEvent("hop", { n: input.n });
+          await leary.emitEvent("hop", { n: input.n + 1 });
+          return { n: input.n };
+        },
+      }),
+      starter: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          await leary.emitEvent("hop", { n: 0 });
+          return { started: true };
+        },
+      }),
+    },
+  });
+  for (let n = 0; n < 6; n++) {
+    depthRelays.push((await startTask(depthLeary, alice, "relay", { n })).taskId);
+  }
+  await startTask(depthLeary, alice, "starter", {});
+  assert.equal(statusOf(depthStore, depthRelays[3] ?? ""), "failed");
+  assert.equal(statusOf(depthStore, depthRelays[4] ?? ""), "working");
+  assert.equal(statusOf(depthStore, depthRelays[5] ?? ""), "working");
+  assert.ok(depthErrors.some((e) => /inline wake depth limit exceeded/.test(e.message)));
 });
 
 test("Infer and Guest type workflow calls, elicitations, and events at compile time", () => {
@@ -1053,11 +1303,22 @@ test("Infer and Guest type workflow calls, elicitations, and events at compile t
       },
       filterable: ["id"],
     },
+    unfilterable: {
+      payload: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+      filterable: [],
+    },
   });
   const assertFiltered = async (g: Guest<Record<string, never>, typeof filteredEvents>) => {
     await g.waitEvent("alert", { id: "1" });
     // @ts-expect-error -- `secret` is not in `filterable`
     await g.waitEvent("alert", { secret: "no" });
+    await g.waitEvent("unfilterable");
+    // @ts-expect-error -- `filterable: []` forbids any filter property
+    await g.waitEvent("unfilterable", { id: "1" });
   };
   assert.equal(typeof assertFiltered, "function");
 

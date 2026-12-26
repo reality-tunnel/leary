@@ -506,8 +506,8 @@ impl Engine {
         self.pending.remove(&step_id);
     }
 
-    /// Compensates acknowledged claimed tasks when the host aborts a step mid-flight,
-    /// preserving any wake tokens already committed during the interrupted step.
+    /// Compensates acknowledged claimed tasks (and verifies in-flight claim CAS ownership via
+    /// `claim_token`) when the host aborts a step mid-flight, preserving committed wake tokens.
     pub fn abort_step(&mut self, step_id: u64, now_ms: u64) -> StepOutput {
         let Some(step) = self.pending.remove(&step_id) else {
             return StepOutput::done(json!({ "ok": true }));
@@ -517,7 +517,19 @@ impl Engine {
         } else {
             now_ms
         };
-        let (aborts, wakes) = collect_abort_state(step);
+        let (verify, aborts, wakes) = collect_abort_state(step);
+        if let Some(claim) = verify {
+            let task_id = claim.task.task_id.clone();
+            return self.park(
+                PendingStep::AbortVerifyClaim {
+                    claim: Box::new(claim),
+                    remaining: aborts,
+                    wakes,
+                    now_ms: effective_now,
+                },
+                Effect::TaskGet { task_id },
+            );
+        }
         self.drive_abort_chain(aborts, wakes, effective_now)
     }
 
@@ -542,14 +554,17 @@ impl Engine {
             abort.task.snapshot_b64 = None;
             abort.task.claimed_until_ms = None;
             abort.task.claimed_input = None;
+            abort.task.claim_token = None;
             abort.task.error = Some(error_object(ERR_INTERNAL, msg));
         } else if abort.recovered {
             abort.task.status = TaskStatus::Working;
             abort.task.claimed_until_ms = Some(0);
+            abort.task.claim_token = None;
         } else {
             abort.task.status = abort.prior_status;
             abort.task.claimed_until_ms = None;
             abort.task.claimed_input = None;
+            abort.task.claim_token = None;
         }
 
         let effect = Effect::TaskPutIfVersion {
@@ -808,6 +823,24 @@ impl Engine {
         };
 
         match step {
+            PendingStep::AbortVerifyClaim {
+                claim,
+                mut remaining,
+                wakes,
+                now_ms,
+            } => {
+                if let EffectResult::Task { task: Some(loaded) } = result
+                    && loaded.task_id == claim.task.task_id
+                    && loaded.version == claim.expected_version
+                    && loaded.status == TaskStatus::Working
+                    && claim.task.claim_token.is_some()
+                    && loaded.claim_token == claim.task.claim_token
+                {
+                    remaining.insert(0, *claim);
+                }
+                self.drive_abort_chain(remaining, wakes, now_ms)
+            }
+
             PendingStep::AbortPersist {
                 remaining,
                 wakes,
@@ -877,6 +910,7 @@ impl Engine {
                     task.snapshot_b64 = None;
                     task.claimed_until_ms = None;
                     task.claimed_input = None;
+                    task.claim_token = None;
                     let effect = Effect::TaskPutIfVersion {
                         expected_version,
                         task,
@@ -1077,8 +1111,18 @@ impl Engine {
                         .into_iter()
                         .rev()
                         .filter(|task| {
+                            let matches_claimed_event = task.claimed_until_ms.is_none()
+                                || task
+                                    .claimed_input
+                                    .as_ref()
+                                    .and_then(|v| v.get("eventId"))
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|claimed_eid| {
+                                        claimed_eid == event.event_id.as_str()
+                                    });
                             !task.is_expired(now_ms)
                                 && !task.is_claim_active(now_ms)
+                                && matches_claimed_event
                                 && task.last_event_id.as_deref() != Some(event.event_id.as_str())
                                 && scope.matches_caller(&task.caller)
                                 && task.wait.as_ref().is_some_and(|wait| {
@@ -1521,6 +1565,7 @@ impl Engine {
         claimed.last_updated_at = format_iso8601(now_ms);
         claimed.claimed_until_ms = Some(now_ms.saturating_add(self.claim_lease_ms));
         claimed.claimed_input = Some(resume_value.clone());
+        claimed.claim_token = Some(Uuid::new_v4().to_string());
 
         let effect = Effect::TaskPutIfVersion {
             expected_version,
@@ -1623,6 +1668,7 @@ impl Engine {
             claimed.last_updated_at = format_iso8601(wake.now_ms);
             claimed.claimed_until_ms = Some(wake.now_ms.saturating_add(self.claim_lease_ms));
             claimed.claimed_input = Some(resume_value.clone());
+            claimed.claim_token = Some(Uuid::new_v4().to_string());
 
             let effect = Effect::TaskPutIfVersion {
                 expected_version,
@@ -1666,7 +1712,12 @@ impl Engine {
         match result {
             EffectResult::Cas { ok: true } => {}
             EffectResult::Cas { ok: false } => return self.advance_wake_loop(wake),
-            _ => return rejected("store_error", "unexpected effect result"),
+            _ => {
+                return StepOutput::done_with(
+                    json!({ "ok": false, "code": "store_error", "error": "unexpected effect result" }),
+                    wake.wakes,
+                );
+            }
         }
 
         let now_ms = wake.now_ms;
@@ -2220,6 +2271,7 @@ impl Engine {
                     snapshot_b64: Some(snapshot_b64),
                     claimed_until_ms: None,
                     claimed_input: None,
+                    claim_token: None,
                     last_event_id: None,
                     round: state.round,
                     result: None,
@@ -2255,6 +2307,7 @@ impl Engine {
                     task.snapshot_b64 = Some(snapshot_b64);
                     task.claimed_until_ms = None;
                     task.claimed_input = None;
+                    task.claim_token = None;
                     if let Some(eid) = consumed_event_id {
                         task.last_event_id = Some(eid);
                     }
@@ -2289,6 +2342,7 @@ impl Engine {
                 task.snapshot_b64 = None;
                 task.claimed_until_ms = None;
                 task.claimed_input = None;
+                task.claim_token = None;
                 if let Some(eid) = consumed_event_id {
                     task.last_event_id = Some(eid);
                 }
@@ -2318,6 +2372,7 @@ impl Engine {
                 task.snapshot_b64 = None;
                 task.claimed_until_ms = None;
                 task.claimed_input = None;
+                task.claim_token = None;
                 task.error = Some(error_object(ERR_INTERNAL, safe));
             }),
         }
@@ -2431,6 +2486,7 @@ impl Engine {
         task.snapshot_b64 = None;
         task.claimed_until_ms = None;
         task.claimed_input = None;
+        task.claim_token = None;
         task.error = Some(error_object(ERR_INTERNAL, safe));
         let effect = Effect::TaskPutIfVersion {
             expected_version,
@@ -2642,6 +2698,13 @@ fn drive_to_done(
                 match abort_step {
                     StepOutput::NeedEffect {
                         step_id: abort_id,
+                        effect: Effect::TaskGet { task_id },
+                    } => {
+                        let task = store.task_get(&task_id).map(Box::new);
+                        abort_step = engine.resume_step(abort_id, EffectResult::Task { task });
+                    }
+                    StepOutput::NeedEffect {
+                        step_id: abort_id,
                         effect:
                             Effect::TaskPutIfVersion {
                                 expected_version,
@@ -2712,6 +2775,12 @@ fn drive_to_done(
 }
 
 enum PendingStep {
+    AbortVerifyClaim {
+        claim: Box<ClaimedAbort>,
+        remaining: Vec<ClaimedAbort>,
+        wakes: Vec<String>,
+        now_ms: u64,
+    },
     AbortPersist {
         remaining: Vec<ClaimedAbort>,
         wakes: Vec<String>,
@@ -2812,7 +2881,8 @@ impl PendingStep {
                 }
                 PersistFinish::WakeContinue { .. } => None,
             },
-            Self::AbortPersist { .. }
+            Self::AbortVerifyClaim { .. }
+            | Self::AbortPersist { .. }
             | Self::IngestAppend { .. }
             | Self::ContinueGet { .. }
             | Self::IngestFindWaiters { .. }
@@ -2821,24 +2891,63 @@ impl PendingStep {
     }
 }
 
-fn collect_abort_state(step: PendingStep) -> (Vec<ClaimedAbort>, Vec<String>) {
+fn collect_abort_state(
+    step: PendingStep,
+) -> (Option<ClaimedAbort>, Vec<ClaimedAbort>, Vec<String>) {
     match step {
         PendingStep::WorkflowEffect { state, .. }
         | PendingStep::WorkflowFence { state, .. }
-        | PendingStep::WorkflowHead { state, .. } => state.into_abort_state(),
+        | PendingStep::WorkflowHead { state, .. } => {
+            let (aborts, wakes) = state.into_abort_state();
+            (None, aborts, wakes)
+        }
         PendingStep::WorkflowPersist {
             wake, wakes, abort, ..
         } => {
             let mut all_wakes = wake.map(|w| w.wakes).unwrap_or_default();
             all_wakes.extend(wakes);
-            (abort.map(|a| vec![*a]).unwrap_or_default(), all_wakes)
+            (None, abort.map(|a| vec![*a]).unwrap_or_default(), all_wakes)
         }
-        PendingStep::IngestClaimWaiter { wake, .. } => (Vec::new(), wake.wakes),
-        PendingStep::AbortPersist {
+        PendingStep::TaskUpdateClaim(claim) => {
+            let expected_version = claim.task.version;
+            (
+                Some(ClaimedAbort {
+                    expected_version,
+                    task: claim.task,
+                    prior_status: claim.prior_status,
+                    recovered: claim.recovered,
+                    side_effects_started: false,
+                }),
+                Vec::new(),
+                Vec::new(),
+            )
+        }
+        PendingStep::IngestClaimWaiter {
+            task,
+            recovered,
+            wake,
+            ..
+        } => {
+            let expected_version = task.version;
+            (
+                Some(ClaimedAbort {
+                    expected_version,
+                    task: *task,
+                    prior_status: TaskStatus::Working,
+                    recovered,
+                    side_effects_started: false,
+                }),
+                Vec::new(),
+                wake.wakes,
+            )
+        }
+        PendingStep::AbortVerifyClaim {
             remaining, wakes, ..
-        } => (remaining, wakes),
-        PendingStep::TaskUpdateClaim(_)
-        | PendingStep::DirectTool { .. }
+        }
+        | PendingStep::AbortPersist {
+            remaining, wakes, ..
+        } => (None, remaining, wakes),
+        PendingStep::DirectTool { .. }
         | PendingStep::TaskGet { .. }
         | PendingStep::TaskUpdateLoad { .. }
         | PendingStep::TaskCancelLoad { .. }
@@ -2846,7 +2955,7 @@ fn collect_abort_state(step: PendingStep) -> (Vec<ClaimedAbort>, Vec<String>) {
         | PendingStep::EventPoll { .. }
         | PendingStep::IngestAppend { .. }
         | PendingStep::ContinueGet { .. }
-        | PendingStep::IngestFindWaiters { .. } => (Vec::new(), Vec::new()),
+        | PendingStep::IngestFindWaiters { .. } => (None, Vec::new(), Vec::new()),
     }
 }
 

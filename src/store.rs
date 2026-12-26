@@ -19,12 +19,7 @@ pub struct Caller {
 
 impl Caller {
     pub fn is_valid(&self) -> bool {
-        !self.subject.is_empty()
-            && self.subject.len() <= MAX_IDENTITY_BYTES
-            && match self.tenant.as_deref() {
-                None => true,
-                Some(t) => !t.is_empty() && t.len() <= MAX_IDENTITY_BYTES,
-            }
+        is_valid_identity(&self.subject) && self.tenant.as_deref().is_none_or(is_valid_identity)
     }
 
     pub fn event_scope(&self) -> EventScope {
@@ -55,16 +50,20 @@ impl EventScope {
     pub fn is_valid(&self) -> bool {
         matches!(
             (self.tenant.as_deref(), self.subject.as_deref()),
-            (Some(t), None) if !t.is_empty() && t.len() <= MAX_IDENTITY_BYTES
+            (Some(t), None) if is_valid_identity(t)
         ) || matches!(
             (self.tenant.as_deref(), self.subject.as_deref()),
-            (None, Some(s)) if !s.is_empty() && s.len() <= MAX_IDENTITY_BYTES
+            (None, Some(s)) if is_valid_identity(s)
         )
     }
 
     pub fn matches_caller(&self, caller: &Caller) -> bool {
         self.is_valid() && caller.is_valid() && *self == caller.event_scope()
     }
+}
+
+fn is_valid_identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_IDENTITY_BYTES && !value.chars().any(char::is_control)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +136,8 @@ pub struct TaskRecord {
     pub claimed_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_id: Option<String>,
     pub round: u32,
@@ -553,17 +554,23 @@ impl Store for InMemoryStore {
 }
 
 pub fn matches_filter(filter: &Value, data: &Value) -> bool {
+    if filter.is_null() {
+        return true;
+    }
+    matches_value(filter, data)
+}
+
+fn matches_value(filter: &Value, data: &Value) -> bool {
     match (filter, data) {
-        (Value::Null, _) => true,
         (Value::Object(f_map), Value::Object(d_map)) => f_map
             .iter()
-            .all(|(k, fv)| d_map.get(k).is_some_and(|dv| matches_filter(fv, dv))),
+            .all(|(k, fv)| d_map.get(k).is_some_and(|dv| matches_value(fv, dv))),
         (Value::Array(f_arr), Value::Array(d_arr)) => {
             f_arr.len() == d_arr.len()
                 && f_arr
                     .iter()
                     .zip(d_arr.iter())
-                    .all(|(a, b)| matches_filter(a, b))
+                    .all(|(a, b)| matches_value(a, b))
         }
         (f, d) => f == d,
     }

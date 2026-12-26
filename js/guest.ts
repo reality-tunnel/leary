@@ -114,7 +114,9 @@ type EventPayload<D> = D extends { readonly payload: infer S } ? Infer<S> : Reco
 type EventFilter<D> = D extends { readonly filterable: readonly (infer F)[] }
   ? string extends F
     ? Partial<EventPayload<D>>
-    : Partial<Pick<EventPayload<D>, Extract<F, keyof EventPayload<D>>>>
+    : [Extract<F, keyof EventPayload<D>>] extends [never]
+      ? Record<string, never>
+      : Partial<Pick<EventPayload<D>, Extract<F, keyof EventPayload<D>>>>
   : Partial<EventPayload<D>>;
 
 /**

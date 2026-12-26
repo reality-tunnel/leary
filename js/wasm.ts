@@ -59,13 +59,18 @@ export class WasmBridge {
     let inPtr = 0;
     let outPtr = 0;
     let outLen = 0;
+    let inWasm = false;
     try {
+      inWasm = true;
       inPtr = this.exports.leary_alloc(input.byteLength) >>> 0;
+      inWasm = false;
       if (inPtr === 0) {
         throw new Error(`leary.wasm refused to allocate ${input.byteLength} bytes`);
       }
       new Uint8Array(this.exports.memory.buffer, inPtr, input.byteLength).set(input);
+      inWasm = true;
       const packed = this.exports.leary_call(inPtr, input.byteLength);
+      inWasm = false;
       outPtr = Number((packed >> 32n) & 0xffff_ffffn);
       outLen = Number(packed & 0xffff_ffffn);
       if (outPtr === 0 || outLen === 0) {
@@ -74,7 +79,7 @@ export class WasmBridge {
       const outBytes = new Uint8Array(this.exports.memory.buffer, outPtr, outLen);
       return JSON.parse(decoder.decode(outBytes)) as T;
     } catch (err) {
-      if (err instanceof WebAssembly.RuntimeError || err instanceof WasiExitError) {
+      if (inWasm || err instanceof WebAssembly.RuntimeError || err instanceof WasiExitError) {
         this.poisoned = true;
       }
       throw err;
@@ -87,10 +92,8 @@ export class WasmBridge {
           if (outPtr !== 0 && outLen !== 0) {
             this.exports.leary_dealloc(outPtr, outLen);
           }
-        } catch (err) {
-          if (err instanceof WebAssembly.RuntimeError || err instanceof WasiExitError) {
-            this.poisoned = true;
-          }
+        } catch {
+          this.poisoned = true;
         }
       }
     }

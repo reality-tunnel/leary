@@ -86,6 +86,7 @@ export interface TaskRecord {
   snapshotB64?: string;
   claimedUntilMs?: number;
   claimedInput?: unknown;
+  claimToken?: string;
   lastEventId?: string;
   round: number;
   result?: unknown;
@@ -305,6 +306,11 @@ export interface LearyOptions<
 }
 
 export interface CallOptions {
+  /**
+   * Cancels this request's own in-flight work. Inline wakes for events already emitted by this
+   * request drain without inheriting `signal` so one caller's disconnect cannot fail another
+   * caller's task; use `onWakeContinuation` to offload wakes under a hard request deadline.
+   */
   signal?: AbortSignal;
 }
 
@@ -380,7 +386,7 @@ type StepOutput =
 
 type WasmReply =
   | { ok: true; output?: StepOutput; count?: number; maxHostStepTurns?: number }
-  | { ok: false; error: string };
+  | { ok: false; error: string; abortStepId?: number; wakes?: string[] };
 
 type WakePage =
   | {
@@ -663,6 +669,9 @@ export async function createLeary<
     let reply = activeBridge.call<WasmReply>({ cmd: "abort_step", stepId, nowMs: now() });
     for (let i = 0; i < 8; i++) {
       if (!reply.ok || !reply.output) {
+        if (!reply.ok && reply.wakes) {
+          collectedWakes.push(...reply.wakes);
+        }
         return collectedWakes;
       }
       if (reply.output.status !== "need_effect") {
@@ -699,6 +708,8 @@ export async function createLeary<
       } else if (reply.output.status === "need_effect") {
         activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: reply.output.stepId });
       }
+    } else if (!reply.ok && reply.wakes) {
+      collectedWakes.push(...reply.wakes);
     }
     return collectedWakes;
   }
@@ -706,6 +717,7 @@ export async function createLeary<
   async function drive(
     initialCommand: Record<string, unknown>,
     signal?: AbortSignal,
+    wakeDepth = 0,
   ): Promise<{ response: Record<string, unknown> | null; wakes: string[] }> {
     if (signal?.aborted) {
       throw abortError(signal);
@@ -713,10 +725,19 @@ export async function createLeary<
 
     const activeBridge = await ensureHealthyBridge();
     let activeStepId: number | null = null;
+    const preservedWakes: string[] = [];
 
     try {
       let reply = activeBridge.call<WasmReply>(initialCommand);
       if (!reply.ok || !reply.output) {
+        if (!reply.ok) {
+          if (reply.abortStepId !== undefined) {
+            activeStepId = reply.abortStepId;
+          }
+          if (reply.wakes) {
+            preservedWakes.push(...reply.wakes);
+          }
+        }
         throw new Error(reply.ok ? "missing step output" : reply.error);
       }
 
@@ -733,12 +754,12 @@ export async function createLeary<
           throw abortError(signal);
         }
 
-        const result = await raceWithAbort(
-          executeEffect(step.effect, store, capabilities, signal),
-          signal,
-        );
+        const isEventAppend = step.effect.kind === "event_append";
+        const result = isEventAppend
+          ? await executeEffect(step.effect, store, capabilities, signal)
+          : await raceWithAbort(executeEffect(step.effect, store, capabilities, signal), signal);
 
-        if (signal?.aborted) {
+        if (!isEventAppend && signal?.aborted) {
           throw abortError(signal);
         }
 
@@ -748,6 +769,16 @@ export async function createLeary<
           result,
         });
         if (!reply.ok || !reply.output) {
+          if (!reply.ok) {
+            if (reply.abortStepId !== undefined) {
+              activeStepId = reply.abortStepId;
+            } else if (reply.wakes !== undefined) {
+              activeStepId = null;
+            }
+            if (reply.wakes) {
+              preservedWakes.push(...reply.wakes);
+            }
+          }
           throw new Error(reply.ok ? "missing step output" : reply.error);
         }
         activeStepId = null;
@@ -758,56 +789,56 @@ export async function createLeary<
       if (activeBridge.isPoisoned()) {
         await recoverBridge(activeBridge);
       } else if (activeStepId !== null) {
-        const preservedWakes = await abortActiveStep(activeBridge, activeStepId);
-        if (preservedWakes.length > 0) {
-          await dispatchWakes(preservedWakes);
-        }
+        preservedWakes.push(...(await abortActiveStep(activeBridge, activeStepId)));
+      }
+      if (preservedWakes.length > 0) {
+        await dispatchWakes(preservedWakes, wakeDepth);
       }
       throw err;
     }
   }
 
-  async function dispatchWakes(
-    wakes: readonly string[],
-    signal?: AbortSignal,
-    depth = 0,
-  ): Promise<void> {
-    for (const token of wakes) {
+  async function dispatchWakes(wakes: readonly string[], startDepth = 0): Promise<void> {
+    const queue: Array<{ token: string; depth: number }> = wakes.map((token) => ({
+      token,
+      depth: startDepth,
+    }));
+    while (queue.length > 0) {
+      const item = queue.shift();
+      if (item === undefined) {
+        break;
+      }
       if (options.onWakeContinuation !== undefined) {
         try {
-          await options.onWakeContinuation(token);
+          await options.onWakeContinuation(item.token);
         } catch (err) {
-          await reportWakeError(options.onWakeError, err, token);
+          await reportWakeError(options.onWakeError, err, item.token);
         }
         continue;
       }
-      if (depth >= MAX_INLINE_WAKE_DEPTH) {
+      if (item.depth >= MAX_INLINE_WAKE_DEPTH) {
         await reportWakeError(
           options.onWakeError,
           new Error("inline wake depth limit exceeded"),
-          token,
+          item.token,
         );
         continue;
       }
-      let currentToken: string | null = token;
       try {
-        while (currentToken !== null) {
-          if (signal?.aborted) {
-            await reportWakeError(options.onWakeError, abortError(signal), currentToken);
-            break;
-          }
-          const page = await runWakePage(
-            { cmd: "start_continue_wake", token: currentToken },
-            Number.POSITIVE_INFINITY,
-            undefined,
-            depth + 1,
-          );
-          currentToken = page.continuation;
+        const { page, wakes: childWakes } = await runWakePage(
+          { cmd: "start_continue_wake", token: item.token },
+          Number.POSITIVE_INFINITY,
+          undefined,
+          item.depth + 1,
+        );
+        if (page.continuation !== null) {
+          queue.unshift({ token: page.continuation, depth: item.depth });
+        }
+        for (const child of childWakes) {
+          queue.push({ token: child, depth: item.depth + 1 });
         }
       } catch (err) {
-        if (currentToken !== null) {
-          await reportWakeError(options.onWakeError, err, currentToken);
-        }
+        await reportWakeError(options.onWakeError, err, item.token);
       }
     }
   }
@@ -817,10 +848,11 @@ export async function createLeary<
     budget: number,
     signal?: AbortSignal,
     wakeDepth = 0,
-  ): Promise<Extract<WakePage, { ok: true }>> {
+  ): Promise<{ page: Extract<WakePage, { ok: true }>; wakes: string[] }> {
     const { response, wakes } = await drive(
       { ...command, ...(Number.isFinite(budget) ? { maxWake: budget } : {}), nowMs: now() },
       signal,
+      wakeDepth,
     );
     const page = response as WakePage | null;
     if (page === null || !page.ok) {
@@ -833,27 +865,35 @@ export async function createLeary<
         ? new LearyError(message)
         : new Error(`leary wake failed: ${message}`);
     }
-    await dispatchWakes(wakes, signal, wakeDepth);
-    return page;
+    return { page, wakes };
   }
 
   async function drainWake(
     seed: WakeResult,
     maxWake: number,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    initialWakes: readonly string[],
   ): Promise<WakeResult> {
     const result = { resumed: [...seed.resumed], failed: [...seed.failed], pending: seed.pending };
+    const pendingWakes = [...initialWakes];
     let budget = maxWake - result.resumed.length - result.failed.length;
-    while (result.pending !== null && budget > 0) {
-      const page = await runWakePage(
-        { cmd: "start_continue_wake", token: result.pending },
-        budget,
-        signal,
-      );
-      result.resumed.push(...page.resumedTaskIds);
-      result.failed.push(...page.failedTaskIds);
-      budget -= page.resumedTaskIds.length + page.failedTaskIds.length;
-      result.pending = page.continuation;
+    try {
+      while (result.pending !== null && budget > 0) {
+        const { page, wakes } = await runWakePage(
+          { cmd: "start_continue_wake", token: result.pending },
+          budget,
+          signal,
+        );
+        pendingWakes.push(...wakes);
+        result.resumed.push(...page.resumedTaskIds);
+        result.failed.push(...page.failedTaskIds);
+        budget -= page.resumedTaskIds.length + page.failedTaskIds.length;
+        result.pending = page.continuation;
+      }
+    } finally {
+      if (pendingWakes.length > 0) {
+        await dispatchWakes(pendingWakes, 0);
+      }
     }
     return result;
   }
@@ -864,14 +904,14 @@ export async function createLeary<
         { cmd: "start_request", caller, request, nowMs: now() },
         callOptions?.signal,
       );
-      await dispatchWakes(wakes, callOptions?.signal);
+      await dispatchWakes(wakes);
       return response;
     },
 
     async ingestEvent(scope, name, data, ingestOptions) {
       const maxWake = checkMaxWake(ingestOptions?.maxWake);
       const signal = ingestOptions?.signal;
-      const first = await runWakePage(
+      const { page: first, wakes } = await runWakePage(
         {
           cmd: "start_ingest_event",
           scope,
@@ -892,7 +932,7 @@ export async function createLeary<
         failed: first.failedTaskIds,
         pending: first.continuation,
       };
-      const drained = await drainWake(seed, maxWake, signal);
+      const drained = await drainWake(seed, maxWake, signal, wakes);
       return {
         event: first.event,
         cursor: first.cursor,
@@ -901,8 +941,20 @@ export async function createLeary<
       };
     },
 
-    continueWake(token, wakeOptions) {
-      return drainWake(pendingOnly(token), checkMaxWake(wakeOptions?.maxWake), wakeOptions?.signal);
+    async continueWake(token, wakeOptions) {
+      const maxWake = checkMaxWake(wakeOptions?.maxWake);
+      const signal = wakeOptions?.signal;
+      const { page: first, wakes } = await runWakePage(
+        { cmd: "start_continue_wake", token },
+        maxWake,
+        signal,
+      );
+      const seed = {
+        resumed: first.resumedTaskIds,
+        failed: first.failedTaskIds,
+        pending: first.continuation,
+      };
+      return drainWake(seed, maxWake, signal, wakes);
     },
 
     activeSteps() {
@@ -933,10 +985,6 @@ async function reportWakeError(
   } catch {
     // Keep committed emitter replies intact even if the host's error reporter throws.
   }
-}
-
-function pendingOnly(token: string): WakeResult {
-  return { resumed: [], failed: [], pending: token };
 }
 
 const MAX_WASM_WAKE = 0xffff_ffff;
@@ -1100,19 +1148,23 @@ function scopesEqual(a: EventScope, b: EventScope): boolean {
 
 export function matchesFilter(filter: unknown, data: unknown): boolean {
   if (filter === null || filter === undefined) return true;
+  return matchesValue(filter, data);
+}
+
+function matchesValue(filter: unknown, data: unknown): boolean {
   if (Array.isArray(filter)) {
     if (!Array.isArray(data) || filter.length !== data.length) return false;
     for (let i = 0; i < filter.length; i++) {
-      if (!matchesFilter(filter[i], data[i])) return false;
+      if (!matchesValue(filter[i], data[i])) return false;
     }
     return true;
   }
-  if (typeof filter === "object") {
+  if (typeof filter === "object" && filter !== null) {
     if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
     const fObj = filter as Record<string, unknown>;
     const dObj = data as Record<string, unknown>;
     for (const [key, value] of Object.entries(fObj)) {
-      if (!Object.prototype.hasOwnProperty.call(dObj, key) || !matchesFilter(value, dObj[key])) {
+      if (!Object.prototype.hasOwnProperty.call(dObj, key) || !matchesValue(value, dObj[key])) {
         return false;
       }
     }

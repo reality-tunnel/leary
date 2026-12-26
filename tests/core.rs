@@ -933,11 +933,111 @@ fn claim_recovery_abort_cancel_fence_and_fanout_budget() -> Result<(), Box<dyn s
     );
     let _ = run_in_memory(&mut engine, cancel_step, &store, |_, _, _, _| Ok(json!({})));
     let abort_unack = engine.abort_step(unack_claim_id, t0 + 14);
-    assert!(matches!(abort_unack, StepOutput::Done { .. }));
+    assert!(matches!(
+        abort_unack,
+        StepOutput::NeedEffect {
+            effect: Effect::TaskGet { .. },
+            ..
+        }
+    ));
+    let _ = run_in_memory(&mut engine, abort_unack, &store, |_, _, _, _| Ok(json!({})));
     assert_eq!(
         store.task_get(&cancel_race_id).map(|t| t.status),
         Some(TaskStatus::Cancelled)
     );
+
+    // Aborting right after a TaskUpdateClaim CAS commits verifies claim_token and rolls it back,
+    // while a losing claimant's abort leaves the winning claimant's active claim untouched.
+    let step = engine.start_request(
+        alice(),
+        call_with_caps(191, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let claim_abort_id =
+        run_in_memory(&mut engine, step, &store, |_, _, _, _| Ok(json!([])))["result"]["taskId"]
+            .as_str()
+            .ok_or("missing claim_abort task")?
+            .to_owned();
+    let StepOutput::NeedEffect {
+        step_id: ca_get1, ..
+    } = engine.start_request(
+        alice(),
+        rpc(
+            192,
+            "tasks/update",
+            json!({
+                "taskId": claim_abort_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }),
+        ),
+        t0 + 10,
+    )
+    else {
+        return Err("expected TaskGet for claim abort".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: ca_get2, ..
+    } = engine.start_request(
+        alice(),
+        rpc(
+            193,
+            "tasks/update",
+            json!({
+                "taskId": claim_abort_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }),
+        ),
+        t0 + 10,
+    )
+    else {
+        return Err("expected second TaskGet for claim abort".into());
+    };
+    let loaded_ca = store.task_get(&claim_abort_id).ok_or("missing ca task")?;
+    let StepOutput::NeedEffect {
+        step_id: ca_winner,
+        effect:
+            Effect::TaskPutIfVersion {
+                expected_version: ca_ver,
+                task: ca_win_task,
+            },
+    } = engine.resume_step(
+        ca_get1,
+        EffectResult::Task {
+            task: Some(Box::new(loaded_ca.clone())),
+        },
+    )
+    else {
+        return Err("expected winner claim".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: ca_loser, ..
+    } = engine.resume_step(
+        ca_get2,
+        EffectResult::Task {
+            task: Some(Box::new(loaded_ca)),
+        },
+    )
+    else {
+        return Err("expected loser claim".into());
+    };
+    assert!(store.task_put_if_version(ca_ver, *ca_win_task));
+    // Loser aborts at identical timestamp/payload: distinct claim_token protects winner's claim.
+    let loser_abort = engine.abort_step(ca_loser, t0 + 11);
+    let _ = run_in_memory(&mut engine, loser_abort, &store, |_, _, _, _| Ok(json!({})));
+    assert!(
+        store
+            .task_get(&claim_abort_id)
+            .is_some_and(|t| t.is_claim_active(t0 + 11))
+    );
+    // Winner aborts before resume_step: matching claim_token rolls back cleanly.
+    let winner_abort = engine.abort_step(ca_winner, t0 + 12);
+    let _ = run_in_memory(&mut engine, winner_abort, &store, |_, _, _, _| {
+        Ok(json!({}))
+    });
+    let ca_after = store.task_get(&claim_abort_id).ok_or("missing ca after")?;
+    assert_eq!(ca_after.status, TaskStatus::InputRequired);
+    assert_eq!(ca_after.claimed_until_ms, None);
+    assert_eq!(ca_after.claim_token, None);
 
     let StepOutput::NeedEffect {
         step_id: race_a, ..
@@ -1848,12 +1948,7 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
     assert_eq!(response["code"], "invalid_token");
 
     let mut seen = Vec::new();
-    for (tenant, key) in [
-        ("a\u{1f}b", "c"),
-        ("a", "b\u{1f}c"),
-        ("a\0b", "c"),
-        ("a", "b\0c"),
-    ] {
+    for (tenant, key) in [("a:b", "c"), ("a", "b:c"), ("a\"b", "c"), ("a", "b\u{1f}c")] {
         let step = engine.start_ingest_event(
             EventScope {
                 tenant: Some(tenant.to_owned()),
@@ -1871,6 +1966,22 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
     }
     seen.dedup();
     assert_eq!(seen.len(), 4);
+
+    // Control characters in scope/caller identities are rejected so continuation tokens stay bounded.
+    let StepOutput::Done { response, .. } = engine.start_ingest_event(
+        EventScope {
+            tenant: Some("a\u{1f}b".to_owned()),
+            subject: None,
+        },
+        "deploy.finished".to_owned(),
+        json!({ "project": "x", "status": "ok" }),
+        None,
+        None,
+        t0 + 91,
+    ) else {
+        return Err("control char scope must reject immediately".into());
+    };
+    assert_eq!(response["code"], "invalid_scope");
 
     for (scope, name, data, key, code) in [
         (
@@ -2170,6 +2281,105 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         return Err("mismatched eventGet scope must fail closed".into());
     };
     assert_eq!(response["code"], "event_not_found");
+
+    // A newer event must not hijack recovery of an expired claim belonging to an earlier event.
+    let mut rec_cfg = test_config(
+        r#"
+            const e1 = await leary.waitEvent("deploy.requested");
+            const e2 = await leary.waitEvent("deploy.requested");
+            return { e1: e1.eventId, e2: e2.eventId };
+        "#,
+    );
+    rec_cfg.claim_lease_ms = 1_000;
+    let mut rec_engine = Engine::new(rec_cfg)?;
+    let rec_store = InMemoryStore::new();
+    let start_wt = rec_engine.start_request(
+        alice(),
+        call_with_caps(300, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let wt_id = run_in_memory(&mut rec_engine, start_wt, &rec_store, noop)["result"]["taskId"]
+        .as_str()
+        .ok_or("missing wt_id")?
+        .to_owned();
+    // Simulate crash right after claiming evt_1 (cancel_step leaves lease active until t0 + 1_000).
+    let mut ing1 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p1" }),
+        Some("k1".to_owned()),
+        None,
+        t0 + 10,
+    );
+    while let StepOutput::NeedEffect { step_id, effect } = ing1 {
+        let is_claim = matches!(effect, Effect::TaskPutIfVersion { .. });
+        let res = execute_store_effect(&rec_store, effect).map_err(|_| "unexpected cap")?;
+        if is_claim {
+            rec_engine.cancel_step(step_id);
+            break;
+        }
+        ing1 = rec_engine.resume_step(step_id, res);
+    }
+    // After lease expiry, ingesting evt_2 must NOT claim wt_id (its claimed_input is evt_1).
+    let ing2 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p2" }),
+        Some("k2".to_owned()),
+        None,
+        t0 + 2_000,
+    );
+    let ing2_res = run_in_memory(&mut rec_engine, ing2, &rec_store, noop);
+    assert_eq!(ing2_res["resumedTaskIds"], json!([]));
+    assert_eq!(
+        rec_store.task_get(&wt_id).and_then(|t| t.last_event_id),
+        None
+    );
+    // Retrying evt_1 recovers wt_id cleanly.
+    let retry1 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p1" }),
+        Some("k1".to_owned()),
+        None,
+        t0 + 2_100,
+    );
+    let retry1_res = run_in_memory(&mut rec_engine, retry1, &rec_store, noop);
+    assert_eq!(retry1_res["resumedTaskIds"], json!([wt_id]));
+    assert_eq!(
+        rec_store
+            .task_get(&wt_id)
+            .and_then(|t| t.last_event_id)
+            .as_deref(),
+        Some("evt_1")
+    );
+
+    // Unknown/applicator JSON Schema keywords in elicit requestedSchema are rejected.
+    let mut bad_elicit_engine = new_engine(
+        r#"
+            await leary.elicit("bad", {
+                type: "object",
+                properties: { a: { type: "string" } },
+                dependentSchemas: { a: { required: ["b"] } },
+            });
+            return { ok: true };
+        "#,
+    )?;
+    let bad_elicit_store = InMemoryStore::new();
+    let bad_elicit_step = bad_elicit_engine.start_request(
+        alice(),
+        call_with_caps(301, "deploy_project", json!({ "owner": "a" }), true, true),
+        t0,
+    );
+    let bad_elicit_res = run_in_memory(
+        &mut bad_elicit_engine,
+        bad_elicit_step,
+        &bad_elicit_store,
+        noop,
+    );
+    assert_eq!(bad_elicit_res["result"]["isError"], true);
+
+    assert_eq!(rec_engine.active_steps(), 0);
     assert_eq!(b_engine.active_steps(), 0);
     assert_eq!(engine.active_steps(), 0);
     Ok(())

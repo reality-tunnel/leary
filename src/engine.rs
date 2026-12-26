@@ -1213,12 +1213,7 @@ impl Engine {
             }
             CompiledToolKind::Workflow(prepared) => {
                 let build_tag = prepared.build_tag.clone();
-                match WorkflowSession::start(
-                    &prepared.wrapped_source,
-                    prepared.typescript,
-                    &args,
-                    &self.limits,
-                ) {
+                match WorkflowSession::start(prepared, &args, &self.limits) {
                     Ok((session, turn)) => {
                         let task_id = format!("task_{}", Uuid::new_v4());
                         let input_digest = canonical_value_digest(&args);
@@ -1807,12 +1802,7 @@ impl Engine {
                 "task snapshot could not be decoded",
             );
         };
-        let mut session = match WorkflowSession::restore(
-            &bytes,
-            &prepared.wrapped_source,
-            prepared.typescript,
-            &self.limits,
-        ) {
+        let mut session = match WorkflowSession::restore(&bytes, &prepared, &self.limits) {
             Ok(s) => s,
             Err(err) => {
                 return self.fail_claimed_task(

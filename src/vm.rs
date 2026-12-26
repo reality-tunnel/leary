@@ -8,7 +8,8 @@ use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use psychoscript::{
-    Data, DiagnosticKind, Limits, ProgramOptions, Runtime, Session, from_bytes, to_bytes,
+    CompileOptions, Compiled, Data, DiagnosticKind, Limits, ProgramOptions, Runtime, Session,
+    from_bytes, to_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -209,22 +210,24 @@ return $freeze(exports); \
 }; \
 })(); ";
 
-const ENTRY_BINDING: &str = "const __leary_entry = ";
+/// Lines the harness puts ahead of the author's first line.
+const WRAPPER_LINES: u32 = 1;
+/// No longer than `export default `, so replacing it leaves the entry function's column unchanged.
+const ENTRY_BINDING: &str = "const __leary=";
 const RESERVED_PREFIX: &str = "__leary";
 const MAX_ENTRY_PARAMS: usize = 2;
 const MAX_SOURCE_NESTING: usize = 384;
 
 /// A workflow compiled into the harness, ready to start or restore sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedWorkflow {
-    pub(crate) wrapped_source: String,
-    pub(crate) typescript: bool,
+    compiled: Compiled,
     pub(crate) build_tag: String,
 }
 
 /// Accepts either one async function expression (e.g. `run.toString()`) or a standalone
 /// `.workflow.ts` module whose only export is `export default async function`.
-/// The harness prelude occupies the first line so author line numbers are preserved.
+/// Author code keeps its own lines and columns, below [`WRAPPER_LINES`] of harness.
 pub(crate) fn prepare_workflow(
     name: &str,
     source: &str,
@@ -262,12 +265,12 @@ pub(crate) fn prepare_workflow(
         let (body, entry_expr) = prepare_module(source, &module).map_err(fail)?;
         (
             format!(
-                "{HARNESS_PRELUDE}return __leary_boot(() => {{{body}\nreturn {entry_expr};\n}});\n"
+                "{HARNESS_PRELUDE}return __leary_boot(() => {{\n{body}\nreturn {entry_expr};\n}});\n"
             ),
             true,
         )
     } else {
-        let text = format!("({source}\n)");
+        let text = format!("(\n{source}\n)");
         let source_type = if typescript {
             SourceType::ts().with_module(true)
         } else {
@@ -276,17 +279,19 @@ pub(crate) fn prepare_workflow(
         let parsed = parse(&allocator, &text, source_type);
         check_function_expression(source, &text, &parsed).map_err(fail)?;
         (
-            format!("{HARNESS_PRELUDE}return __leary_boot(() => ({source}\n));\n"),
+            format!("{HARNESS_PRELUDE}return __leary_boot(() => (\n{source}\n));\n"),
             typescript,
         )
     };
 
     verify_wrapped_structure(&allocator, &wrapped_source, typescript).map_err(fail)?;
 
-    make_runtime(limits)
+    let compiled = make_runtime(limits)
         .compile_with(
             &wrapped_source,
-            &psychoscript::CompileOptions::new().typescript(typescript),
+            &CompileOptions::new()
+                .typescript(typescript)
+                .line_offset(WRAPPER_LINES),
         )
         .map_err(|diag| {
             let at = diag
@@ -297,8 +302,7 @@ pub(crate) fn prepare_workflow(
         })?;
     let build_tag = build_tag(&wrapped_source, typescript);
     Ok(PreparedWorkflow {
-        wrapped_source,
-        typescript,
+        compiled,
         build_tag,
     })
 }
@@ -992,7 +996,7 @@ fn verify_wrapped_structure(
             ..ParseOptions::default()
         })
         .parse();
-    if let Some(err) = first_parse_error(wrapped_source, &parsed) {
+    if let Some(err) = first_parse_error(AuthorText::wrapped(wrapped_source), &parsed) {
         return Err(err);
     }
     let body = &parsed.program.body;
@@ -1034,13 +1038,13 @@ fn parse<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -
         .parse()
 }
 
-fn first_parse_error(text: &str, parsed: &ParserReturn<'_>) -> Option<String> {
+fn first_parse_error(text: AuthorText<'_>, parsed: &ParserReturn<'_>) -> Option<String> {
     if let Some(diag) = parsed.diagnostics.errors().next() {
         let at = diag
             .labels
             .as_ref()
             .first()
-            .map(|label| location(text, label.offset()))
+            .map(|label| text.location(label.offset()))
             .unwrap_or_default();
         return Some(format!("syntax error: {}{at}", diag.message));
     }
@@ -1054,6 +1058,7 @@ fn check_function_expression(
     text: &str,
     parsed: &ParserReturn<'_>,
 ) -> Result<(), String> {
+    let text = AuthorText::wrapped(text);
     if let Some(err) = first_parse_error(text, parsed) {
         if raw_source.contains("[native code]") {
             return Err(
@@ -1082,21 +1087,25 @@ fn check_function_expression(
 const NOT_A_FUNCTION: &str =
     "source must be a single async function expression or a .workflow.ts module";
 
-fn blank_preserving_lines(slice: &str) -> String {
+fn blank_preserving_positions(slice: &str) -> String {
     slice
         .chars()
-        .map(|c| {
+        .flat_map(|c| {
             if matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                c
+                std::iter::repeat_n(c, 1)
             } else {
-                ' '
+                std::iter::repeat_n(' ', c.len_utf16())
             }
         })
         .collect()
 }
 
 fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, String), String> {
-    if let Some(err) = first_parse_error(source, parsed) {
+    let text = AuthorText {
+        code: source,
+        line_offset: 0,
+    };
+    if let Some(err) = first_parse_error(text, parsed) {
         return Err(err);
     }
     let program = &parsed.program;
@@ -1108,19 +1117,23 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, St
                 if !decl.import_kind.is_type() {
                     return Err(format!(
                         "value imports are not allowed in workflows; use `import type`{}",
-                        location(source, decl.span.start)
+                        text.location(decl.span.start)
                     ));
                 }
                 let raw = source
                     .get(decl.span.start as usize..decl.span.end as usize)
                     .unwrap_or_default();
-                edits.push((decl.span.start, decl.span.end, blank_preserving_lines(raw)));
+                edits.push((
+                    decl.span.start,
+                    decl.span.end,
+                    blank_preserving_positions(raw),
+                ));
             }
             Statement::ExportDefaultDeclaration(decl) => {
                 if entry.is_some() {
                     return Err(format!(
                         "workflow modules may only have one `export default`{}",
-                        location(source, decl.span.start)
+                        text.location(decl.span.start)
                     ));
                 }
                 let (found, named_fn) = match &decl.declaration {
@@ -1128,7 +1141,7 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, St
                         if f.body.is_none() {
                             return Err(format!(
                                 "ambient function declarations are not allowed as workflow entry{}",
-                                location(source, decl.span.start)
+                                text.location(decl.span.start)
                             ));
                         }
                         (
@@ -1145,7 +1158,7 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, St
                     _ => {
                         return Err(format!(
                             "`export default` must be an async function{}",
-                            location(source, decl.span.start)
+                            text.location(decl.span.start)
                         ));
                     }
                 };
@@ -1153,39 +1166,37 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, St
                 let prefix_raw = source
                     .get(decl.span.start as usize..inner.start as usize)
                     .unwrap_or_default();
+                let prefix = blank_preserving_positions(prefix_raw);
                 let entry_expr = if let Some(fn_name) = named_fn {
-                    edits.push((
-                        decl.span.start,
-                        inner.start,
-                        blank_preserving_lines(prefix_raw),
-                    ));
+                    edits.push((decl.span.start, inner.start, prefix));
                     fn_name
                 } else {
-                    let prefix_newlines: String = prefix_raw
-                        .chars()
-                        .filter(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-                        .collect();
+                    let (first, rest) = prefix.split_at(
+                        prefix
+                            .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                            .unwrap_or(prefix.len()),
+                    );
+                    let width = first.chars().count();
                     edits.push((
                         decl.span.start,
                         inner.start,
-                        format!("{prefix_newlines}{ENTRY_BINDING}"),
+                        format!("{ENTRY_BINDING:<width$}{rest}"),
                     ));
-                    let suffix_raw = source
-                        .get(inner.end as usize..decl.span.end as usize)
-                        .unwrap_or_default();
-                    let suffix_newlines: String = suffix_raw
-                        .chars()
-                        .filter(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
-                        .collect();
-                    edits.push((inner.end, decl.span.end, format!(";{suffix_newlines}")));
-                    "__leary_entry".to_owned()
+                    let suffix = blank_preserving_positions(
+                        source
+                            .get(inner.end as usize..decl.span.end as usize)
+                            .unwrap_or_default(),
+                    );
+                    let suffix = suffix.strip_prefix(' ').unwrap_or(&suffix);
+                    edits.push((inner.end, decl.span.end, format!(";{suffix}")));
+                    "__leary".to_owned()
                 };
                 entry = Some((found, entry_expr));
             }
             other if other.is_module_declaration() => {
                 return Err(format!(
                     "workflow modules may only `export default` one async function{}",
-                    location(source, other.span().start)
+                    text.location(other.span().start)
                 ));
             }
             _ => {}
@@ -1194,8 +1205,8 @@ fn prepare_module(source: &str, parsed: &ParserReturn<'_>) -> Result<(String, St
     let Some((entry, entry_expr)) = entry else {
         return Err("workflow module must `export default` an async function".to_owned());
     };
-    entry.check(source)?;
-    check_semantics(source, program, entry.span())?;
+    entry.check(text)?;
+    check_semantics(text, program, entry.span())?;
 
     let mut out = String::with_capacity(source.len() + ENTRY_BINDING.len());
     let mut cursor = 0usize;
@@ -1221,12 +1232,12 @@ impl Entry<'_, '_> {
         }
     }
 
-    fn check(&self, text: &str) -> Result<(), String> {
+    fn check(&self, text: AuthorText<'_>) -> Result<(), String> {
         let (is_async, is_generator, params) = match self {
             Self::Function(f) => (f.r#async, f.generator, &f.params),
             Self::Arrow(f) => (f.r#async, false, &f.params),
         };
-        let at = location(text, self.span().start);
+        let at = text.location(self.span().start);
         if !is_async {
             return Err(format!("workflow entry must be an async function{at}"));
         }
@@ -1243,7 +1254,7 @@ impl Entry<'_, '_> {
     }
 }
 
-fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(), String> {
+fn check_semantics(text: AuthorText<'_>, program: &Program<'_>, entry: Span) -> Result<(), String> {
     let built = SemanticBuilder::new()
         .with_check_syntax_error(true)
         .with_build_nodes(true)
@@ -1262,7 +1273,7 @@ fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(),
         return Err(format!(
             "identifier `{}` uses the reserved `{RESERVED_PREFIX}` prefix{}",
             scoping.symbol_name(reserved),
-            location(text, scoping.symbol_span(reserved).start)
+            text.location(scoping.symbol_span(reserved).start)
         ));
     }
 
@@ -1294,7 +1305,7 @@ fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(),
     if let Some((at, name)) = unresolved.first() {
         return Err(format!(
             "`{name}` is not defined inside the workflow; workflows run in a sandbox and cannot capture outer variables{}",
-            location(text, *at)
+            text.location(*at)
         ));
     }
 
@@ -1303,7 +1314,7 @@ fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(),
             AstKind::ImportExpression(imp) => {
                 return Err(format!(
                     "dynamic `import()` is not allowed in workflows{}",
-                    location(text, imp.span.start)
+                    text.location(imp.span.start)
                 ));
             }
             AstKind::ThisExpression(_) => {
@@ -1322,7 +1333,7 @@ fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(),
                 if owner.unwrap_or(true) {
                     return Err(format!(
                         "workflow entry must not use `this`{}",
-                        location(text, node.kind().span().start)
+                        text.location(node.kind().span().start)
                     ));
                 }
             }
@@ -1332,11 +1343,32 @@ fn check_semantics(text: &str, program: &Program<'_>, entry: Span) -> Result<(),
     Ok(())
 }
 
-fn location(text: &str, offset: u32) -> String {
-    let prefix = text.get(..offset as usize).unwrap_or(text);
-    let line = prefix.matches('\n').count() + 1;
-    let column = prefix.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-    format!(" (line {line}, column {column})")
+#[derive(Clone, Copy)]
+struct AuthorText<'a> {
+    code: &'a str,
+    line_offset: u32,
+}
+
+impl<'a> AuthorText<'a> {
+    fn wrapped(code: &'a str) -> Self {
+        Self {
+            code,
+            line_offset: WRAPPER_LINES,
+        }
+    }
+
+    fn location(self, offset: u32) -> String {
+        let prefix = self.code.get(..offset as usize).unwrap_or(self.code);
+        let line = (prefix.matches('\n').count() + 1)
+            .saturating_sub(self.line_offset as usize)
+            .max(1);
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .map_or(0, |l| l.encode_utf16().count())
+            + 1;
+        format!(" (line {line}, column {column})")
+    }
 }
 
 pub(crate) fn build_tag(wrapped_source: &str, typescript: bool) -> String {
@@ -1351,6 +1383,7 @@ fn make_runtime(limits: &VmLimits) -> Runtime {
     Runtime::make().limits(Limits {
         timeout_ms: Some(limits.timeout_ms),
         max_output_bytes: Some(limits.max_output_bytes),
+        max_result_bytes: Some(limits.max_output_bytes),
         max_heap_bytes: Some(limits.max_heap_bytes),
         max_steps: Some(limits.max_steps),
         ..Limits::default()
@@ -1359,14 +1392,12 @@ fn make_runtime(limits: &VmLimits) -> Runtime {
 
 impl WorkflowSession {
     pub(crate) fn start(
-        wrapped_source: &str,
-        typescript: bool,
+        prepared: &PreparedWorkflow,
         input: &Value,
         limits: &VmLimits,
     ) -> Result<(Self, VmTurn), VmError> {
         let rt = make_runtime(limits);
-        let options = ProgramOptions::new().typescript(typescript);
-        let (mut session, boot) = rt.session(wrapped_source, &options);
+        let (mut session, boot) = rt.session(&prepared.compiled, &ProgramOptions::new());
         if let Err(diag) = boot.json() {
             return Err(classify_diagnostic(&diag, true));
         }
@@ -1405,8 +1436,7 @@ impl WorkflowSession {
 
     pub(crate) fn restore(
         bytes: &[u8],
-        expected_wrapped_source: &str,
-        expected_typescript: bool,
+        prepared: &PreparedWorkflow,
         limits: &VmLimits,
     ) -> Result<Self, VmError> {
         if bytes.len() > limits.max_snapshot_bytes {
@@ -1416,12 +1446,7 @@ impl WorkflowSession {
             });
         }
         let mut snapshot = from_bytes(bytes).map_err(|err| VmError::Snapshot(err.message))?;
-        verify_and_harden_snapshot(
-            &mut snapshot.0,
-            expected_wrapped_source,
-            expected_typescript,
-            limits,
-        )?;
+        verify_and_harden_snapshot(&mut snapshot.0, &prepared.compiled, limits)?;
         let rt = make_runtime(limits);
         let session = rt
             .restore_session(&snapshot)
@@ -1435,8 +1460,7 @@ impl WorkflowSession {
 
 fn verify_and_harden_snapshot(
     root: &mut Value,
-    expected_wrapped_source: &str,
-    expected_typescript: bool,
+    expected: &Compiled,
     limits: &VmLimits,
 ) -> Result<(), VmError> {
     if root
@@ -1470,7 +1494,12 @@ fn verify_and_harden_snapshot(
             ));
         }
     };
-    if code != expected_wrapped_source || ts != expected_typescript {
+    let line_offset = source.get("lineOffset").and_then(Value::as_u64);
+    if code != expected.code()
+        || ts != expected.is_typescript()
+        || line_offset != Some(u64::from(expected.line_offset()))
+        || source.contains_key("positions")
+    {
         return Err(VmError::Snapshot(
             "snapshot source does not match workflow".to_owned(),
         ));
@@ -1486,6 +1515,7 @@ fn verify_and_harden_snapshot(
         json!({
             "timeoutMs": limits.timeout_ms,
             "maxOutputBytes": limits.max_output_bytes,
+            "maxResultBytes": limits.max_output_bytes,
             "maxHeapBytes": limits.max_heap_bytes,
             "maxSteps": limits.max_steps,
         }),
@@ -1496,8 +1526,13 @@ fn verify_and_harden_snapshot(
 fn classify_diagnostic(diag: &psychoscript::Diagnostic, on_boot: bool) -> VmError {
     match diag.kind {
         DiagnosticKind::StepExceeded => VmError::Limit("workflow exceeded step limit".to_owned()),
-        DiagnosticKind::MemoryLimitExceeded => {
+        DiagnosticKind::MemoryLimitExceeded
+        | DiagnosticKind::ObjectLimitExceeded
+        | DiagnosticKind::StringLimitExceeded => {
             VmError::Limit("workflow exceeded memory limit".to_owned())
+        }
+        DiagnosticKind::ResultLimitExceeded => {
+            VmError::Limit("workflow output exceeded size limit".to_owned())
         }
         DiagnosticKind::TimeoutExceeded | DiagnosticKind::SliceExceeded => {
             VmError::Limit("workflow timed out".to_owned())
@@ -1531,12 +1566,7 @@ mod tests {
 
     fn start(source: &str, input: &Value) -> Result<(WorkflowSession, VmTurn), VmError> {
         let prepared = prepare(source).map_err(VmError::Compile)?;
-        WorkflowSession::start(
-            &prepared.wrapped_source,
-            prepared.typescript,
-            input,
-            &VmLimits::default(),
-        )
+        WorkflowSession::start(&prepared, input, &VmLimits::default())
     }
 
     #[test]
@@ -1554,9 +1584,7 @@ mod tests {
         }"#;
         let limits = VmLimits::default();
         let prepared = prepare(source).map_err(VmError::Compile)?;
-        let wrapped = &prepared.wrapped_source;
-        let (mut s1, t1) =
-            WorkflowSession::start(wrapped, false, &json!({ "owner": "ada" }), &limits)?;
+        let (mut s1, t1) = WorkflowSession::start(&prepared, &json!({ "owner": "ada" }), &limits)?;
         assert_eq!(
             t1,
             VmTurn::Call {
@@ -1571,7 +1599,7 @@ mod tests {
         let bytes = s1.save()?;
         drop(s1);
 
-        let mut s2 = WorkflowSession::restore(&bytes, wrapped, false, &limits)?;
+        let mut s2 = WorkflowSession::restore(&bytes, &prepared, &limits)?;
         let t3 = s2.resume(
             true,
             &json!({ "action": "accept", "content": { "project": "beta" } }),
@@ -1587,7 +1615,7 @@ mod tests {
         let bytes2 = s2.save()?;
         drop(s2);
 
-        let mut s3 = WorkflowSession::restore(&bytes2, wrapped, false, &limits)?;
+        let mut s3 = WorkflowSession::restore(&bytes2, &prepared, &limits)?;
         let t4 = s3.resume(
             true,
             &json!({ "name": "deploy.finished", "data": { "status": "ok" } }),
@@ -1634,14 +1662,10 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
 }
 "#;
         let prepared = prepare(module).map_err(VmError::Compile)?;
-        assert!(prepared.typescript);
-        assert!(!prepared.wrapped_source.contains("import"));
-        let (_s, turn) = WorkflowSession::start(
-            &prepared.wrapped_source,
-            true,
-            &json!({ "n": 41 }),
-            &VmLimits::default(),
-        )?;
+        assert!(prepared.compiled.is_typescript());
+        assert!(!prepared.compiled.code().contains("import"));
+        let (_s, turn) =
+            WorkflowSession::start(&prepared, &json!({ "n": 41 }), &VmLimits::default())?;
         assert_eq!(
             turn,
             VmTurn::Done {
@@ -1651,12 +1675,8 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
 
         let arrow_module = "export default async (input: { n: number }) => ({ n: input.n * 2 });";
         let prepared = prepare(arrow_module).map_err(VmError::Compile)?;
-        let (_s, turn) = WorkflowSession::start(
-            &prepared.wrapped_source,
-            true,
-            &json!({ "n": 4 }),
-            &VmLimits::default(),
-        )?;
+        let (_s, turn) =
+            WorkflowSession::start(&prepared, &json!({ "n": 4 }), &VmLimits::default())?;
         assert_eq!(
             turn,
             VmTurn::Done {
@@ -2018,8 +2038,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         };
         let prepared_loop =
             prepare_workflow("wf", top_loop_mod, true, &tight).map_err(VmError::Compile)?;
-        let loop_err =
-            WorkflowSession::start(&prepared_loop.wrapped_source, true, &json!({}), &tight);
+        let loop_err = WorkflowSession::start(&prepared_loop, &json!({}), &tight);
         assert!(matches!(loop_err, Err(VmError::Limit(_))));
 
         let suspend_src = r#"async (_input, leary) => {
@@ -2028,15 +2047,12 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         }"#;
         let limits = VmLimits::default();
         let prep = prepare(suspend_src).map_err(VmError::Compile)?;
-        let (sess, _t) = WorkflowSession::start(&prep.wrapped_source, false, &json!({}), &limits)?;
+        let (sess, _t) = WorkflowSession::start(&prep, &json!({}), &limits)?;
         let saved = sess.save()?;
         let mut tampered = from_bytes(&saved).map_err(|e| VmError::Snapshot(e.message))?;
         tampered.0["state"]["modules"] = json!({ "sources": { "evil": "return 1;" } });
         let tampered_bytes = to_bytes(&tampered);
-        assert!(
-            WorkflowSession::restore(&tampered_bytes, &prep.wrapped_source, false, &limits)
-                .is_err()
-        );
+        assert!(WorkflowSession::restore(&tampered_bytes, &prep, &limits).is_err());
         Ok(())
     }
 
@@ -2056,6 +2072,113 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             err.contains("enum") && err.contains("(line 6, column 1)"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn errors_on_the_first_line_report_author_columns() {
+        for (source, at) in [
+            ("async () => { enum Color { Red } }", "enum"),
+            ("async () => missing()", "missing"),
+            ("async () => { return 1 +; }", ";"),
+            (
+                "export default async function run() { enum Color { Red } }",
+                "enum",
+            ),
+            ("export default async () => { enum Color { Red } }", "enum"),
+            ("export default (async () => 1); enum Color { Red }", "enum"),
+            (
+                "export default async function () { enum Color { Red } }",
+                "enum",
+            ),
+            (
+                "import type { A } from \"./\u{1F600}.js\"; enum Color { Red } export default async () => 1;",
+                "enum",
+            ),
+            ("export default async () => 1; await 2;", "await"),
+        ] {
+            let err = prepare_workflow("wf", source, true, &VmLimits::default())
+                .err()
+                .unwrap_or_default();
+            let column = source
+                .split(at)
+                .next()
+                .map_or(0, |before| before.encode_utf16().count())
+                + 1;
+            assert!(
+                err.contains(&format!("(line 1, column {column})")) && !err.contains("__leary"),
+                "{source:?} at column {column}: {err}"
+            );
+        }
+
+        for split in [
+            "export default\n  async () => { enum Color { Red } }",
+            "export default\r\n  async () => { enum Color { Red } }",
+        ] {
+            let err = prepare(split).err().unwrap_or_default();
+            assert!(err.contains("(line 2, column 17)"), "{split:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn oversized_turns_fail_and_tampered_headers_cannot_relax_limits() -> Result<(), VmError> {
+        let limits = VmLimits {
+            max_output_bytes: 1024,
+            ..VmLimits::default()
+        };
+        let too_large = VmError::Limit("workflow output exceeded size limit".to_owned());
+        for source in [
+            "async () => \"x\".repeat(2000)",
+            "async (_input, leary) => leary.call(\"cap\", { blob: \"x\".repeat(2000) })",
+        ] {
+            let prepared =
+                prepare_workflow("wf", source, false, &limits).map_err(VmError::Compile)?;
+            let err = WorkflowSession::start(&prepared, &json!({}), &limits).err();
+            assert_eq!(err.as_ref(), Some(&too_large), "{source}");
+        }
+
+        let source =
+            "async (_input, leary) => { await leary.call(\"cap\"); return \"x\".repeat(2000); }";
+        let prepared = prepare_workflow("wf", source, false, &limits).map_err(VmError::Compile)?;
+        let (session, _turn) = WorkflowSession::start(&prepared, &json!({}), &limits)?;
+        let saved = from_bytes(&session.save()?).map_err(|e| VmError::Snapshot(e.message))?;
+
+        let mut relaxed = saved.clone();
+        for (key, value) in [
+            ("maxOutputBytes", 1_000_000),
+            ("maxResultBytes", 1_000_000),
+            ("maxObjects", 1),
+            ("maxStrings", 1),
+            ("maxArrayLength", 1),
+        ] {
+            relaxed.0["header"]["limits"][key] = json!(value);
+        }
+        let restored = WorkflowSession::restore(&to_bytes(&relaxed), &prepared, &limits)?;
+        for mut resumed in [session, restored] {
+            let outcome = resumed
+                .session
+                .call("resume", &[Data::Bool(true), Data::Null]);
+            assert_eq!(
+                outcome.result.err().map(|diag| diag.kind),
+                Some(DiagnosticKind::ResultLimitExceeded)
+            );
+        }
+
+        for (key, value) in [
+            ("lineOffset", json!(0)),
+            ("lineOffset", json!(null)),
+            ("positions", json!([[[0, 1, 1, 5]], []])),
+        ] {
+            let mut tampered = saved.clone();
+            tampered.0["header"]["source"][key] = value;
+            assert_eq!(
+                WorkflowSession::restore(&to_bytes(&tampered), &prepared, &limits).err(),
+                Some(VmError::Snapshot(
+                    "snapshot source does not match workflow".to_owned()
+                )),
+                "{key}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2080,10 +2203,10 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             return n;
         }"#;
         let prepared = prepare(loop_after_pause).map_err(VmError::Compile)?;
-        let wrapped = prepared.wrapped_source;
-        let (s1, _t1) = WorkflowSession::start(&wrapped, false, &json!({}), &limits)?;
+        let (s1, _t1) = WorkflowSession::start(&prepared, &json!({}), &limits)?;
         let bytes = s1.save()?;
-        assert!(WorkflowSession::restore(&bytes, "const x = 1;", false, &limits).is_err());
+        let other = prepare("async () => 1").map_err(VmError::Compile)?;
+        assert!(WorkflowSession::restore(&bytes, &other, &limits).is_err());
 
         let tight = VmLimits {
             max_steps: 100,
@@ -2094,7 +2217,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         tampered.0["header"]["limits"]["sliceMs"] = json!(999_999);
         tampered.0["header"]["limits"]["maxValueDepth"] = json!(999);
         let tampered_bytes = to_bytes(&tampered);
-        let mut s2 = WorkflowSession::restore(&tampered_bytes, &wrapped, false, &tight)?;
+        let mut s2 = WorkflowSession::restore(&tampered_bytes, &prepared, &tight)?;
         let err = s2.resume(
             true,
             &json!({ "action": "accept", "content": { "ok": true } }),
@@ -2111,7 +2234,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         };
         let prepared = prepare_workflow("spin", "async () => { while (true) {} }", false, &limits)
             .map_err(VmError::Compile)?;
-        let err = WorkflowSession::start(&prepared.wrapped_source, false, &json!({}), &limits);
+        let err = WorkflowSession::start(&prepared, &json!({}), &limits);
         assert!(matches!(err, Err(VmError::Limit(_))));
         Ok(())
     }

@@ -4,34 +4,22 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import {
+  EventRejectedError,
   InMemoryStore,
   LearyError,
+  capability,
   createHttpHandler,
   createLeary,
+  defineEvents,
   matchesFilter,
+  workflow,
   type Caller,
+  type Guest,
+  type Infer,
+  type LearyGuestContext,
   type LearyOptions,
 } from "./index.js";
 import { createWasiImports } from "./wasi.js";
-
-const DEPLOY_WORKFLOW = `
-const projects = await leary.call("projects.list", { owner: input.owner });
-const pick = await leary.elicit("Choose a project to deploy", {
-  type: "object",
-  properties: { project: { type: "string", enum: projects } },
-  required: ["project"],
-});
-if (pick.action !== "accept") {
-  return { cancelled: true };
-}
-await leary.emitEvent("deploy.requested", { project: pick.content.project });
-const finished = await leary.waitEvent("deploy.finished", { project: pick.content.project });
-const receipt = await leary.call("projects.record", {
-  project: pick.content.project,
-  status: finished.data.status,
-});
-return { project: pick.content.project, status: finished.data.status, receipt };
-`;
 
 const TASKS_META = {
   "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -55,99 +43,112 @@ function requireResponse(res: Record<string, unknown> | null): Record<string, un
   return res;
 }
 
+type Recorded = Array<{ cap: string; caller: Caller; key: string }>;
+
+function deployCapabilities(recorded: Recorded) {
+  return {
+    "host.echo": capability({
+      input: {
+        type: "object",
+        properties: { msg: { type: "string", minLength: 2 } },
+        required: ["msg"],
+      },
+      handler: async (args, ctx) => {
+        recorded.push({ cap: "host.echo", caller: ctx.caller, key: ctx.idempotencyKey });
+        if (args.msg === "secret-crash") {
+          throw new Error("postgres://admin:supersecret@db.internal:5432/prod");
+        }
+        if (args.msg === "safe-err") {
+          throw new LearyError("safe domain rejection");
+        }
+        return { echoed: args.msg, by: ctx.caller.subject };
+      },
+    }),
+    "projects.list": capability({
+      input: { type: "object", properties: { owner: { type: "string" } }, required: ["owner"] },
+      handler: async (_args, ctx) => {
+        recorded.push({ cap: "projects.list", caller: ctx.caller, key: ctx.idempotencyKey });
+        return ["alpha", "beta"];
+      },
+    }),
+    "projects.record": capability({
+      input: {
+        type: "object",
+        properties: { project: { type: "string" }, status: { type: "string" } },
+        required: ["project", "status"],
+      },
+      handler: async (args, ctx) => {
+        recorded.push({ cap: "projects.record", caller: ctx.caller, key: ctx.idempotencyKey });
+        return { saved: true, project: args.project, status: args.status };
+      },
+    }),
+  };
+}
+
+const deployEvents = defineEvents({
+  "deploy.requested": {
+    description: "Deploy requested",
+    payload: {
+      type: "object",
+      properties: { project: { type: "string" } },
+      required: ["project"],
+    },
+  },
+  "deploy.finished": {
+    description: "Deploy finished",
+    payload: {
+      type: "object",
+      properties: { project: { type: "string" }, status: { type: "string" } },
+      required: ["project", "status"],
+    },
+    filterable: ["project"],
+  },
+});
+
+type DeployGuest = Guest<ReturnType<typeof deployCapabilities>, typeof deployEvents>;
+
+const deployWorkflow = workflow({
+  description: "Deploy workflow with elicitation and event wakeup",
+  input: { type: "object", properties: { owner: { type: "string" } }, required: ["owner"] },
+  run: async (input, leary: DeployGuest) => {
+    const projects = await leary.call("projects.list", { owner: input.owner });
+    const pick = await leary.elicit("Choose a project to deploy", {
+      type: "object",
+      properties: { project: { type: "string", enum: projects } },
+      required: ["project"],
+    });
+    if (pick.action !== "accept") {
+      return { cancelled: true };
+    }
+    await leary.emitEvent("deploy.requested", { project: pick.content.project });
+    const finished = await leary.waitEvent("deploy.finished", { project: pick.content.project });
+    const receipt = await leary.call("projects.record", {
+      project: pick.content.project,
+      status: finished.data.status,
+    });
+    return { project: pick.content.project, status: finished.data.status, receipt };
+  },
+});
+
 function makeOptions(
   wasm: WebAssembly.Module,
   store: InMemoryStore,
   clock: { now: number },
-  recorded: Array<{ cap: string; caller: Caller; key: string }>,
-): LearyOptions {
+  recorded: Recorded,
+) {
   return {
     name: "leary-node-demo",
     version: "0.1.0",
     wasm,
     store,
     now: () => clock.now,
-    tools: [
-      {
-        name: "echo",
-        description: "Direct host tool",
-        inputSchema: {
-          type: "object",
-          properties: { msg: { type: "string" } },
-          required: ["msg"],
-        },
-        kind: "direct",
-        capability: "host.echo",
-      },
-      {
-        name: "deploy_project",
-        description: "Deploy workflow with elicitation and event wakeup",
-        inputSchema: {
-          type: "object",
-          properties: { owner: { type: "string" } },
-          required: ["owner"],
-        },
-        kind: "workflow",
-        source: DEPLOY_WORKFLOW,
-      },
-    ],
-    capabilities: [
-      {
-        name: "host.echo",
-        handler: async (args, ctx) => {
-          recorded.push({ cap: "host.echo", caller: ctx.caller, key: ctx.idempotencyKey });
-          const obj = args as { msg: string };
-          if (obj.msg === "secret-crash") {
-            throw new Error("postgres://admin:supersecret@db.internal:5432/prod");
-          }
-          if (obj.msg === "safe-err") {
-            throw new LearyError("safe domain rejection");
-          }
-          return { echoed: obj.msg, by: ctx.caller.subject };
-        },
-      },
-      {
-        name: "projects.list",
-        handler: async (_args, ctx) => {
-          recorded.push({ cap: "projects.list", caller: ctx.caller, key: ctx.idempotencyKey });
-          return ["alpha", "beta"];
-        },
-      },
-      {
-        name: "projects.record",
-        handler: async (args, ctx) => {
-          recorded.push({ cap: "projects.record", caller: ctx.caller, key: ctx.idempotencyKey });
-          const obj = args as { project: string; status: string };
-          return { saved: true, project: obj.project, status: obj.status };
-        },
-      },
-    ],
-    events: [
-      {
-        name: "deploy.requested",
-        description: "Deploy requested",
-        inputSchema: { type: "object", properties: { project: { type: "string" } } },
-        payloadSchema: {
-          type: "object",
-          properties: { project: { type: "string" } },
-          required: ["project"],
-        },
-      },
-      {
-        name: "deploy.finished",
-        description: "Deploy finished",
-        inputSchema: { type: "object", properties: { project: { type: "string" } } },
-        payloadSchema: {
-          type: "object",
-          properties: {
-            project: { type: "string" },
-            status: { type: "string" },
-          },
-          required: ["project", "status"],
-        },
-      },
-    ],
-  };
+    capabilities: deployCapabilities(recorded),
+    events: deployEvents,
+    tools: {
+      echo: { description: "Direct host tool", capability: "host.echo" },
+      deploy_project: deployWorkflow,
+    },
+  } satisfies LearyOptions<ReturnType<typeof deployCapabilities>, typeof deployEvents>;
 }
 
 test("leary.wasm runs direct tools, tasks across Wasm instances, SEP-3415 events, and error hygiene", async () => {
@@ -278,8 +279,10 @@ test("leary.wasm runs direct tools, tasks across Wasm instances, SEP-3415 events
     project: "beta",
     status: "live",
   });
-  assert.equal(ingested.ok, true);
-  assert.deepEqual(ingested.resumedTaskIds, [taskId]);
+  assert.deepEqual(ingested.resumed, [taskId]);
+  assert.equal(ingested.event.name, "deploy.finished");
+  assert.equal(ingested.duplicate, false);
+  assert.equal(ingested.pending, null);
 
   clock.now += 100;
   const finalTask = requireResponse(
@@ -348,38 +351,38 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
     wasm,
     store,
     limits: { maxHeapBytes: 32 * 1024 * 1024, maxOutputBytes: 8 * 1024 * 1024 },
-    tools: [
-      {
-        name: "hang_after_elicit",
-        kind: "workflow",
-        source: `
-          await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
+    tools: {
+      hang_after_elicit: workflow({
+        input: { type: "object" },
+        run: async (_input, leary: LearyGuestContext) => {
+          await leary.elicit("go", {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+          });
           return await leary.call("hang.op", {});
-        `,
-      },
-      {
-        name: "oversize_effect",
-        kind: "workflow",
-        source: `
+        },
+      }),
+      oversize_effect: workflow({
+        input: { type: "object" },
+        run: async (_input, leary: LearyGuestContext) => {
           let s = "x";
-          for (let i = 0; i < 22; i++) { s = s + s; }
+          for (let i = 0; i < 22; i++) {
+            s = s + s;
+          }
           return await leary.call("big.op", { blob: s });
-        `,
-      },
-    ],
-    capabilities: [
-      {
-        name: "hang.op",
+        },
+      }),
+    },
+    capabilities: {
+      "hang.op": {
         handler: async () => {
           controller.abort(new Error("client disconnected"));
           return new Promise(() => {});
         },
       },
-      {
-        name: "big.op",
-        handler: async () => ({ ok: true }),
-      },
-    ],
+      "big.op": { handler: async () => ({ ok: true }) },
+    },
   });
 
   const alice: Caller = { subject: "alice", tenant: "acme" };
@@ -430,24 +433,17 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
     name: "direct-only-test",
     version: "0.1.0",
     wasm,
-    tools: [
-      {
-        name: "admin_ping",
-        kind: "direct",
-        capability: "host.admin",
-        inputSchema: { type: "object" },
-      },
-      {
-        name: "try_admin",
-        kind: "workflow",
-        source: `return await leary.call("host.admin", { code: "ok" });`,
-      },
-    ],
-    capabilities: [
-      {
-        name: "host.admin",
+    tools: {
+      admin_ping: { capability: "host.admin" },
+      try_admin: workflow({
+        input: { type: "object" },
+        source: `async (input, leary) => await leary.call("host.admin", { code: "ok" })`,
+      }),
+    },
+    capabilities: {
+      "host.admin": capability({
         workflowCallable: false,
-        inputSchema: {
+        input: {
           type: "object",
           properties: { code: { type: "string", minLength: 2 } },
           required: ["code"],
@@ -456,8 +452,8 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
           adminCalls += 1;
           return { admin: true };
         },
-      },
-    ],
+      }),
+    },
   });
   const directOk = requireResponse(
     await directOnly.handleRequest(alice, {
@@ -512,40 +508,45 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
     return origPut(expectedVersion, task);
   };
   const nestedAbort = new AbortController();
+  const wakeErrors: Array<{ error: unknown; token: string }> = [];
   const nestedLeary = await createLeary({
     name: "nested-abort-test",
     version: "0.1.0",
     wasm,
     store: nestedStore,
-    tools: [
-      {
-        name: "child_waiter",
-        kind: "workflow",
-        source: `
+    onWakeError: (error, token) => {
+      wakeErrors.push({ error, token });
+    },
+    tools: {
+      child_waiter: workflow({
+        input: { type: "object" },
+        run: async (_input, leary: LearyGuestContext) => {
           await leary.waitEvent("ping");
           return await leary.call("hang.child", {});
-        `,
-      },
-      {
-        name: "parent_emitter",
-        kind: "workflow",
-        source: `
-          await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
+        },
+      }),
+      parent_emitter: workflow({
+        input: { type: "object" },
+        run: async (_input, leary: LearyGuestContext) => {
+          await leary.elicit("go", {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+          });
           await leary.emitEvent("ping", {});
           return { done: true };
-        `,
-      },
-    ],
-    capabilities: [
-      {
-        name: "hang.child",
+        },
+      }),
+    },
+    capabilities: {
+      "hang.child": {
         handler: async () => {
           nestedAbort.abort(new Error("parent aborted"));
           return new Promise(() => {});
         },
       },
-    ],
-    events: [{ name: "ping" }],
+    },
+    events: { ping: {} },
   });
 
   const childStart = requireResponse(
@@ -568,8 +569,8 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
   );
   const emitterId = (emitterStart["result"] as Record<string, unknown>)["taskId"] as string;
 
-  await assert.rejects(
-    nestedLeary.handleRequest(
+  const emitterUpdate = requireResponse(
+    await nestedLeary.handleRequest(
       alice,
       {
         jsonrpc: "2.0",
@@ -582,13 +583,393 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
       },
       { signal: nestedAbort.signal },
     ),
-    /parent aborted/,
   );
+  assert.equal((emitterUpdate["result"] as Record<string, unknown>)["resultType"], "complete");
+  assert.equal(wakeErrors.length, 1);
+  assert.match(String(wakeErrors[0]?.error), /parent aborted/);
+  assert.ok((wakeErrors[0]?.token.length ?? 0) > 0);
   assert.equal(nestedLeary.activeSteps(), 0);
   const emitterAfter = nestedStore.taskGet(emitterId);
   assert.ok(emitterAfter);
-  assert.equal(emitterAfter.status, "failed");
+  assert.equal(emitterAfter.status, "completed");
   assert.equal(emitterAfter.claimedUntilMs, undefined);
+});
+
+const pingEvents = defineEvents({
+  ping: {
+    payload: {
+      type: "object",
+      properties: { room: { type: "string" }, n: { type: "integer" } },
+      required: ["room"],
+    },
+    filterable: ["room"],
+  },
+});
+
+type PingGuest = Guest<Record<string, never>, typeof pingEvents>;
+
+const pingWaiter = workflow({
+  input: { type: "object", properties: { room: { type: "string" } }, required: ["room"] },
+  run: async (input, leary: PingGuest) => {
+    const seen = await leary.waitEvent("ping", { room: input.room });
+    return { eventId: seen.eventId, n: seen.data.n ?? null };
+  },
+});
+
+const pingEmitter = workflow({
+  input: { type: "object", properties: { room: { type: "string" } }, required: ["room"] },
+  run: async (input, leary: PingGuest) => {
+    const receipt = await leary.emitEvent("ping", { room: input.room, n: 7 });
+    return { eventId: receipt.eventId };
+  },
+});
+
+async function makePingLeary(
+  wasm: WebAssembly.Module,
+  store: InMemoryStore,
+  extra: { maxWakeBatch?: number; onWakeContinuation?: (token: string) => void } = {},
+) {
+  return createLeary({
+    name: "ping-test",
+    version: "0.1.0",
+    wasm,
+    store,
+    events: pingEvents,
+    tools: { wait_ping: pingWaiter, emit_ping: pingEmitter },
+    ...extra,
+  });
+}
+
+async function startTask(
+  leary: { handleRequest: (c: Caller, r: unknown) => Promise<Record<string, unknown> | null> },
+  caller: Caller,
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<{ taskId: string; status: string; resultType: string }> {
+  const res = requireResponse(
+    await leary.handleRequest(caller, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: tool, arguments: args, _meta: TASKS_META },
+    }),
+  );
+  const result = res["result"] as Record<string, unknown>;
+  return {
+    taskId: result["taskId"] as string,
+    status: result["status"] as string,
+    resultType: result["resultType"] as string,
+  };
+}
+
+function statusOf(store: InMemoryStore, taskId: string): string | undefined {
+  return store.taskGet(taskId)?.status;
+}
+
+function forgeToken(scope: Record<string, string>, eventId: string): string {
+  return Buffer.from(JSON.stringify({ v: 1, scope, eventId, afterTaskId: null })).toString(
+    "base64url",
+  );
+}
+
+test("ingestEvent is idempotent, rejects with typed codes, and drains wakes in pages", async () => {
+  const wasm = await loadTestWasm();
+  const store = new InMemoryStore();
+  const leary = await makePingLeary(wasm, store, { maxWakeBatch: 2 });
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+  const acme = { tenant: "acme" };
+
+  const rejections: Array<[() => Promise<unknown>, string]> = [
+    [() => leary.ingestEvent(acme, "nope" as "ping", { room: "a" }), "unknown_event"],
+    [() => leary.ingestEvent(acme, "ping", { room: 5 } as never), "invalid_payload"],
+    [() => leary.ingestEvent({}, "ping", { room: "a" }), "invalid_scope"],
+    [() => leary.ingestEvent(acme, "ping", { room: "a" }, { idempotencyKey: "" }), "invalid_key"],
+    [
+      () => leary.ingestEvent(acme, "ping", { room: "a" }, { idempotencyKey: "é".repeat(128) }),
+      "invalid_key",
+    ],
+  ];
+  for (const [ingest, code] of rejections) {
+    await assert.rejects(ingest, (err: unknown) => {
+      assert.ok(err instanceof EventRejectedError);
+      assert.ok(err instanceof LearyError);
+      assert.equal(err.code, code);
+      return true;
+    });
+  }
+  await assert.rejects(leary.continueWake("not-a-token"), LearyError);
+  await assert.rejects(() => leary.ingestEvent(acme, "ping", { room: "a" }, { maxWake: -1 }));
+
+  // Five waiters in one room; the first delivery resumes only one of them.
+  const waiters: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const { taskId, status } = await startTask(leary, alice, "wait_ping", { room: "r1" });
+    assert.equal(status, "working");
+    waiters.push(taskId);
+  }
+  const first = await leary.ingestEvent(
+    acme,
+    "ping",
+    { room: "r1", n: 1 },
+    { idempotencyKey: "delivery-1", maxWake: 1 },
+  );
+  assert.equal(first.duplicate, false);
+  assert.equal(first.resumed.length, 1);
+  assert.ok(first.pending !== null);
+
+  // A retried delivery returns the stored event and keeps fanning out to the rest.
+  const retry = await leary.ingestEvent(
+    acme,
+    "ping",
+    { room: "r1", n: 999 },
+    { idempotencyKey: "delivery-1" },
+  );
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.event.eventId, first.event.eventId);
+  assert.deepEqual(retry.event.data, { room: "r1", n: 1 });
+  assert.equal(retry.resumed.length, 4);
+  assert.equal(retry.pending, null);
+  assert.deepEqual([...first.resumed, ...retry.resumed].sort(), [...waiters].sort());
+  for (const id of waiters) {
+    assert.equal(statusOf(store, id), "completed");
+  }
+
+  // Stale guard: an older event (via its token or a duplicate ingest) never wakes a later waiter.
+  const late = await startTask(leary, alice, "wait_ping", { room: "r1" });
+  const staleToken = forgeToken(acme, first.event.eventId);
+  assert.deepEqual(await leary.continueWake(staleToken), {
+    resumed: [],
+    failed: [],
+    pending: null,
+  });
+  const staleRetry = await leary.ingestEvent(
+    acme,
+    "ping",
+    { room: "r1" },
+    { idempotencyKey: "delivery-1" },
+  );
+  assert.equal(staleRetry.duplicate, true);
+  assert.deepEqual(staleRetry.resumed, []);
+  assert.equal(statusOf(store, late.taskId), "working");
+
+  // Keys differing only by \x1f vs \0 are different deliveries.
+  const unitSep = await leary.ingestEvent(
+    acme,
+    "ping",
+    { room: "x" },
+    { idempotencyKey: "a\x1fb" },
+  );
+  const nul = await leary.ingestEvent(acme, "ping", { room: "x" }, { idempotencyKey: "a\0b" });
+  assert.equal(nul.duplicate, false);
+  assert.notEqual(nul.event.eventId, unitSep.event.eventId);
+
+  // maxWake 0 appends only; continueWake then drains every page.
+  const more: string[] = [late.taskId];
+  for (let i = 0; i < 4; i++) {
+    more.push((await startTask(leary, alice, "wait_ping", { room: "r1" })).taskId);
+  }
+  const appendOnly = await leary.ingestEvent(acme, "ping", { room: "r1", n: 2 }, { maxWake: 0 });
+  assert.deepEqual(appendOnly.resumed, []);
+  assert.ok(appendOnly.pending !== null);
+  const partial = await leary.continueWake(appendOnly.pending, { maxWake: 3 });
+  assert.equal(partial.resumed.length, 3);
+  assert.ok(partial.pending !== null);
+  const rest = await leary.continueWake(partial.pending);
+  assert.equal(rest.pending, null);
+  assert.deepEqual([...partial.resumed, ...rest.resumed].sort(), [...more].sort());
+
+  // A token whose scope does not match the event's scope fails cleanly.
+  const otherScope = forgeToken({ tenant: "other" }, appendOnly.event.eventId);
+  await assert.rejects(leary.continueWake(otherScope), (err: unknown) => {
+    assert.ok(err instanceof LearyError);
+    assert.ok(!(err instanceof EventRejectedError));
+    return true;
+  });
+  assert.equal(store.eventGet({ tenant: "other" }, appendOnly.event.eventId), null);
+  assert.equal(leary.activeSteps(), 0);
+});
+
+test("workflow emits drain every waiter past maxWakeBatch, inline or via onWakeContinuation", async () => {
+  const wasm = await loadTestWasm();
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+
+  const inlineStore = new InMemoryStore();
+  const inline = await makePingLeary(wasm, inlineStore, { maxWakeBatch: 2 });
+  const inlineWaiters: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    inlineWaiters.push((await startTask(inline, alice, "wait_ping", { room: "r" })).taskId);
+  }
+  const emitter = await startTask(inline, alice, "emit_ping", { room: "r" });
+  // The emitter finishes in its first step, so tools/call returns its result directly.
+  assert.equal(emitter.resultType, "complete");
+  for (const id of inlineWaiters) {
+    assert.equal(statusOf(inlineStore, id), "completed");
+  }
+
+  const hookStore = new InMemoryStore();
+  const tokens: string[] = [];
+  const hooked = await makePingLeary(wasm, hookStore, {
+    maxWakeBatch: 2,
+    onWakeContinuation: (token) => {
+      tokens.push(token);
+    },
+  });
+  const hookWaiters: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    hookWaiters.push((await startTask(hooked, alice, "wait_ping", { room: "r" })).taskId);
+  }
+  await startTask(hooked, alice, "emit_ping", { room: "r" });
+  assert.equal(tokens.length, 1);
+  for (const id of hookWaiters) {
+    assert.equal(statusOf(hookStore, id), "working");
+  }
+  const [token] = tokens;
+  assert.ok(token !== undefined);
+  const drained = await hooked.continueWake(token);
+  assert.equal(drained.pending, null);
+  assert.deepEqual([...drained.resumed].sort(), [...hookWaiters].sort());
+  for (const id of hookWaiters) {
+    assert.equal(statusOf(hookStore, id), "completed");
+  }
+
+  const flakyStore = new InMemoryStore();
+  let failOnce = true;
+  const origEventGet = flakyStore.eventGet.bind(flakyStore);
+  flakyStore.eventGet = (scope, eventId) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("transient store outage");
+    }
+    return origEventGet(scope, eventId);
+  };
+  const recoveredTokens: Array<{ err: unknown; token: string }> = [];
+  const flaky = await createLeary({
+    name: "flaky-wake-test",
+    version: "0.1.0",
+    wasm,
+    store: flakyStore,
+    events: pingEvents,
+    tools: { wait_ping: pingWaiter, emit_ping: pingEmitter },
+    onWakeError: (err, tok) => {
+      recoveredTokens.push({ err, token: tok });
+    },
+  });
+  const flakyWaiter = (await startTask(flaky, alice, "wait_ping", { room: "r" })).taskId;
+  const flakyEmit = await startTask(flaky, alice, "emit_ping", { room: "r" });
+  assert.equal(flakyEmit.resultType, "complete");
+  assert.equal(recoveredTokens.length, 1);
+  assert.match(String(recoveredTokens[0]?.err), /transient store outage/);
+  assert.equal(statusOf(flakyStore, flakyWaiter), "working");
+  const recovered = await flaky.continueWake(recoveredTokens[0]?.token ?? "");
+  assert.deepEqual(recovered.resumed, [flakyWaiter]);
+  assert.equal(statusOf(flakyStore, flakyWaiter), "completed");
+
+  const chainStore = new InMemoryStore();
+  const chainErrors: Array<{ message: string; token: string }> = [];
+  const chainLeary = await createLeary({
+    name: "chain-and-module-test",
+    version: "0.1.0",
+    wasm,
+    store: chainStore,
+    events: {
+      hop: {
+        payload: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
+      },
+    },
+    onWakeError: (err, tok) => {
+      chainErrors.push({ message: err instanceof Error ? err.message : String(err), token: tok });
+    },
+    tools: {
+      relay: workflow({
+        input: {
+          type: "object",
+          properties: { n: { type: "integer" } },
+          required: ["n"],
+        },
+        source: `
+          import type { LearyGuestContext } from "@realitytunnel/leary/guest";
+          export default async function relay(input: { n: number }, leary: LearyGuestContext) {
+            await leary.waitEvent("hop", { n: input.n });
+            await leary.emitEvent("hop", { n: input.n + 1 });
+            return { relayed: input.n };
+          }
+        `,
+      }),
+      starter: workflow({
+        input: { type: "object" },
+        run: async (_input, leary: LearyGuestContext) => {
+          await leary.emitEvent("hop", { n: 0 });
+          return { started: true };
+        },
+      }),
+    },
+  });
+  const relays: string[] = [];
+  for (let n = 0; n < 5; n++) {
+    relays.push((await startTask(chainLeary, alice, "relay", { n })).taskId);
+  }
+  const started = await startTask(chainLeary, alice, "starter", {});
+  assert.equal(started.resultType, "complete");
+  assert.equal(chainErrors.length, 1);
+  assert.match(chainErrors[0]?.message ?? "", /inline wake depth limit exceeded/);
+  assert.equal(statusOf(chainStore, relays[4] ?? ""), "working");
+  const tail = await chainLeary.continueWake(chainErrors[0]?.token ?? "");
+  assert.deepEqual(tail.resumed, [relays[4]]);
+  assert.equal(statusOf(chainStore, relays[4] ?? ""), "completed");
+});
+
+test("Infer and Guest type workflow calls, elicitations, and events at compile time", () => {
+  const schema = {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      count: { type: "integer" },
+      mode: { enum: ["fast", "slow"] },
+      kind: { oneOf: [{ const: "a" }, { const: "b" }] },
+      tags: { type: "array", items: { type: "string" } },
+      extra: { type: "object", additionalProperties: true },
+    },
+    required: ["id", "mode"],
+  } as const;
+  type Shape = Infer<typeof schema>;
+  const ok: Shape = { id: "x", mode: "fast", kind: "b", tags: ["t"], count: 1 };
+  // @ts-expect-error -- `mode` is required and constrained to its enum
+  const bad: Shape = { id: "x", mode: "medium" };
+  // `extra` has no static properties, so it infers as unknown.
+  const extra: Shape["extra"] = Symbol("anything");
+  assert.ok(ok && bad && extra !== undefined);
+
+  type G = DeployGuest;
+  const assertTypes = async (leary: G) => {
+    const listed: string[] = await leary.call("projects.list", { owner: "o" });
+    const receipt = await leary.call("projects.record", { project: "p", status: "s" });
+    const saved: boolean = receipt.saved;
+    // @ts-expect-error -- Jsonified results keep only the handler's return shape
+    assert.ok(saved && receipt.missing);
+    // @ts-expect-error -- unknown capability
+    await leary.call("projects.nope", {});
+    // @ts-expect-error -- wrong argument type
+    await leary.call("host.echo", { msg: 5 });
+    const pick = await leary.elicit("pick", {
+      type: "object",
+      properties: { n: { type: "number" } },
+      required: ["n"],
+    });
+    if (pick.action === "accept") {
+      const n: number = pick.content.n;
+      assert.ok(n >= 0);
+    }
+    const custom = await leary.elicit<{ any: boolean }>("custom", { type: "object" });
+    if (custom.action === "accept") {
+      assert.ok(custom.content.any);
+    }
+    const ev = await leary.waitEvent("deploy.finished", { project: "p" });
+    const status: string = ev.data.status;
+    // @ts-expect-error -- missing required payload field
+    await leary.emitEvent("deploy.requested", {});
+    return { listed, status };
+  };
+  assert.equal(typeof assertTypes, "function");
 });
 
 test("WASI shim rejects out-of-bounds pointers with EFAULT/EINVAL and shared filter fixtures pass", async () => {
@@ -1168,25 +1549,27 @@ test("createHttpHandler enforces auth, CORS, routing headers, body caps, and abo
     version: "0.1.0",
     wasm,
     store: abortStore,
-    tools: [
-      {
-        name: "hang_task",
-        kind: "workflow",
-        source: `
-          await leary.elicit("go", { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] });
+    tools: {
+      hang_task: workflow({
+        input: { type: "object" },
+        run: async (_input, leary: LearyGuestContext) => {
+          await leary.elicit("go", {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+          });
           return await leary.call("hang.http", {});
-        `,
-      },
-    ],
-    capabilities: [
-      {
-        name: "hang.http",
+        },
+      }),
+    },
+    capabilities: {
+      "hang.http": {
         handler: async () => {
           reqAbort.abort(new Error("client hung up"));
           return new Promise(() => {});
         },
       },
-    ],
+    },
   });
   const abortHandle = createHttpHandler(abortLeary, {
     authenticate: () => ({ subject: "alice", tenant: "acme" }),

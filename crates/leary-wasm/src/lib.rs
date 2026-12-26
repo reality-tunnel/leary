@@ -4,7 +4,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use leary::{Caller, EffectResult, Engine, EventRecord, EventScope, ServerConfig, StepOutput};
+use leary::{Caller, EffectResult, Engine, EventScope, ServerConfig, StepOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -31,15 +31,17 @@ enum Command {
         scope: EventScope,
         name: String,
         data: Value,
+        #[serde(rename = "idempotencyKey", default)]
+        idempotency_key: Option<String>,
+        #[serde(rename = "maxWake", default)]
+        max_wake: Option<usize>,
         #[serde(rename = "nowMs")]
         now_ms: u64,
     },
-    StartWakeEvent {
-        scope: EventScope,
-        event: EventRecord,
-        cursor: String,
-        #[serde(rename = "afterTaskId", default)]
-        after_task_id: Option<String>,
+    StartContinueWake {
+        token: String,
+        #[serde(rename = "maxWake", default)]
+        max_wake: Option<usize>,
         #[serde(rename = "nowMs")]
         now_ms: u64,
     },
@@ -166,17 +168,17 @@ fn dispatch_bytes(bytes: &[u8]) -> (Value, Option<u64>) {
             scope,
             name,
             data,
-            now_ms,
-        } => with_engine_step(|engine| engine.start_ingest_event(scope, name, data, now_ms)),
-        Command::StartWakeEvent {
-            scope,
-            event,
-            cursor,
-            after_task_id,
+            idempotency_key,
+            max_wake,
             now_ms,
         } => with_engine_step(|engine| {
-            engine.start_wake_event(scope, event, cursor, after_task_id, now_ms)
+            engine.start_ingest_event(scope, name, data, idempotency_key, max_wake, now_ms)
         }),
+        Command::StartContinueWake {
+            token,
+            max_wake,
+            now_ms,
+        } => with_engine_step(|engine| engine.start_continue_wake(&token, max_wake, now_ms)),
         Command::ResumeStep { step_id, result } => {
             with_engine_step(|engine| engine.resume_step(step_id, result))
         }

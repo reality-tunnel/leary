@@ -394,6 +394,7 @@ struct NestingScan<'a> {
     newline: bool,
     control: bool,
     dot: bool,
+    raw_prefix: bool,
 }
 
 impl<'a> NestingScan<'a> {
@@ -406,6 +407,7 @@ impl<'a> NestingScan<'a> {
             newline: false,
             control: false,
             dot: false,
+            raw_prefix: false,
         }
     }
 
@@ -454,7 +456,11 @@ impl<'a> NestingScan<'a> {
                 b'(' | b'[' | b'{' => {
                     self.token(false);
                     let control = b == b'(' && self.control;
-                    self.frames.push(NestingFrame::new(b, control));
+                    let mut frame = NestingFrame::new(b, control);
+                    if b == b'(' && self.raw_prefix {
+                        frame.ambiguous = true;
+                    }
+                    self.frames.push(frame);
                     self.after(PREV_START);
                     self.at += 1;
                 }
@@ -603,6 +609,7 @@ impl<'a> NestingScan<'a> {
         self.prev = prev;
         self.control = false;
         self.dot = false;
+        self.raw_prefix = false;
     }
 
     fn peek_utf8_char(&self) -> Option<char> {
@@ -677,6 +684,7 @@ impl<'a> NestingScan<'a> {
         }
         self.at = end;
         self.after(PREV_EITHER);
+        self.raw_prefix = end < self.src.len();
     }
 
     fn close(&mut self, b: u8) {
@@ -757,6 +765,12 @@ impl<'a> NestingScan<'a> {
             && let Some(top) = self.frames.last_mut()
         {
             top.chained = top.chained.saturating_add(1);
+        }
+        if self.raw_prefix {
+            let rearm = matches!(word, b"if" | b"for" | b"while" | b"with" | b"await");
+            self.after(PREV_EITHER);
+            self.raw_prefix = rearm;
+            return;
         }
         let prev = match word {
             _ if member => PREV_VALUE,
@@ -1797,6 +1811,28 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             &format!(
                 "async (a) => {{ if (a) a;\n{}a; }}",
                 "\\u0065lse if (a) a;\n".repeat(400)
+            ),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => {{ const x = 1; x\n/ 1; if\n(1) /`/\n return {parens}; }}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!(
+                "async () => {{ const x = 1; x\n/ 1; for\nawait (const a of []) /`/\n return {parens}; }}"
+            ),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!(
+                "async () => {{ const a = {{ return: 1 }}; const x = 1; x\n/ 1; a.\nreturn / \" / + ` \"\n + {parens}; }}"
+            ),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!(
+                "async () => {{ const a = {{ if: () => 1 }}; const x = 1; x\n/ 1; a.\nif(1) / \" / + ` \"\n + {parens}; }}"
             ),
             "nesting depth exceeds limit",
         );

@@ -212,7 +212,7 @@ return $freeze(exports); \
 const ENTRY_BINDING: &str = "const __leary_entry = ";
 const RESERVED_PREFIX: &str = "__leary";
 const MAX_ENTRY_PARAMS: usize = 2;
-const MAX_SOURCE_NESTING: usize = 256;
+const MAX_SOURCE_NESTING: usize = 384;
 
 /// A workflow compiled into the harness, ready to start or restore sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,6 +498,7 @@ impl<'a> NestingScan<'a> {
                         }
                         self.after(PREV_VALUE);
                     }
+                    SlashMode::Division if self.newline && self.prev.ends_stmt => self.raw(false),
                     SlashMode::Division => {
                         self.token(false);
                         self.after(PREV_START);
@@ -505,6 +506,12 @@ impl<'a> NestingScan<'a> {
                     }
                     SlashMode::Either => self.raw(false),
                 },
+                b'#' => {
+                    self.token(false);
+                    self.at += 1;
+                    self.skip_ident_run();
+                    self.after(PREV_VALUE);
+                }
                 b'0'..=b'9' => {
                     self.token(true);
                     self.scan_number();
@@ -516,12 +523,15 @@ impl<'a> NestingScan<'a> {
                     self.after(PREV_VALUE);
                 }
                 _ if is_ident_start(b) => self.scan_word(),
+                b'.' if self.src[self.at..].starts_with(b"...") => {
+                    self.token(false);
+                    self.after(PREV_START);
+                    self.at += 3;
+                }
                 b'.' => {
                     self.token(false);
-                    let spread = self.peek(1) == Some(b'.')
-                        || self.at.checked_sub(1).and_then(|i| self.src.get(i)) == Some(&b'.');
                     self.after(PREV_START);
-                    self.dot = !spread;
+                    self.dot = true;
                     self.at += 1;
                 }
                 b'<' => {
@@ -553,9 +563,16 @@ impl<'a> NestingScan<'a> {
                     self.at += 1;
                 }
                 _ if b >= 0x80 || b == b'\\' => {
-                    self.token(false);
+                    if b >= 0x80
+                        && let Some(ch) = self.peek_utf8_char()
+                        && ch.is_whitespace()
+                    {
+                        self.at += ch.len_utf8();
+                        continue;
+                    }
+                    self.token(true);
+                    self.skip_ident_run();
                     self.after(PREV_EITHER);
-                    self.at += 1;
                 }
                 _ => {
                     self.token(false);
@@ -572,7 +589,7 @@ impl<'a> NestingScan<'a> {
 
     fn token(&mut self, starts_stmt: bool) {
         if let Some(top) = self.frames.last_mut() {
-            if self.newline && starts_stmt && self.prev.ends_stmt && top.angles == 0 {
+            if self.newline && starts_stmt && self.prev.ends_stmt {
                 top.end_item();
             }
             top.tokens = top.tokens.saturating_add(1);
@@ -586,11 +603,76 @@ impl<'a> NestingScan<'a> {
         self.dot = false;
     }
 
+    fn peek_utf8_char(&self) -> Option<char> {
+        let rest = self.src.get(self.at..)?;
+        let len = rest.len().min(4);
+        for n in (1..=len).rev() {
+            if let Ok(s) = std::str::from_utf8(&rest[..n]) {
+                return s.chars().next();
+            }
+        }
+        None
+    }
+
+    fn skip_ident_run(&mut self) {
+        while let Some(&b) = self.src.get(self.at) {
+            if is_ident_start(b) || b.is_ascii_digit() {
+                self.at += 1;
+            } else if b == b'\\' {
+                self.at += 1;
+                if self.src.get(self.at) == Some(&b'u') {
+                    self.at += 1;
+                    if self.src.get(self.at) == Some(&b'{') {
+                        self.at += 1;
+                        while self
+                            .src
+                            .get(self.at)
+                            .is_some_and(|&c| c.is_ascii_hexdigit())
+                        {
+                            self.at += 1;
+                        }
+                        if self.src.get(self.at) == Some(&b'}') {
+                            self.at += 1;
+                        }
+                    } else {
+                        for _ in 0..4 {
+                            if self
+                                .src
+                                .get(self.at)
+                                .is_some_and(|&c| c.is_ascii_hexdigit())
+                            {
+                                self.at += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if b >= 0x80 {
+                if let Some(ch) = self.peek_utf8_char() {
+                    if ch.is_whitespace() || is_unicode_line_sep(self.src, self.at) {
+                        break;
+                    }
+                    self.at += ch.len_utf8();
+                } else {
+                    self.at += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     fn raw(&mut self, to_end: bool) {
+        let in_template = self.frames.iter().any(|f| f.open == b'$');
         let line = find_line_end(self.src, self.at);
+        let stops_at_unicode_sep = line < self.src.len() && is_unicode_line_sep(self.src, line);
         let rest = &self.src[self.at..line];
-        let spans_lines =
-            rest.contains(&b'`') || rest.windows(2).any(|w| w == b"/*") || rest.ends_with(b"\\");
+        let spans_lines = in_template
+            || stops_at_unicode_sep
+            || rest.contains(&b'`')
+            || rest.windows(2).any(|w| w == b"/*")
+            || rest.ends_with(b"\\");
         let end = if to_end || spans_lines {
             self.src.len()
         } else {
@@ -655,6 +737,18 @@ impl<'a> NestingScan<'a> {
             .is_some_and(|&c| is_ident_start(c) || c.is_ascii_digit())
         {
             self.at += 1;
+        }
+        let has_ident_tail = self.src.get(self.at).is_some_and(|&b| {
+            b == b'\\'
+                || (b >= 0x80
+                    && !is_unicode_line_sep(self.src, self.at)
+                    && self.peek_utf8_char().is_none_or(|ch| !ch.is_whitespace()))
+        });
+        if has_ident_tail {
+            self.skip_ident_run();
+            self.token(true);
+            self.after(PREV_EITHER);
+            return;
         }
         let word = &self.src[start..self.at];
         let member = self.dot;
@@ -771,19 +865,43 @@ impl<'a> NestingScan<'a> {
     }
 
     fn scan_number(&mut self) {
-        let hex = matches!(self.peek(1), Some(b'x' | b'X'));
-        while let Some(&c) = self.src.get(self.at) {
-            let exp_sign = !hex
-                && matches!(c, b'+' | b'-')
-                && self
-                    .at
-                    .checked_sub(1)
-                    .and_then(|i| self.src.get(i))
-                    .is_some_and(|&p| matches!(p, b'e' | b'E'));
-            if !(c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || exp_sign) {
-                return;
+        let radix_prefix = self.src.get(self.at) == Some(&b'0')
+            && matches!(self.peek(1), Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O'));
+        if radix_prefix {
+            self.at += 2;
+            while self
+                .src
+                .get(self.at)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                self.at += 1;
             }
+            return;
+        }
+        let mut seen_dot = false;
+        let mut seen_exp = false;
+        if self.src.get(self.at) == Some(&b'.') {
+            seen_dot = true;
             self.at += 1;
+        }
+        while let Some(&c) = self.src.get(self.at) {
+            if c.is_ascii_digit() || c == b'_' {
+                self.at += 1;
+            } else if c == b'.' && !seen_dot && !seen_exp {
+                seen_dot = true;
+                self.at += 1;
+            } else if matches!(c, b'e' | b'E') && !seen_exp {
+                seen_exp = true;
+                self.at += 1;
+                if matches!(self.src.get(self.at), Some(b'+' | b'-')) {
+                    self.at += 1;
+                }
+            } else if c == b'n' && !seen_dot && !seen_exp {
+                self.at += 1;
+                break;
+            } else {
+                break;
+            }
         }
     }
 }
@@ -1604,44 +1722,83 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             "export default async function ambient(): Promise<void>;",
             "ambient function declarations are not allowed",
         );
-        let deep = format!("async () => {}{}{}", "(".repeat(260), "1", ")".repeat(260));
+        let deep = format!("async () => {}{}{}", "(".repeat(400), "1", ")".repeat(400));
         expect_err(&deep, "nesting depth exceeds limit");
         let comment_quote_bomb = format!(
             "// don't\nasync () => {}{}{}",
-            "(".repeat(260),
+            "(".repeat(400),
             "1",
-            ")".repeat(260)
+            ")".repeat(400)
         );
         expect_err(&comment_quote_bomb, "nesting depth exceeds limit");
         let template_bomb = format!(
             "async () => `${{{}{}{}}}`",
-            "(".repeat(260),
+            "(".repeat(400),
             "1",
-            ")".repeat(260)
+            ")".repeat(400)
         );
         expect_err(&template_bomb, "nesting depth exceeds limit");
-        let unary_bomb = format!("async () => {}1", "!".repeat(260));
+        let unary_bomb = format!("async () => {}1", "!".repeat(400));
         expect_err(&unary_bomb, "nesting depth exceeds limit");
-        let await_bomb = format!("async () => {}1", "await ".repeat(260));
+        let await_bomb = format!("async () => {}1", "await ".repeat(400));
         expect_err(&await_bomb, "nesting depth exceeds limit");
-        let binary_bomb = format!("async () => 1{}", " + 1".repeat(260));
+        let binary_bomb = format!("async () => 1{}", " + 1".repeat(400));
         expect_err(&binary_bomb, "nesting depth exceeds limit");
-        let ternary_bomb = format!("async () => {}0", "1 ? 2 : ".repeat(100));
+        let ternary_bomb = format!("async () => {}0", "1 ? 2 : ".repeat(150));
         expect_err(&ternary_bomb, "nesting depth exceeds limit");
-        let member_bomb = format!("async (x) => x{}", ".a".repeat(200));
+        let member_bomb = format!("async (x) => x{}", ".a".repeat(250));
         expect_err(&member_bomb, "nesting depth exceeds limit");
         let generic_bomb = format!(
             "type T = {}number{}; export default async function run(): Promise<number> {{ return 1; }}",
-            "Array<".repeat(150),
-            ">".repeat(150)
+            "Array<".repeat(220),
+            ">".repeat(220)
         );
         expect_err(&generic_bomb, "nesting depth exceeds limit");
 
-        let comment_parens = format!("// {}\nasync () => 1", "(".repeat(300));
+        // Lexical-desync bypasses inside templates, U+2028 strings, ASI regexes, private fields,
+        // non-ASCII/escaped identifiers, and float member access (`1..`).
+        let parens = format!("{}1{}", "(".repeat(400), ")".repeat(400));
+        expect_err(
+            &format!("async () => `${{ {{}} / 1 }}\n` + {parens}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => ({{}} / \"a\u{2028}\" + \"`\" + {parens})"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => {{ a: while (0) {{ break a\n/`/\n return {parens}; }} }}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!(
+                "async () => {{ class C {{ #return = 1; m() {{ return this.#return / \" / + ` \"\n + {parens}; }} }} }}"
+            ),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async (éreturn) => éreturn / \" / + ` \"\n + {parens}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async (\\u{{61}}return) => \\u{{61}}return / \" / + ` \"\n + {parens}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => 1../* */return / \" / + ` \"\n + {parens}"),
+            "nesting depth exceeds limit",
+        );
+
+        let comment_parens = format!("// {}\nasync () => 1", "(".repeat(450));
         assert!(prepare(&comment_parens).is_ok());
-        let string_parens = format!("async () => \"{}\"", "(".repeat(300));
+        let string_parens = format!("async () => \"{}\"", "(".repeat(450));
         assert!(prepare(&string_parens).is_ok());
         assert!(prepare("async () => /[(]/.test(\"'\")").is_ok());
+        let no_semi_lt = format!(
+            "async (input, leary) => {{\n  const small = input.n < 10\n{}  return small\n}}",
+            "  await leary.call(\"ping\", { ok: true })\n".repeat(40)
+        );
+        assert!(prepare(&no_semi_lt).is_ok());
 
         assert!(prepare("async () => \"ok [native code]\"").is_ok());
 

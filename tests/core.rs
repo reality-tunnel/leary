@@ -2282,7 +2282,8 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
     };
     assert_eq!(response["code"], "event_not_found");
 
-    // A newer event must not hijack recovery of an expired claim belonging to an earlier event.
+    // A newer event recovers an expired claim with its original event, preserves the claimed
+    // event cursor for the next wait, and delivers the newer event cleanly without losing either.
     let mut rec_cfg = test_config(
         r#"
             const e1 = await leary.waitEvent("deploy.requested");
@@ -2290,6 +2291,19 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
             return { e1: e1.eventId, e2: e2.eventId };
         "#,
     );
+    rec_cfg.tools.push(ToolConfig {
+        name: "wait_one".to_owned(),
+        description: None,
+        input_schema: Some(json!({ "type": "object" })),
+        handler: ToolKind::Workflow {
+            source: r#"async (_input, leary) => {
+                const e1 = await leary.waitEvent("deploy.requested");
+                return { got: e1.eventId };
+            }"#
+            .to_owned(),
+            typescript: false,
+        },
+    });
     rec_cfg.claim_lease_ms = 1_000;
     let mut rec_engine = Engine::new(rec_cfg)?;
     let rec_store = InMemoryStore::new();
@@ -2302,12 +2316,12 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         .as_str()
         .ok_or("missing wt_id")?
         .to_owned();
-    // Simulate crash right after claiming evt_1 (cancel_step leaves lease active until t0 + 1_000).
+    // Simulate crash right after claiming evt_1 (keyless ingest, lease until t0 + 1_000).
     let mut ing1 = rec_engine.start_ingest_event(
         acme(),
         "deploy.requested".to_owned(),
         json!({ "project": "p1" }),
-        Some("k1".to_owned()),
+        None,
         None,
         t0 + 10,
     );
@@ -2320,7 +2334,7 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         }
         ing1 = rec_engine.resume_step(step_id, res);
     }
-    // After lease expiry, ingesting evt_2 must NOT claim wt_id (its claimed_input is evt_1).
+    // After lease expiry, ingesting evt_2 recovers evt_1 for wait #1 AND delivers evt_2 to wait #2.
     let ing2 = rec_engine.start_ingest_event(
         acme(),
         "deploy.requested".to_owned(),
@@ -2330,54 +2344,96 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         t0 + 2_000,
     );
     let ing2_res = run_in_memory(&mut rec_engine, ing2, &rec_store, noop);
-    assert_eq!(ing2_res["resumedTaskIds"], json!([]));
+    assert_eq!(ing2_res["resumedTaskIds"], json!([wt_id]));
+    let wt_done = rec_store.task_get(&wt_id).ok_or("missing wt")?;
+    assert_eq!(wt_done.status, TaskStatus::Completed);
     assert_eq!(
-        rec_store.task_get(&wt_id).and_then(|t| t.last_event_id),
-        None
-    );
-    // Retrying evt_1 recovers wt_id cleanly.
-    let retry1 = rec_engine.start_ingest_event(
-        acme(),
-        "deploy.requested".to_owned(),
-        json!({ "project": "p1" }),
-        Some("k1".to_owned()),
-        None,
-        t0 + 2_100,
-    );
-    let retry1_res = run_in_memory(&mut rec_engine, retry1, &rec_store, noop);
-    assert_eq!(retry1_res["resumedTaskIds"], json!([wt_id]));
-    assert_eq!(
-        rec_store
-            .task_get(&wt_id)
-            .and_then(|t| t.last_event_id)
-            .as_deref(),
-        Some("evt_1")
+        wt_done.result.as_ref().map(|r| &r["structuredContent"]),
+        Some(&json!({ "e1": "evt_1", "e2": "evt_2" }))
     );
 
-    // Unknown/applicator JSON Schema keywords in elicit requestedSchema are rejected.
-    let mut bad_elicit_engine = new_engine(
-        r#"
-            await leary.elicit("bad", {
-                type: "object",
-                properties: { a: { type: "string" } },
-                dependentSchemas: { a: { required: ["b"] } },
-            });
-            return { ok: true };
-        "#,
-    )?;
-    let bad_elicit_store = InMemoryStore::new();
-    let bad_elicit_step = bad_elicit_engine.start_request(
+    // Single-waiter task crashed after keyless ingest claim also recovers on a later event.
+    let start_w1 = rec_engine.start_request(
         alice(),
-        call_with_caps(301, "deploy_project", json!({ "owner": "a" }), true, true),
-        t0,
+        call_with_caps(3001, "wait_one", json!({}), true, true),
+        t0 + 2_100,
     );
-    let bad_elicit_res = run_in_memory(
-        &mut bad_elicit_engine,
-        bad_elicit_step,
-        &bad_elicit_store,
-        noop,
+    let w1_id = run_in_memory(&mut rec_engine, start_w1, &rec_store, noop)["result"]["taskId"]
+        .as_str()
+        .ok_or("missing w1_id")?
+        .to_owned();
+    let mut ing3 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p3" }),
+        None,
+        None,
+        t0 + 2_110,
     );
-    assert_eq!(bad_elicit_res["result"]["isError"], true);
+    while let StepOutput::NeedEffect { step_id, effect } = ing3 {
+        let is_claim = matches!(effect, Effect::TaskPutIfVersion { .. });
+        let res = execute_store_effect(&rec_store, effect).map_err(|_| "unexpected cap")?;
+        if is_claim {
+            rec_engine.cancel_step(step_id);
+            break;
+        }
+        ing3 = rec_engine.resume_step(step_id, res);
+    }
+    let ing4 = rec_engine.start_ingest_event(
+        acme(),
+        "deploy.requested".to_owned(),
+        json!({ "project": "p4" }),
+        None,
+        None,
+        t0 + 4_000,
+    );
+    let ing4_res = run_in_memory(&mut rec_engine, ing4, &rec_store, noop);
+    assert_eq!(ing4_res["resumedTaskIds"], json!([w1_id]));
+    let w1_done = rec_store.task_get(&w1_id).ok_or("missing w1")?;
+    assert_eq!(w1_done.status, TaskStatus::Completed);
+    assert_eq!(
+        w1_done.result.as_ref().map(|r| &r["structuredContent"]),
+        Some(&json!({ "got": "evt_3" }))
+    );
+
+    // Backtracking regex patterns, invalid default types, Draft-04, and unknown elicit keywords are rejected.
+    for bad_schema in [
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "dependentSchemas": { "a": { "required": ["b"] } },
+        }),
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "pattern": "^(?:(a|a?)+\\1!|.*)$" } },
+        }),
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "default": { "nested": 1 } } },
+        }),
+        json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "object",
+            "properties": { "a": { "type": "number", "exclusiveMinimum": true, "minimum": 1 } },
+        }),
+    ] {
+        let mut bad_elicit_engine = new_engine(&format!(
+            "await leary.elicit(\"bad\", {bad_schema}); return {{ ok: true }};"
+        ))?;
+        let bad_elicit_store = InMemoryStore::new();
+        let bad_elicit_step = bad_elicit_engine.start_request(
+            alice(),
+            call_with_caps(301, "deploy_project", json!({ "owner": "a" }), true, true),
+            t0,
+        );
+        let bad_elicit_res = run_in_memory(
+            &mut bad_elicit_engine,
+            bad_elicit_step,
+            &bad_elicit_store,
+            noop,
+        );
+        assert_eq!(bad_elicit_res["result"]["isError"], true, "{bad_schema}");
+    }
 
     assert_eq!(rec_engine.active_steps(), 0);
     assert_eq!(b_engine.active_steps(), 0);

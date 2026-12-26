@@ -86,6 +86,7 @@ export interface TaskRecord {
   snapshotB64?: string;
   claimedUntilMs?: number;
   claimedInput?: unknown;
+  claimedEventCursor?: string;
   claimToken?: string;
   lastEventId?: string;
   round: number;
@@ -147,7 +148,11 @@ export interface EventPollResult {
 
 type Awaitable<T> = T | Promise<T>;
 
-/** Host persistence port; each method must be atomic with respect to concurrent callers. */
+/**
+ * Host persistence port; each method must be atomic with respect to concurrent callers.
+ * Custom implementations should round-trip all optional `TaskRecord` fields (including
+ * `claimToken` and `claimedEventCursor`) so abort verification and crash recovery stay exact.
+ */
 export interface LearyStore {
   taskGet(taskId: string): Awaitable<TaskRecord | null>;
   /** Writes `task` only if the stored version equals `expectedVersion` (0 = must not exist). */
@@ -669,8 +674,18 @@ export async function createLeary<
     let reply = activeBridge.call<WasmReply>({ cmd: "abort_step", stepId, nowMs: now() });
     for (let i = 0; i < 8; i++) {
       if (!reply.ok || !reply.output) {
-        if (!reply.ok && reply.wakes) {
-          collectedWakes.push(...reply.wakes);
+        if (!reply.ok) {
+          if (reply.wakes) {
+            collectedWakes.push(...reply.wakes);
+          }
+          if (reply.abortStepId !== undefined && !activeBridge.isPoisoned()) {
+            reply = activeBridge.call<WasmReply>({
+              cmd: "abort_step",
+              stepId: reply.abortStepId,
+              nowMs: now(),
+            });
+            continue;
+          }
         }
         return collectedWakes;
       }
@@ -690,6 +705,7 @@ export async function createLeary<
           cmd: "resume_step",
           stepId: compStepId,
           result: compResult,
+          nowMs: now(),
         });
       } catch {
         if (activeBridge.isPoisoned()) {
@@ -708,8 +724,13 @@ export async function createLeary<
       } else if (reply.output.status === "need_effect") {
         activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: reply.output.stepId });
       }
-    } else if (!reply.ok && reply.wakes) {
-      collectedWakes.push(...reply.wakes);
+    } else if (!reply.ok) {
+      if (reply.wakes) {
+        collectedWakes.push(...reply.wakes);
+      }
+      if (reply.abortStepId !== undefined && !activeBridge.isPoisoned()) {
+        activeBridge.call<WasmReply>({ cmd: "cancel_step", stepId: reply.abortStepId });
+      }
     }
     return collectedWakes;
   }
@@ -754,12 +775,13 @@ export async function createLeary<
           throw abortError(signal);
         }
 
-        const isEventAppend = step.effect.kind === "event_append";
-        const result = isEventAppend
+        const awaitSettlement =
+          step.effect.kind === "event_append" || step.effect.kind === "task_put_if_version";
+        const result = awaitSettlement
           ? await executeEffect(step.effect, store, capabilities, signal)
           : await raceWithAbort(executeEffect(step.effect, store, capabilities, signal), signal);
 
-        if (!isEventAppend && signal?.aborted) {
+        if (step.effect.kind !== "event_append" && signal?.aborted) {
           throw abortError(signal);
         }
 
@@ -767,6 +789,7 @@ export async function createLeary<
           cmd: "resume_step",
           stepId: step.stepId,
           result,
+          nowMs: now(),
         });
         if (!reply.ok || !reply.output) {
           if (!reply.ok) {

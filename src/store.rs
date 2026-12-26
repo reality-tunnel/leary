@@ -137,6 +137,8 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_event_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_id: Option<String>,

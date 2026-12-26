@@ -12,8 +12,8 @@ use crate::mcp::{
     CallToolParams, CancelTaskParams, ClientCapabilities, ERR_INTERNAL, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_MISSING_CLIENT_CAPABILITY, ElicitAction,
     ElicitResponse, EventWire, GetTaskParams, IncomingMessage, PollEventsParams,
-    TASKS_EXTENSION_ID, TaskStatus, ToolWire, UpdateTaskParams, call_tool_result, discover_result,
-    error_object, json_rpc_error, json_rpc_error_with_data, json_rpc_result,
+    TASKS_EXTENSION_ID, TaskStatus, ToolWire, UpdateTaskParams, build_validator, call_tool_result,
+    discover_result, error_object, json_rpc_error, json_rpc_error_with_data, json_rpc_result,
     parse_incoming_message, task_ack_result, validate_elicit_schema,
 };
 use crate::store::{
@@ -494,6 +494,10 @@ impl Engine {
         self.pending.len()
     }
 
+    pub fn update_clock(&mut self, now_ms: u64) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+    }
+
     pub fn max_host_step_turns(&self) -> u32 {
         let batch = u32::try_from(self.max_wake_batch).unwrap_or(16);
         let per_workflow = self.max_step_turns.saturating_mul(3).saturating_add(4);
@@ -554,6 +558,7 @@ impl Engine {
             abort.task.snapshot_b64 = None;
             abort.task.claimed_until_ms = None;
             abort.task.claimed_input = None;
+            abort.task.claimed_event_cursor = None;
             abort.task.claim_token = None;
             abort.task.error = Some(error_object(ERR_INTERNAL, msg));
         } else if abort.recovered {
@@ -564,6 +569,7 @@ impl Engine {
             abort.task.status = abort.prior_status;
             abort.task.claimed_until_ms = None;
             abort.task.claimed_input = None;
+            abort.task.claimed_event_cursor = None;
             abort.task.claim_token = None;
         }
 
@@ -910,6 +916,7 @@ impl Engine {
                     task.snapshot_b64 = None;
                     task.claimed_until_ms = None;
                     task.claimed_input = None;
+                    task.claimed_event_cursor = None;
                     task.claim_token = None;
                     let effect = Effect::TaskPutIfVersion {
                         expected_version,
@@ -1111,18 +1118,8 @@ impl Engine {
                         .into_iter()
                         .rev()
                         .filter(|task| {
-                            let matches_claimed_event = task.claimed_until_ms.is_none()
-                                || task
-                                    .claimed_input
-                                    .as_ref()
-                                    .and_then(|v| v.get("eventId"))
-                                    .and_then(Value::as_str)
-                                    .is_none_or(|claimed_eid| {
-                                        claimed_eid == event.event_id.as_str()
-                                    });
                             !task.is_expired(now_ms)
                                 && !task.is_claim_active(now_ms)
-                                && matches_claimed_event
                                 && task.last_event_id.as_deref() != Some(event.event_id.as_str())
                                 && scope.matches_caller(&task.caller)
                                 && task.wait.as_ref().is_some_and(|wait| {
@@ -1237,6 +1234,7 @@ impl Engine {
                             now_ms,
                             turns: 0,
                             consumed_event_id: None,
+                            consumed_event_cursor: None,
                             recovered: false,
                             side_effects_started: false,
                             pending_wakes: Vec::new(),
@@ -1512,7 +1510,7 @@ impl Engine {
                     "accepted elicitation must include content",
                 ));
             };
-            let Ok(validator) = jsonschema::validator_for(requested_schema) else {
+            let Ok(validator) = build_validator(requested_schema) else {
                 return StepOutput::done(json_rpc_error(
                     rpc_id,
                     ERR_INTERNAL,
@@ -1623,6 +1621,7 @@ impl Engine {
             snapshot_b64,
             resume_value,
             consumed_event_id: None,
+            consumed_event_cursor: None,
             recovered,
             now_ms,
             mode: ResumeMode::UpdateTask {
@@ -1642,8 +1641,9 @@ impl Engine {
             "timestamp": wake.event.timestamp,
             "data": wake.event.data,
         });
+        let claim_now = self.last_now_ms.max(wake.now_ms);
         while let Some(task) = wake.remaining.pop() {
-            if task.is_claim_active(wake.now_ms) {
+            if task.is_claim_active(claim_now) {
                 continue;
             }
             let Some(snapshot_b64) = task.snapshot_b64.clone() else {
@@ -1651,13 +1651,21 @@ impl Engine {
             };
             let expected_version = task.version;
             let recovering = task.claimed_until_ms.is_some();
-            let (resume_value, reuse_round) = if recovering {
+            let (resume_value, claimed_cursor, reuse_round) = if recovering {
                 match task.claimed_input.clone() {
-                    Some(accepted) => (accepted, true),
-                    None => (incoming_event_payload.clone(), false),
+                    Some(accepted) => (accepted, task.claimed_event_cursor.clone(), true),
+                    None => (
+                        incoming_event_payload.clone(),
+                        Some(wake.cursor.clone()),
+                        false,
+                    ),
                 }
             } else {
-                (incoming_event_payload.clone(), false)
+                (
+                    incoming_event_payload.clone(),
+                    Some(wake.cursor.clone()),
+                    false,
+                )
             };
             let mut claimed = task;
             claimed.version = claimed.version.saturating_add(1);
@@ -1665,9 +1673,10 @@ impl Engine {
                 claimed.round = claimed.round.saturating_add(1);
             }
             claimed.status = TaskStatus::Working;
-            claimed.last_updated_at = format_iso8601(wake.now_ms);
-            claimed.claimed_until_ms = Some(wake.now_ms.saturating_add(self.claim_lease_ms));
+            claimed.last_updated_at = format_iso8601(claim_now);
+            claimed.claimed_until_ms = Some(claim_now.saturating_add(self.claim_lease_ms));
             claimed.claimed_input = Some(resume_value.clone());
+            claimed.claimed_event_cursor = claimed_cursor;
             claimed.claim_token = Some(Uuid::new_v4().to_string());
 
             let effect = Effect::TaskPutIfVersion {
@@ -1720,25 +1729,28 @@ impl Engine {
             }
         }
 
-        let now_ms = wake.now_ms;
+        let now_ms = self.last_now_ms.max(wake.now_ms);
         let task_id = task.task_id.clone();
         let expected_version = task.version;
         let consumed_event_id = resume_value
             .get("eventId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let consumed_event_cursor = task.claimed_event_cursor.clone();
 
         self.restore_and_resume_task(ResumeTaskRequest {
             task,
             snapshot_b64,
             resume_value,
             consumed_event_id,
+            consumed_event_cursor,
             recovered,
             now_ms,
             mode: ResumeMode::WakeTask { expected_version },
             fail_finish: PersistFinish::WakeContinue {
                 task_id,
                 failed: true,
+                redeliver_task: None,
             },
             wake: Some(wake),
         })
@@ -1750,6 +1762,7 @@ impl Engine {
             snapshot_b64,
             resume_value,
             consumed_event_id,
+            consumed_event_cursor,
             recovered,
             now_ms,
             mode,
@@ -1865,6 +1878,7 @@ impl Engine {
             now_ms,
             turns: 0,
             consumed_event_id,
+            consumed_event_cursor,
             recovered,
             side_effects_started: false,
             pending_wakes: Vec::new(),
@@ -2047,6 +2061,24 @@ impl Engine {
                                     .finish_workflow_infra_error(state, &sanitize_vm_error(&err));
                             }
                         };
+                        if state.recovered
+                            && state.pending_wakes.is_empty()
+                            && let Some(after_cursor) = state.consumed_event_cursor.clone()
+                        {
+                            let status_message = format!("waiting for event {event_name}");
+                            let wait = WaitCondition::Event {
+                                event_name,
+                                filter,
+                                after_cursor: Some(after_cursor),
+                            };
+                            return self.persist_suspended_workflow(
+                                state,
+                                TaskStatus::Working,
+                                Some(status_message),
+                                wait,
+                                snapshot_b64,
+                            );
+                        }
                         let effect = Effect::EventPoll {
                             scope: state.caller.event_scope(),
                             name: event_name.clone(),
@@ -2271,6 +2303,7 @@ impl Engine {
                     snapshot_b64: Some(snapshot_b64),
                     claimed_until_ms: None,
                     claimed_input: None,
+                    claimed_event_cursor: None,
                     claim_token: None,
                     last_event_id: None,
                     round: state.round,
@@ -2307,6 +2340,7 @@ impl Engine {
                     task.snapshot_b64 = Some(snapshot_b64);
                     task.claimed_until_ms = None;
                     task.claimed_input = None;
+                    task.claimed_event_cursor = None;
                     task.claim_token = None;
                     if let Some(eid) = consumed_event_id {
                         task.last_event_id = Some(eid);
@@ -2342,6 +2376,7 @@ impl Engine {
                 task.snapshot_b64 = None;
                 task.claimed_until_ms = None;
                 task.claimed_input = None;
+                task.claimed_event_cursor = None;
                 task.claim_token = None;
                 if let Some(eid) = consumed_event_id {
                     task.last_event_id = Some(eid);
@@ -2372,6 +2407,7 @@ impl Engine {
                 task.snapshot_b64 = None;
                 task.claimed_until_ms = None;
                 task.claimed_input = None;
+                task.claimed_event_cursor = None;
                 task.claim_token = None;
                 task.error = Some(error_object(ERR_INTERNAL, safe));
             }),
@@ -2439,13 +2475,33 @@ impl Engine {
                 base_task.version = base_task.version.saturating_add(1);
                 base_task.last_updated_at = now_iso;
                 mutate(&mut base_task);
+                let redeliver_task = (recovered
+                    && !failed
+                    && base_task.status == TaskStatus::Working
+                    && base_task.last_event_id.as_deref() != Some(wake.event.event_id.as_str())
+                    && base_task.wait.as_ref().is_some_and(|wait| {
+                        wait.accepts_event_cursor(Some(&wake.cursor))
+                            && matches!(
+                                wait,
+                                WaitCondition::Event { event_name, filter, .. }
+                                if *event_name == wake.event.name
+                                    && filter
+                                        .as_ref()
+                                        .is_none_or(|f| matches_filter(f, &wake.event.data))
+                            )
+                    }))
+                .then(|| base_task.clone());
                 let effect = Effect::TaskPutIfVersion {
                     expected_version,
                     task: base_task,
                 };
                 self.park(
                     PendingStep::WorkflowPersist {
-                        finish: PersistFinish::WakeContinue { task_id, failed },
+                        finish: PersistFinish::WakeContinue {
+                            task_id,
+                            failed,
+                            redeliver_task,
+                        },
                         created_task: None,
                         wake: Some(wake),
                         wakes,
@@ -2486,6 +2542,7 @@ impl Engine {
         task.snapshot_b64 = None;
         task.claimed_until_ms = None;
         task.claimed_input = None;
+        task.claimed_event_cursor = None;
         task.claim_token = None;
         task.error = Some(error_object(ERR_INTERNAL, safe));
         let effect = Effect::TaskPutIfVersion {
@@ -2526,12 +2583,18 @@ impl Engine {
                 ),
                 _ => json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected effect result"),
             },
-            PersistFinish::WakeContinue { task_id, failed } => {
+            PersistFinish::WakeContinue {
+                task_id,
+                failed,
+                redeliver_task,
+            } => {
                 let Some(mut wake) = wake else {
                     return rejected("internal", "missing wake state");
                 };
                 if matches!(result, EffectResult::Cas { ok: true }) {
-                    if failed {
+                    if let Some(next_task) = redeliver_task {
+                        wake.remaining.push(*next_task);
+                    } else if failed {
                         wake.failed_ids.push(task_id);
                     } else {
                         wake.resumed_ids.push(task_id);
@@ -2970,9 +3033,17 @@ enum ExpectedWorkflowEffect {
 }
 
 enum PersistFinish {
-    CreateTask { rpc_id: Value },
-    TaskAck { rpc_id: Value },
-    WakeContinue { task_id: String, failed: bool },
+    CreateTask {
+        rpc_id: Value,
+    },
+    TaskAck {
+        rpc_id: Value,
+    },
+    WakeContinue {
+        task_id: String,
+        failed: bool,
+        redeliver_task: Option<Box<TaskRecord>>,
+    },
 }
 
 struct PersistFlags {
@@ -3007,6 +3078,7 @@ struct ResumeTaskRequest {
     snapshot_b64: String,
     resume_value: Value,
     consumed_event_id: Option<String>,
+    consumed_event_cursor: Option<String>,
     recovered: bool,
     now_ms: u64,
     mode: ResumeMode,
@@ -3086,6 +3158,7 @@ struct WorkflowState {
     now_ms: u64,
     turns: u32,
     consumed_event_id: Option<String>,
+    consumed_event_cursor: Option<String>,
     recovered: bool,
     side_effects_started: bool,
     pending_wakes: Vec<String>,
@@ -3330,7 +3403,7 @@ fn hash_canonical(hasher: &mut Sha256, value: &Value) {
 }
 
 fn compile_schema(schema: &Value, context: &str) -> Result<Validator, ConfigError> {
-    jsonschema::validator_for(schema)
+    build_validator(schema)
         .map_err(|err| ConfigError(format!("invalid JSON schema for {context}: {err}")))
 }
 

@@ -776,6 +776,147 @@ test("aborted stalled capability compensates claimed task and oversized ABI repl
     }),
     /nesting depth exceeds limit/,
   );
+  await assert.rejects(
+    createLeary({
+      name: "template-raw-bomb-test",
+      version: "0.1.0",
+      wasm,
+      tools: {
+        bomb: workflow({
+          input: { type: "object" },
+          source: `async () => \`\${ {} / 1 }\n\` + ${"(".repeat(5_000)}1${")".repeat(5_000)}`,
+        }),
+      },
+    }),
+    /nesting depth exceeds limit/,
+  );
+
+  // Aborting while a claim taskPutIfVersion is still in flight awaits settlement before rollback.
+  const delayedCasBacking = new InMemoryStore();
+  let delayNextClaimAbort: AbortController | null = null;
+  const delayedCasStore: NonNullable<LearyOptions["store"]> = {
+    taskGet: (id) => delayedCasBacking.taskGet(id),
+    taskPutIfVersion: async (v, task) => {
+      if (delayNextClaimAbort !== null && task.claimedUntilMs !== undefined) {
+        const ctrl = delayNextClaimAbort;
+        delayNextClaimAbort = null;
+        ctrl.abort(new Error("aborted while claim CAS in flight"));
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      return delayedCasBacking.taskPutIfVersion(v, task);
+    },
+    taskFindWaiters: (name, scope, limit, after, cursor) =>
+      delayedCasBacking.taskFindWaiters(name, scope, limit, after, cursor),
+    eventAppend: (input) => delayedCasBacking.eventAppend(input),
+    eventPoll: (q) => delayedCasBacking.eventPoll(q),
+    eventGet: (s, id) => delayedCasBacking.eventGet(s, id),
+  };
+  const delayedCasLeary = await createLeary({
+    name: "delayed-cas-abort-test",
+    version: "0.1.0",
+    wasm,
+    store: delayedCasStore,
+    events: { ping: {} },
+    tools: {
+      waiter: workflow({
+        input: { type: "object" },
+        async run(_input, leary: LearyGuestContext) {
+          const ev = await leary.waitEvent("ping");
+          return { got: ev.eventId };
+        },
+      }),
+    },
+  });
+  const delayedWaiterId = (await startTask(delayedCasLeary, alice, "waiter", {})).taskId;
+  delayNextClaimAbort = new AbortController();
+  await assert.rejects(
+    delayedCasLeary.ingestEvent(
+      { tenant: "acme" },
+      "ping",
+      {},
+      { signal: delayNextClaimAbort.signal },
+    ),
+    /aborted while claim CAS in flight/,
+  );
+  assert.equal(delayedCasLeary.activeSteps(), 0);
+  const afterDelayedAbort = delayedCasBacking.taskGet(delayedWaiterId);
+  assert.equal(afterDelayedAbort?.status, "working");
+  assert.equal(afterDelayedAbort?.claimedUntilMs, undefined);
+
+  // Clock advances across multi-waiter pages so later waiters receive fresh leases.
+  const leaseClock = { now: 1_000 };
+  const leaseStore = new InMemoryStore();
+  let secondWaiterCalls = 0;
+  const secondWaiterGate: { release?: () => void } = {};
+  let secondWaiterEnteredResolve: (() => void) | null = null;
+  const secondWaiterEntered = new Promise<void>((resolve) => {
+    secondWaiterEnteredResolve = resolve;
+  });
+  const leaseLeary = await createLeary({
+    name: "fresh-waiter-lease-test",
+    version: "0.1.0",
+    wasm,
+    store: leaseStore,
+    now: () => leaseClock.now,
+    claimLeaseMs: 100,
+    events: { tick: {} },
+    capabilities: {
+      work: capability({
+        input: { type: "object", properties: { slot: { type: "integer" } }, required: ["slot"] },
+        handler: async (args) => {
+          if (args.slot === 1) {
+            leaseClock.now = 1_150;
+            return { slot: 1 };
+          }
+          secondWaiterCalls += 1;
+          secondWaiterEnteredResolve?.();
+          await new Promise<void>((resolve) => {
+            secondWaiterGate.release = resolve;
+          });
+          return { slot: 2 };
+        },
+      }),
+    },
+    tools: {
+      waiter: workflow({
+        input: { type: "object", properties: { slot: { type: "integer" } }, required: ["slot"] },
+        async run(input, leary: LearyGuestContext) {
+          await leary.waitEvent("tick");
+          return await leary.call("work", { slot: input.slot });
+        },
+      }),
+    },
+  });
+  const lw1 = (await startTask(leaseLeary, alice, "waiter", { slot: 1 })).taskId;
+  const lw2 = (await startTask(leaseLeary, alice, "waiter", { slot: 2 })).taskId;
+  const origLeaseFind = leaseStore.taskFindWaiters.bind(leaseStore);
+  leaseStore.taskFindWaiters = (name, scope, limit, after, cursor) => {
+    const page = origLeaseFind(name, scope, limit, after, cursor);
+    page.tasks.sort((x, y) => (x.taskId === lw1 ? -1 : y.taskId === lw1 ? 1 : 0));
+    return page;
+  };
+  const firstIngest = leaseLeary.ingestEvent(
+    { tenant: "acme" },
+    "tick",
+    {},
+    { idempotencyKey: "k-lease" },
+  );
+  await secondWaiterEntered;
+  // Concurrent retry while lw2 is in flight must see lw2's fresh lease (1150 + 100 = 1250 > 1150).
+  const retryIngest = await leaseLeary.ingestEvent(
+    { tenant: "acme" },
+    "tick",
+    {},
+    { idempotencyKey: "k-lease" },
+  );
+  assert.deepEqual(retryIngest.resumed, []);
+  assert.equal(secondWaiterCalls, 1);
+  secondWaiterGate.release?.();
+  await firstIngest;
+  assert.equal(secondWaiterCalls, 1);
+  assert.equal(leaseStore.taskGet(lw1)?.status, "completed");
+  assert.equal(leaseStore.taskGet(lw2)?.status, "completed");
 
   // Oversized ABI reply during a claimed tasks/update compensates the claim & delivers wakes.
   const oversizeStore = new InMemoryStore();
@@ -1292,7 +1433,17 @@ test("Infer and Guest type workflow calls, elicitations, and events at compile t
     required: ["a"],
   };
   const emptyWidened: Infer<typeof widenedReq> = {};
-  assert.ok(ok && bad && extra !== undefined && emptyWidened !== undefined);
+  const unionReq: {
+    type: "object";
+    properties: { a: { type: "string" }; b: { type: "string" } };
+    required: ("a" | "b")[];
+  } = {
+    type: "object",
+    properties: { a: { type: "string" }, b: { type: "string" } },
+    required: ["a"],
+  };
+  const partialUnion: Infer<typeof unionReq> = { a: "ok" };
+  assert.ok(ok && bad && extra !== undefined && emptyWidened !== undefined && partialUnion.a);
 
   const filteredEvents = defineEvents({
     alert: {

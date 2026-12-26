@@ -38,10 +38,10 @@ export type Infer<S> = S extends { readonly const: infer C }
                 : S extends { readonly type: "object"; readonly properties: infer P }
                   ? InferObject<
                       P,
-                      S extends { readonly required: readonly (infer R)[] }
-                        ? string extends R
+                      S extends { readonly required: infer Req extends readonly string[] }
+                        ? number extends Req["length"]
                           ? never
-                          : R
+                          : Req[number]
                         : never
                     >
                   : unknown;

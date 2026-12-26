@@ -49,6 +49,8 @@ enum Command {
         #[serde(rename = "stepId")]
         step_id: u64,
         result: EffectResult,
+        #[serde(rename = "nowMs", default)]
+        now_ms: Option<u64>,
     },
     AbortStep {
         #[serde(rename = "stepId")]
@@ -190,9 +192,16 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
             max_wake,
             now_ms,
         } => with_engine_step(|engine| engine.start_continue_wake(&token, max_wake, now_ms)),
-        Command::ResumeStep { step_id, result } => {
-            with_engine_step(|engine| engine.resume_step(step_id, result))
-        }
+        Command::ResumeStep {
+            step_id,
+            result,
+            now_ms,
+        } => with_engine_step(|engine| {
+            if let Some(t) = now_ms {
+                engine.update_clock(t);
+            }
+            engine.resume_step(step_id, result)
+        }),
         Command::AbortStep { step_id, now_ms } => {
             with_engine_step(|engine| engine.abort_step(step_id, now_ms))
         }

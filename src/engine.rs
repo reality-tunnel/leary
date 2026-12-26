@@ -502,7 +502,7 @@ impl Engine {
         let batch = u32::try_from(self.max_wake_batch).unwrap_or(16);
         let per_workflow = self.max_step_turns.saturating_mul(3).saturating_add(4);
         per_workflow
-            .saturating_mul(batch.saturating_add(1))
+            .saturating_mul(batch.saturating_mul(2).saturating_add(1))
             .saturating_add(32)
     }
 
@@ -1643,7 +1643,7 @@ impl Engine {
         });
         let claim_now = self.last_now_ms.max(wake.now_ms);
         while let Some(task) = wake.remaining.pop() {
-            if task.is_claim_active(claim_now) {
+            if task.is_expired(claim_now) || task.is_claim_active(claim_now) {
                 continue;
             }
             let Some(snapshot_b64) = task.snapshot_b64.clone() else {

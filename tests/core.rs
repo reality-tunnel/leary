@@ -2416,6 +2416,10 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
             "type": "object",
             "properties": { "a": { "type": "number", "exclusiveMinimum": true, "minimum": 1 } },
         }),
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "pattern": "x_\\p{L}{450}" } },
+        }),
     ] {
         let mut bad_elicit_engine = new_engine(&format!(
             "await leary.elicit(\"bad\", {bad_schema}); return {{ ok: true }};"

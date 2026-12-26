@@ -1443,7 +1443,24 @@ test("Infer and Guest type workflow calls, elicitations, and events at compile t
     required: ["a"],
   };
   const partialUnion: Infer<typeof unionReq> = { a: "ok" };
-  assert.ok(ok && bad && extra !== undefined && emptyWidened !== undefined && partialUnion.a);
+  const stringTupleReq: {
+    type: "object";
+    properties: { a: { type: "string" }; b: { type: "string" } };
+    required: readonly [string];
+  } = {
+    type: "object",
+    properties: { a: { type: "string" }, b: { type: "string" } },
+    required: ["a"],
+  };
+  const emptyStringTuple: Infer<typeof stringTupleReq> = {};
+  assert.ok(
+    ok &&
+      bad &&
+      extra !== undefined &&
+      emptyWidened !== undefined &&
+      partialUnion.a &&
+      emptyStringTuple !== undefined,
+  );
 
   const filteredEvents = defineEvents({
     alert: {

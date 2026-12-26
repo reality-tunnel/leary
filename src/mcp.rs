@@ -288,8 +288,13 @@ pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> V
 pub(crate) fn build_validator(
     schema: &Value,
 ) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    const MAX_REGEX_BYTES: usize = 64 * 1024;
     jsonschema::options()
-        .with_pattern_options(jsonschema::PatternOptions::regex())
+        .with_pattern_options(
+            jsonschema::PatternOptions::regex()
+                .size_limit(MAX_REGEX_BYTES)
+                .dfa_size_limit(MAX_REGEX_BYTES),
+        )
         .build(schema)
 }
 
@@ -394,6 +399,12 @@ fn validate_elicit_property(prop: &Value) -> bool {
                 return false;
             }
             if prop_obj.get("default").is_some_and(|v| !v.is_string()) {
+                return false;
+            }
+            if prop_obj
+                .get("pattern")
+                .is_some_and(|v| v.as_str().is_none_or(|p| p.len() > 1_024))
+            {
                 return false;
             }
             if let Some(one_of) = prop_obj.get("oneOf") {

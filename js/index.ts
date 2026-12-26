@@ -149,7 +149,8 @@ export interface EventPollResult {
 type Awaitable<T> = T | Promise<T>;
 
 /**
- * Host persistence port; each method must be atomic with respect to concurrent callers.
+ * Host persistence port; each method must be atomic with respect to concurrent callers and every
+ * write (`taskPutIfVersion`, `eventAppend`) must settle so abort compensation can verify ownership.
  * Custom implementations should round-trip all optional `TaskRecord` fields (including
  * `claimToken` and `claimedEventCursor`) so abort verification and crash recovery stay exact.
  */

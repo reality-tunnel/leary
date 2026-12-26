@@ -353,6 +353,7 @@ struct NestingFrame {
     best: usize,
     chained: usize,
     control: bool,
+    ambiguous: bool,
     angles: usize,
 }
 
@@ -365,6 +366,7 @@ impl NestingFrame {
             best: 0,
             chained: 0,
             control,
+            ambiguous: false,
             angles: 0,
         }
     }
@@ -498,7 +500,7 @@ impl<'a> NestingScan<'a> {
                         }
                         self.after(PREV_VALUE);
                     }
-                    SlashMode::Division if self.newline && self.prev.ends_stmt => self.raw(false),
+                    SlashMode::Division if self.newline => self.raw(false),
                     SlashMode::Division => {
                         self.token(false);
                         self.after(PREV_START);
@@ -562,10 +564,10 @@ impl<'a> NestingScan<'a> {
                     self.after(if doubled { PREV_EITHER } else { PREV_START });
                     self.at += 1;
                 }
-                _ if b >= 0x80 || b == b'\\' => {
-                    if b >= 0x80
-                        && let Some(ch) = self.peek_utf8_char()
-                        && ch.is_whitespace()
+                b'\\' => self.raw(true),
+                _ if b >= 0x80 => {
+                    if let Some(ch) = self.peek_utf8_char()
+                        && is_js_whitespace(ch)
                     {
                         self.at += ch.len_utf8();
                         continue;
@@ -619,38 +621,11 @@ impl<'a> NestingScan<'a> {
             if is_ident_start(b) || b.is_ascii_digit() {
                 self.at += 1;
             } else if b == b'\\' {
-                self.at += 1;
-                if self.src.get(self.at) == Some(&b'u') {
-                    self.at += 1;
-                    if self.src.get(self.at) == Some(&b'{') {
-                        self.at += 1;
-                        while self
-                            .src
-                            .get(self.at)
-                            .is_some_and(|&c| c.is_ascii_hexdigit())
-                        {
-                            self.at += 1;
-                        }
-                        if self.src.get(self.at) == Some(&b'}') {
-                            self.at += 1;
-                        }
-                    } else {
-                        for _ in 0..4 {
-                            if self
-                                .src
-                                .get(self.at)
-                                .is_some_and(|&c| c.is_ascii_hexdigit())
-                            {
-                                self.at += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
+                self.raw(true);
+                return;
             } else if b >= 0x80 {
                 if let Some(ch) = self.peek_utf8_char() {
-                    if ch.is_whitespace() || is_unicode_line_sep(self.src, self.at) {
+                    if is_js_whitespace(ch) || is_unicode_line_sep(self.src, self.at) {
                         break;
                     }
                     self.at += ch.len_utf8();
@@ -679,6 +654,7 @@ impl<'a> NestingScan<'a> {
             line
         };
         self.newline = false;
+        let mut saw_delim = false;
         for &b in &self.src[self.at..end] {
             if b.is_ascii_whitespace() {
                 continue;
@@ -686,12 +662,17 @@ impl<'a> NestingScan<'a> {
             if let Some(top) = self.frames.last_mut() {
                 top.tokens = top.tokens.saturating_add(1);
             }
-            if matches!(b, b'(' | b'[' | b'{') {
-                self.frames.push(NestingFrame::new(b, false));
+            if matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+                saw_delim = true;
             } else if b == b'<'
                 && let Some(top) = self.frames.last_mut()
             {
                 top.angles = top.angles.saturating_add(1);
+            }
+        }
+        if saw_delim && end < self.src.len() {
+            for frame in &mut self.frames {
+                frame.ambiguous = true;
             }
         }
         self.at = end;
@@ -723,6 +704,7 @@ impl<'a> NestingScan<'a> {
         }
         match frame.open {
             b'$' => self.scan_template(),
+            _ if frame.ambiguous => self.after(PREV_EITHER),
             b'{' => self.after(PREV_BRACE),
             _ if frame.control => self.after(PREV_START),
             _ => self.after(PREV_VALUE),
@@ -738,11 +720,14 @@ impl<'a> NestingScan<'a> {
         {
             self.at += 1;
         }
+        if self.src.get(self.at) == Some(&b'\\') {
+            self.raw(true);
+            return;
+        }
         let has_ident_tail = self.src.get(self.at).is_some_and(|&b| {
-            b == b'\\'
-                || (b >= 0x80
-                    && !is_unicode_line_sep(self.src, self.at)
-                    && self.peek_utf8_char().is_none_or(|ch| !ch.is_whitespace()))
+            b >= 0x80
+                && !is_unicode_line_sep(self.src, self.at)
+                && self.peek_utf8_char().is_none_or(|ch| !is_js_whitespace(ch))
         });
         if has_ident_tail {
             self.skip_ident_run();
@@ -908,6 +893,10 @@ impl<'a> NestingScan<'a> {
 
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{FEFF}'
 }
 
 fn is_unicode_line_sep(src: &[u8], at: usize) -> bool {
@@ -1786,6 +1775,29 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         );
         expect_err(
             &format!("async () => 1../* */return / \" / + ` \"\n + {parens}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => {{ get: while (0) {{ break get\n/`/\n return {parens}; }} }}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => {{ if ({{}} / \"(\"\n + 1) /`/\n return {parens}; }}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async () => {{ if\u{FEFF}(1) /`/\n return {parens}; }}"),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!("async (a) => {{ {} a }}", "\\u0069f (a)\n".repeat(400)),
+            "nesting depth exceeds limit",
+        );
+        expect_err(
+            &format!(
+                "async (a) => {{ if (a) a;\n{}a; }}",
+                "\\u0065lse if (a) a;\n".repeat(400)
+            ),
             "nesting depth exceeds limit",
         );
 

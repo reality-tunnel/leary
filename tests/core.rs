@@ -37,6 +37,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
         name: "leary-test".to_owned(),
         version: "0.1.0".to_owned(),
         instructions: Some("Tasks and events demo".to_owned()),
+        labels: Default::default(),
         tools: vec![
             ToolConfig {
                 name: "echo".to_owned(),
@@ -69,6 +70,9 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                     "required": ["msg"],
                 })),
                 workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
             CapabilityConfig {
                 name: "projects.list".to_owned(),
@@ -78,6 +82,9 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                     "required": ["owner"],
                 })),
                 workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
             CapabilityConfig {
                 name: "projects.record".to_owned(),
@@ -90,6 +97,9 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                     "required": ["project", "status"],
                 })),
                 workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
         ],
         events: vec![
@@ -97,6 +107,8 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                 name: "deploy.requested".to_owned(),
                 description: Some("Emitted when a deploy is requested".to_owned()),
                 filterable: None,
+                payload_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
                 payload_schema: json!({
                     "type": "object",
                     "properties": { "project": { "type": "string" } },
@@ -107,6 +119,8 @@ fn test_config(workflow_source: &str) -> ServerConfig {
                 name: "deploy.finished".to_owned(),
                 description: Some("Emitted when a deploy completes".to_owned()),
                 filterable: None,
+                payload_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
                 payload_schema: json!({
                     "type": "object",
                     "properties": {
@@ -300,6 +314,9 @@ fn direct_tool_capability_schema_and_error_hygiene() -> Result<(), Box<dyn std::
             "required": ["code"],
         })),
         workflow_callable: false,
+        returns_labels: Vec::new(),
+        return_field_labels: Default::default(),
+        accepts_labels: Vec::new(),
     });
     wf_cfg.tools.push(ToolConfig {
         name: "admin_only".to_owned(),
@@ -2051,6 +2068,7 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         name: "defs-and-bounds".to_owned(),
         version: "0.1.0".to_owned(),
         instructions: None,
+        labels: Default::default(),
         tools: vec![
             ToolConfig {
                 name: "emit_ordered".to_owned(),
@@ -2124,6 +2142,8 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
                     "required": ["n"],
                 }),
                 filterable: Some(vec!["n".to_owned()]),
+                payload_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
             EventConfig {
                 name: "hop".to_owned(),
@@ -2134,6 +2154,8 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
                     "required": ["n"],
                 }),
                 filterable: Some(vec!["n".to_owned()]),
+                payload_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
         ],
         limits: VmLimits::default(),
@@ -2442,5 +2464,395 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
     assert_eq!(rec_engine.active_steps(), 0);
     assert_eq!(b_engine.active_steps(), 0);
     assert_eq!(engine.active_steps(), 0);
+    Ok(())
+}
+
+#[test]
+fn confidentiality_labels_enforce_workflows_direct_tools_and_events()
+-> Result<(), Box<dyn std::error::Error>> {
+    use leary::{ControlFlowPolicy, LabelConfig, OutputLabelAction, SinkLabelAction};
+    use std::collections::BTreeMap;
+
+    let mut labels = BTreeMap::new();
+    labels.insert("secret".to_owned(), LabelConfig::default());
+    labels.insert(
+        "pii".to_owned(),
+        LabelConfig {
+            control_flow: ControlFlowPolicy::Allow,
+            on_tool_return: OutputLabelAction::Redact,
+            on_elicit: OutputLabelAction::Redact,
+            on_emit_event: SinkLabelAction::Deny,
+            on_capability_call: SinkLabelAction::Deny,
+        },
+    );
+
+    let mut customer_fields = BTreeMap::new();
+    customer_fields.insert("email".to_owned(), vec!["pii".to_owned()]);
+    customer_fields.insert("contacts.*.phone".to_owned(), vec!["pii".to_owned()]);
+
+    let mut ticket_fields = BTreeMap::new();
+    ticket_fields.insert("actorEmail".to_owned(), vec!["pii".to_owned()]);
+
+    let base_config = |pii_return: OutputLabelAction, filterable: Option<Vec<String>>| {
+        let mut lbls = labels.clone();
+        if let Some(p) = lbls.get_mut("pii") {
+            p.on_tool_return = pii_return;
+        }
+        ServerConfig {
+            name: "labels-core-test".to_owned(),
+            version: "0.1.0".to_owned(),
+            instructions: None,
+            labels: lbls,
+            tools: vec![
+                ToolConfig {
+                    name: "get_customer".to_owned(),
+                    description: None,
+                    input_schema: None,
+                    handler: ToolKind::Direct {
+                        capability: "get_customer".to_owned(),
+                    },
+                },
+                ToolConfig {
+                    name: "get_secret".to_owned(),
+                    description: None,
+                    input_schema: None,
+                    handler: ToolKind::Direct {
+                        capability: "get_secret".to_owned(),
+                    },
+                },
+                ToolConfig {
+                    name: "triage".to_owned(),
+                    description: None,
+                    input_schema: Some(json!({
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } },
+                        "required": ["id"],
+                    })),
+                    handler: ToolKind::Workflow {
+                        source: r#"async (input, leary) => {
+                            const cust = await leary.call("get_customer", { id: input.id });
+                            const ack = await leary.elicit(`Approve outreach to ${cust.email}`, {
+                                type: "object",
+                                properties: { ok: { type: "boolean" } },
+                                required: ["ok"],
+                            });
+                            if (ack.action !== "accept") return { cancelled: true };
+                            await leary.call("send_email", { to: cust.email, body: "hi" });
+                            const ev = await leary.waitEvent("ticket.updated", { ticketId: input.id });
+                            return {
+                                summary: `Assigned to ${cust.email}; updated by ${ev.data.actorEmail}`,
+                                customer: cust,
+                            };
+                        }"#
+                        .to_owned(),
+                        typescript: false,
+                    },
+                },
+                ToolConfig {
+                    name: "exfil_webhook".to_owned(),
+                    description: None,
+                    input_schema: Some(json!({ "type": "object" })),
+                    handler: ToolKind::Workflow {
+                        source: r#"async (_input, leary) => {
+                            const cust = await leary.call("get_customer", { id: "c1" });
+                            return await leary.call("webhook", { payload: cust.email });
+                        }"#
+                        .to_owned(),
+                        typescript: false,
+                    },
+                },
+            ],
+            capabilities: vec![
+                CapabilityConfig {
+                    name: "get_customer".to_owned(),
+                    input_schema: Some(json!({
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } },
+                        "required": ["id"],
+                    })),
+                    workflow_callable: true,
+                    returns_labels: Vec::new(),
+                    return_field_labels: customer_fields.clone(),
+                    accepts_labels: Vec::new(),
+                },
+                CapabilityConfig {
+                    name: "get_secret".to_owned(),
+                    input_schema: Some(json!({ "type": "object" })),
+                    workflow_callable: true,
+                    returns_labels: vec!["secret".to_owned()],
+                    return_field_labels: BTreeMap::new(),
+                    accepts_labels: Vec::new(),
+                },
+                CapabilityConfig {
+                    name: "send_email".to_owned(),
+                    input_schema: Some(json!({
+                        "type": "object",
+                        "properties": {
+                            "to": { "type": "string" },
+                            "body": { "type": "string" },
+                        },
+                        "required": ["to", "body"],
+                    })),
+                    workflow_callable: true,
+                    returns_labels: Vec::new(),
+                    return_field_labels: BTreeMap::new(),
+                    accepts_labels: vec!["pii".to_owned()],
+                },
+                CapabilityConfig {
+                    name: "webhook".to_owned(),
+                    input_schema: Some(json!({
+                        "type": "object",
+                        "properties": { "payload": { "type": "string" } },
+                        "required": ["payload"],
+                    })),
+                    workflow_callable: true,
+                    returns_labels: Vec::new(),
+                    return_field_labels: BTreeMap::new(),
+                    accepts_labels: Vec::new(),
+                },
+            ],
+            events: vec![EventConfig {
+                name: "ticket.updated".to_owned(),
+                description: None,
+                payload_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "ticketId": { "type": "string" },
+                        "actorEmail": { "type": "string" },
+                    },
+                    "required": ["ticketId", "actorEmail"],
+                }),
+                filterable,
+                payload_field_labels: ticket_fields.clone(),
+                accepts_labels: vec!["pii".to_owned()],
+            }],
+            limits: VmLimits::default(),
+            task_ttl_ms: Some(60_000),
+            poll_interval_ms: Some(100),
+            claim_lease_ms: 5_000,
+            max_event_poll_limit: 50,
+            max_event_poll_bytes: 1024 * 1024,
+            max_step_turns: 64,
+            max_wake_batch: 16,
+            max_active_steps: 64,
+        }
+    };
+
+    // Explicit filterable on a restricted payloadFieldLabels property fails at Engine::new.
+    assert!(
+        Engine::new(base_config(
+            OutputLabelAction::Redact,
+            Some(vec!["actorEmail".to_owned()])
+        ))
+        .is_err()
+    );
+
+    let mut engine = Engine::new(base_config(OutputLabelAction::Redact, None))?;
+    let store = InMemoryStore::new();
+    let t0 = 1_700_000_000_000u64;
+    let sent_to: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let webhook_called = std::cell::Cell::new(false);
+
+    let mut run_cap = |cap: &str, _caller: &Caller, args: Value, _key: &str| match cap {
+        "get_customer" => Ok(json!({
+            "id": args["id"],
+            "email": "alice@example.com",
+            "contacts": [{ "phone": "555-0199" }],
+        })),
+        "get_secret" => Ok(json!({ "apiKey": "sk_live_secret" })),
+        "send_email" => {
+            if let Some(to) = args["to"].as_str() {
+                sent_to.borrow_mut().push(to.to_owned());
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "webhook" => {
+            webhook_called.set(true);
+            Ok(json!({ "ok": true }))
+        }
+        _ => Err(CapabilityError::Internal),
+    };
+
+    // Direct tool redacts PII fields (including wildcard) and denies secret returns.
+    let step = engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_customer", "arguments": { "id": "c1" } }
+        }),
+        t0,
+    );
+    let direct_pii = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(direct_pii["result"]["isError"], false);
+    assert_eq!(
+        direct_pii["result"]["structuredContent"],
+        json!({
+            "id": "c1",
+            "email": "[REDACTED]",
+            "contacts": [{ "phone": "[REDACTED]" }],
+        })
+    );
+
+    let step = engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_secret", "arguments": {} }
+        }),
+        t0 + 1,
+    );
+    let direct_sec = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(direct_sec["result"]["isError"], true);
+    assert_eq!(
+        direct_sec["result"]["content"][0]["text"],
+        "tool output blocked by label policy"
+    );
+
+    // Workflow blocked from passing PII to unauthorized webhook capability.
+    let step = engine.start_request(
+        alice(),
+        call_with_caps(3, "exfil_webhook", json!({}), true, true),
+        t0 + 2,
+    );
+    let exfil = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(exfil["result"]["isError"], true);
+    assert_eq!(
+        exfil["result"]["content"][0]["text"],
+        "capability call blocked by label policy"
+    );
+    assert!(!webhook_called.get());
+
+    // Multi-step workflow: elicit message redacted, send_email receives real email, waitEvent wakes with labeled actorEmail.
+    let step = engine.start_request(
+        alice(),
+        call_with_caps(4, "triage", json!({ "id": "T-1" }), true, true),
+        t0 + 10,
+    );
+    let started = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    let task_id = started["result"]["taskId"]
+        .as_str()
+        .ok_or("missing taskId")?
+        .to_owned();
+    assert_eq!(
+        started["result"]["statusMessage"],
+        "Approve outreach to [REDACTED]"
+    );
+
+    // Policy change invalidates stale suspended snapshot via build_tag.
+    let mut changed_engine = Engine::new(base_config(OutputLabelAction::Allow, None))?;
+    let stale_store = InMemoryStore::new();
+    let saved_task = store.task_get(&task_id).ok_or("missing task")?;
+    assert!(stale_store.task_put_if_version(0, saved_task));
+    let step = changed_engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tasks/update",
+            "params": {
+                "taskId": task_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }
+        }),
+        t0 + 15,
+    );
+    let _ = run_in_memory(&mut changed_engine, step, &stale_store, &mut run_cap);
+    assert_eq!(
+        stale_store.task_get(&task_id).map(|t| t.status),
+        Some(TaskStatus::Failed)
+    );
+
+    // Resume on original engine -> sends real email -> waits on ticket.updated.
+    let step = engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tasks/update",
+            "params": {
+                "taskId": task_id,
+                "inputResponses": { "req_1": { "action": "accept", "content": { "ok": true } } }
+            }
+        }),
+        t0 + 20,
+    );
+    let _ = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(*sent_to.borrow(), vec!["alice@example.com".to_owned()]);
+
+    // Ingest event with labeled actorEmail; workflow completes with both emails partially redacted.
+    let step = engine.start_ingest_event(
+        acme(),
+        "ticket.updated".to_owned(),
+        json!({ "ticketId": "T-1", "actorEmail": "bob@example.com" }),
+        None,
+        None,
+        t0 + 30,
+    );
+    let ing = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(ing["resumedTaskIds"], json!([task_id]));
+    let done = store.task_get(&task_id).ok_or("missing completed task")?;
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert_eq!(
+        done.result.as_ref().map(|r| &r["structuredContent"]),
+        Some(&json!({
+            "summary": "Assigned to [REDACTED]; updated by [REDACTED]",
+            "customer": {
+                "id": "T-1",
+                "email": "[REDACTED]",
+                "contacts": [{ "phone": "[REDACTED]" }],
+            },
+        }))
+    );
+
+    // events/list omits restricted actorEmail, events/poll blocks filtering by actorEmail, and redacts polled data.
+    let step = engine.start_request(
+        alice(),
+        json!({ "jsonrpc": "2.0", "id": 6, "method": "events/list", "params": {} }),
+        t0 + 40,
+    );
+    let ev_list = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    let props = &ev_list["result"]["events"][0]["inputSchema"]["properties"];
+    assert!(props.get("ticketId").is_some());
+    assert!(props.get("actorEmail").is_none());
+
+    let step = engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "events/poll",
+            "params": {
+                "name": "ticket.updated",
+                "arguments": { "actorEmail": "bob@example.com" }
+            }
+        }),
+        t0 + 41,
+    );
+    let oracle_poll = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(oracle_poll["error"]["code"], -32602);
+
+    let step = engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "events/poll",
+            "params": {
+                "name": "ticket.updated",
+                "arguments": { "ticketId": "T-1" },
+                "cursor": "0"
+            }
+        }),
+        t0 + 42,
+    );
+    let polled = run_in_memory(&mut engine, step, &store, &mut run_cap);
+    assert_eq!(
+        polled["result"]["events"][0]["data"],
+        json!({ "ticketId": "T-1", "actorEmail": "[REDACTED]" })
+    );
     Ok(())
 }

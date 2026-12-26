@@ -47,6 +47,7 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
         name: "leary-rmcp-wire-test".to_owned(),
         version: "0.1.0".to_owned(),
         instructions: None,
+        labels: Default::default(),
         tools: vec![
             ToolConfig {
                 name: "echo".to_owned(),
@@ -88,17 +89,25 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
                     "required": ["msg"],
                 })),
                 workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
             CapabilityConfig {
                 name: "projects.list".to_owned(),
                 input_schema: None,
                 workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: Default::default(),
+                accepts_labels: Vec::new(),
             },
         ],
         events: vec![EventConfig {
             name: "deploy.finished".to_owned(),
             description: Some("Deploy completion event".to_owned()),
             filterable: None,
+            payload_field_labels: Default::default(),
+            accepts_labels: Vec::new(),
             payload_schema: json!({
                 "type": "object",
                 "properties": {

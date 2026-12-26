@@ -2163,3 +2163,231 @@ test("createHttpHandler enforces auth, CORS, routing headers, body caps, and abo
   assert.ok(abortedTask);
   assert.equal(abortedTask.status, "failed");
 });
+
+test("confidentiality labels redact partial strings, block secret exfiltration, and enforce acceptsLabels in Wasm", async () => {
+  const wasm = await loadTestWasm();
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+
+  // Startup fails fast on undeclared label references.
+  await assert.rejects(
+    createLeary({
+      name: "bad-labels",
+      version: "0.1.0",
+      wasm,
+      labels: { pii: { onToolReturn: "redact" } },
+      capabilities: {
+        c: capability({
+          input: { type: "object" },
+          returnsLabels: ["typo"],
+          handler: () => ({ ok: true }),
+        }),
+      },
+    }),
+    /undeclared label `typo`/,
+  );
+
+  const sentEmails: Array<{ to: string }> = [];
+  let webhookCalls = 0;
+
+  const caps = {
+    get_customer: capability({
+      input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      returnFieldLabels: { email: ["pii"], "contacts.*.phone": ["pii"] },
+      handler: ({ id }) => ({
+        id,
+        email: "alice@example.com",
+        contacts: [{ phone: "555-0100" }],
+      }),
+    }),
+    get_secret: capability({
+      input: { type: "object" },
+      returnsLabels: ["secret"],
+      handler: () => ({ token: "sk_live_wasm_secret" }),
+    }),
+    send_email: capability({
+      input: { type: "object", properties: { to: { type: "string" } }, required: ["to"] },
+      acceptsLabels: ["pii"],
+      handler: ({ to }) => {
+        sentEmails.push({ to });
+        return { sent: true };
+      },
+    }),
+    webhook: capability({
+      input: { type: "object", properties: { data: { type: "string" } }, required: ["data"] },
+      handler: () => {
+        webhookCalls += 1;
+        return { ok: true };
+      },
+    }),
+  };
+
+  const events = defineEvents({
+    "ticket.updated": {
+      payload: {
+        type: "object",
+        properties: {
+          ticketId: { type: "string" },
+          actorEmail: { type: "string" },
+        },
+        required: ["ticketId", "actorEmail"],
+      },
+      payloadFieldLabels: { actorEmail: ["pii"] },
+      acceptsLabels: ["pii"],
+    },
+  });
+
+  type LabeledGuest = Guest<typeof caps, typeof events>;
+
+  const store = new InMemoryStore();
+  const leary = await createLeary({
+    name: "labels-wasm-test",
+    version: "0.1.0",
+    wasm,
+    store,
+    labels: {
+      secret: { controlFlow: "deny" },
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+      },
+    },
+    capabilities: caps,
+    events,
+    tools: {
+      get_customer: { capability: "get_customer" },
+      get_secret: { capability: "get_secret" },
+      triage: workflow({
+        input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        async run(input, g: LabeledGuest) {
+          const customer = await g.call("get_customer", { id: input.id });
+          await g.elicit(`Email ${customer.email}?`, {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+          });
+          await g.call("send_email", { to: customer.email });
+          const ev = await g.waitEvent("ticket.updated", { ticketId: input.id });
+          return {
+            note: `Assigned to ${customer.email} (updated by ${ev.data.actorEmail})`,
+            customer,
+          };
+        },
+      }),
+      leak_secret: workflow({
+        input: { type: "object" },
+        async run(_input, g: LabeledGuest) {
+          const s = await g.call("get_secret", {});
+          try {
+            if (s.token) {
+              return { leaked: true };
+            }
+          } catch {
+            return { caught: true };
+          }
+          return { leaked: false };
+        },
+      }),
+      exfil_pii: workflow({
+        input: { type: "object" },
+        async run(_input, g: LabeledGuest) {
+          const c = await g.call("get_customer", { id: "c1" });
+          return await g.call("webhook", { data: c.email });
+        },
+      }),
+    },
+  });
+
+  // Direct tools enforce return labels.
+  const directCust = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "get_customer", arguments: { id: "c1" } },
+  });
+  assert.deepEqual((directCust?.["result"] as Record<string, unknown>)?.["structuredContent"], {
+    id: "c1",
+    email: "[REDACTED]",
+    contacts: [{ phone: "[REDACTED]" }],
+  });
+
+  const directSec = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "get_secret", arguments: {} },
+  });
+  assert.equal((directSec?.["result"] as Record<string, unknown>)?.["isError"], true);
+
+  // Secret control-flow branch aborts uncatchably; unauthorized PII sink is blocked.
+  const secretRes = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "leak_secret", arguments: {}, _meta: TASKS_META },
+  });
+  assert.equal((secretRes?.["result"] as Record<string, unknown>)?.["isError"], true);
+  const secretContent = (secretRes?.["result"] as Record<string, unknown> | undefined)?.[
+    "content"
+  ] as Array<{ text: string }> | undefined;
+  assert.equal(secretContent?.[0]?.text, "workflow blocked by label policy");
+
+  const exfilRes = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "exfil_pii", arguments: {}, _meta: TASKS_META },
+  });
+  assert.equal((exfilRes?.["result"] as Record<string, unknown>)?.["isError"], true);
+  assert.equal(webhookCalls, 0);
+
+  // Full workflow across elicit + waitEvent snapshots preserves PII labels and partial-string redaction.
+  const started = await startTask(leary, alice, "triage", { id: "INC-7" });
+  assert.equal(store.taskGet(started.taskId)?.statusMessage, "Email [REDACTED]?");
+
+  await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tasks/update",
+    params: {
+      taskId: started.taskId,
+      inputResponses: { req_1: { action: "accept", content: { ok: true } } },
+    },
+  });
+  assert.deepEqual(sentEmails, [{ to: "alice@example.com" }]);
+
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "INC-7",
+    actorEmail: "bob@example.com",
+  });
+  const completed = store.taskGet(started.taskId);
+  assert.equal(completed?.status, "completed");
+  assert.deepEqual((completed?.result as Record<string, unknown>)?.["structuredContent"], {
+    note: "Assigned to [REDACTED] (updated by [REDACTED])",
+    customer: {
+      id: "INC-7",
+      email: "[REDACTED]",
+      contacts: [{ phone: "[REDACTED]" }],
+    },
+  });
+
+  // events/poll redacts actorEmail and rejects filtering on it.
+  const badPoll = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 6,
+    method: "events/poll",
+    params: { name: "ticket.updated", arguments: { actorEmail: "bob@example.com" } },
+  });
+  assert.equal((badPoll?.["error"] as Record<string, unknown>)?.["code"], -32602);
+
+  const goodPoll = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 7,
+    method: "events/poll",
+    params: { name: "ticket.updated", arguments: { ticketId: "INC-7" }, cursor: "0" },
+  });
+  const polledEvents = (goodPoll?.["result"] as Record<string, unknown> | undefined)?.["events"] as
+    | Array<{ data: unknown }>
+    | undefined;
+  assert.deepEqual(polledEvents?.[0]?.data, { ticketId: "INC-7", actorEmail: "[REDACTED]" });
+});

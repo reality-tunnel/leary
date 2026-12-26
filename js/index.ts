@@ -184,6 +184,19 @@ export interface VmLimits {
   timeoutMs?: number;
 }
 
+export type ControlFlowPolicy = "deny" | "allow";
+export type OutputLabelAction = "deny" | "redact" | "allow";
+export type SinkLabelAction = "deny" | "allow";
+
+/** Confidentiality policy for a declared data label (defaults fail closed to `"deny"`). */
+export interface LabelConfig {
+  readonly controlFlow?: ControlFlowPolicy;
+  readonly onToolReturn?: OutputLabelAction;
+  readonly onElicit?: OutputLabelAction;
+  readonly onEmitEvent?: SinkLabelAction;
+  readonly onCapabilityCall?: SinkLabelAction;
+}
+
 export interface CapabilityCallContext {
   caller: Caller;
   idempotencyKey: string;
@@ -194,6 +207,9 @@ export interface CapabilityCallContext {
 export interface CapabilityDefinition {
   readonly input?: Schema;
   readonly workflowCallable?: boolean;
+  readonly returnsLabels?: readonly string[];
+  readonly returnFieldLabels?: Readonly<Record<string, readonly string[]>>;
+  readonly acceptsLabels?: readonly string[];
   readonly handler: (args: never, ctx: CapabilityCallContext) => unknown;
 }
 
@@ -213,15 +229,26 @@ export interface WorkflowToolDefinition {
 export function capability<const S extends Schema, R, const W extends boolean = true>(definition: {
   input: S;
   workflowCallable?: W;
+  returnsLabels?: readonly string[];
+  returnFieldLabels?: Readonly<Record<string, readonly string[]>>;
+  acceptsLabels?: readonly string[];
   handler: (args: Infer<S>, ctx: CapabilityCallContext) => R;
 }): {
   readonly input: S;
   readonly workflowCallable: W;
+  readonly returnsLabels?: readonly string[];
+  readonly returnFieldLabels?: Readonly<Record<string, readonly string[]>>;
+  readonly acceptsLabels?: readonly string[];
   readonly handler: (args: Infer<S>, ctx: CapabilityCallContext) => R;
 } {
   return {
     input: definition.input,
     workflowCallable: (definition.workflowCallable ?? true) as W,
+    ...(definition.returnsLabels !== undefined ? { returnsLabels: definition.returnsLabels } : {}),
+    ...(definition.returnFieldLabels !== undefined
+      ? { returnFieldLabels: definition.returnFieldLabels }
+      : {}),
+    ...(definition.acceptsLabels !== undefined ? { acceptsLabels: definition.acceptsLabels } : {}),
     handler: definition.handler,
   };
 }
@@ -282,6 +309,7 @@ export interface LearyOptions<
   name: string;
   version: string;
   instructions?: string;
+  labels?: Readonly<Record<string, LabelConfig>>;
   capabilities?: C;
   events?: E;
   tools?: Record<string, DirectToolDefinition<keyof C & string> | WorkflowToolDefinition>;
@@ -586,6 +614,7 @@ export async function createLeary<
     name: options.name,
     version: options.version,
     ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
+    ...(options.labels !== undefined ? { labels: options.labels } : {}),
     tools: Object.entries(options.tools ?? {}).map(([name, tool]) => ({
       name,
       ...(tool.description !== undefined ? { description: tool.description } : {}),
@@ -603,12 +632,17 @@ export async function createLeary<
       name,
       ...(cap.input !== undefined ? { inputSchema: cap.input } : {}),
       ...(cap.workflowCallable !== undefined ? { workflowCallable: cap.workflowCallable } : {}),
+      ...(cap.returnsLabels !== undefined ? { returnsLabels: cap.returnsLabels } : {}),
+      ...(cap.returnFieldLabels !== undefined ? { returnFieldLabels: cap.returnFieldLabels } : {}),
+      ...(cap.acceptsLabels !== undefined ? { acceptsLabels: cap.acceptsLabels } : {}),
     })),
     events: Object.entries(options.events ?? {}).map(([name, ev]) => ({
       name,
       ...(ev.description !== undefined ? { description: ev.description } : {}),
       ...(ev.payload !== undefined ? { payloadSchema: ev.payload } : {}),
       ...(ev.filterable !== undefined ? { filterable: ev.filterable } : {}),
+      ...(ev.payloadFieldLabels !== undefined ? { payloadFieldLabels: ev.payloadFieldLabels } : {}),
+      ...(ev.acceptsLabels !== undefined ? { acceptsLabels: ev.acceptsLabels } : {}),
     })),
     ...(options.limits !== undefined ? { limits: options.limits } : {}),
     ...(options.taskTtlMs !== undefined ? { taskTtlMs: options.taskTtlMs } : {}),

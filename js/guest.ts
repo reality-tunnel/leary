@@ -90,6 +90,10 @@ export interface EventDefinition {
   readonly payload?: Schema;
   /** Payload properties usable in `events/poll` arguments and `waitEvent` filters (default: all). */
   readonly filterable?: readonly string[];
+  /** Dot/wildcard field paths on incoming event payloads to label (e.g. `{ actorEmail: ["pii"] }`). */
+  readonly payloadFieldLabels?: Readonly<Record<string, readonly string[]>>;
+  /** Labels allowed to flow into emitted events of this type. */
+  readonly acceptsLabels?: readonly string[];
 }
 
 /** Declares a server's events; the literal payload schemas type `waitEvent`/`emitEvent`/`ingestEvent`. */

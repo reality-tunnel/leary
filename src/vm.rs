@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -8,12 +10,17 @@ use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use psychoscript::{
-    CompileOptions, Compiled, Data, DiagnosticKind, Limits, ProgramOptions, Runtime, Session,
+    CompileOptions, Compiled, Data, DiagnosticKind, HostError, HostFunction, HostResult, HostValue,
+    Limits, ProgramOptions, Runtime, Session, Translate, TranslateFunctions, TranslatePromises,
     from_bytes, to_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::labels::{
+    EnforceError, LABEL_OUTPUT_VIOLATION_KIND, LABEL_VIOLATION_KIND, LabelPolicy, SinkMode,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +131,7 @@ pub(crate) enum VmTurn {
 pub enum VmError {
     Compile(String),
     Limit(String),
+    LabelPolicy(String),
     Runtime(String),
     SnapshotTooLarge { bytes: usize, max: usize },
     Snapshot(String),
@@ -132,9 +140,11 @@ pub enum VmError {
 impl std::fmt::Display for VmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Compile(msg) | Self::Limit(msg) | Self::Runtime(msg) | Self::Snapshot(msg) => {
-                f.write_str(msg)
-            }
+            Self::Compile(msg)
+            | Self::Limit(msg)
+            | Self::LabelPolicy(msg)
+            | Self::Runtime(msg)
+            | Self::Snapshot(msg) => f.write_str(msg),
             Self::SnapshotTooLarge { bytes, max } => {
                 write!(f, "snapshot size {bytes} exceeds limit {max}")
             }
@@ -142,9 +152,16 @@ impl std::fmt::Display for VmError {
     }
 }
 
+struct LabelBridge {
+    inbound: Option<HostValue>,
+    expect_outbound: bool,
+    outbound: Option<Result<VmTurn, VmError>>,
+}
+
 pub(crate) struct WorkflowSession {
     session: Session,
     max_snapshot_bytes: usize,
+    bridge: Option<Arc<Mutex<LabelBridge>>>,
 }
 
 const HARNESS_PRELUDE: &str = "const __leary_boot = (function() { \
@@ -210,6 +227,63 @@ return $freeze(exports); \
 }; \
 })(); ";
 
+const HARNESS_PRELUDE_LABELED: &str = "const __leary_boot = (function() { \
+const $create = Object.create; \
+const $freeze = Object.freeze; \
+const $Promise = Promise; \
+const $resolve = $Promise.resolve.bind($Promise); \
+const $reject = $Promise.reject.bind($Promise); \
+const $then = $Promise.prototype.then; \
+const $call = Function.prototype.call; \
+const $Error = Error; \
+const $String = String; \
+const $takeIn = __leary_take_in; \
+const $emitTurn = __leary_emit_turn; \
+$freeze($Promise.prototype); \
+function errVal(err) { try { return err !== null && (typeof err === \"object\" || typeof err === \"function\") && \"message\" in err ? err.message : err; } catch { return \"workflow error\"; } } \
+return function(factory) { \
+let pending = null; \
+let outcome = null; \
+function pause(status, arg1, arg2) { \
+if (pending !== null) { return $reject(new $Error(\"concurrent leary operations are not supported\")); } \
+return new $Promise((resolve, reject) => { const p = $create(null); p.status = status; p.arg1 = arg1; p.arg2 = arg2; p.resolve = resolve; p.reject = reject; pending = p; }); \
+} \
+const ctx = $create(null); \
+ctx.call = function(name, args) { return pause(\"call\", name, args); }; \
+ctx.elicit = function(message, requestedSchema) { return pause(\"elicit\", message, requestedSchema); }; \
+ctx.waitEvent = function(eventName, filter) { return pause(\"wait_event\", eventName, filter); }; \
+ctx.emitEvent = function(eventName, payload) { return pause(\"emit_event\", eventName, payload); }; \
+$freeze(ctx); \
+function emitState() { \
+if (outcome !== null) { $emitTurn(outcome.status, outcome.arg1, null); return null; } \
+if (pending !== null) { $emitTurn(pending.status, pending.arg1, pending.arg2); return null; } \
+$emitTurn(\"error\", \"workflow stalled without settling\", null); \
+return null; \
+} \
+async function drain() { \
+while (pending === null && outcome === null) { await $resolve(); } \
+return emitState(); \
+} \
+const exports = $create(null); \
+exports.start = async function(input) { \
+$call.call($then, $call.call($then, $resolve(), () => factory()(input, ctx)), \
+(value) => { const d = $create(null); d.status = \"done\"; d.arg1 = value; outcome = d; }, \
+(err) => { const d = $create(null); d.status = \"error\"; d.arg1 = errVal(err); outcome = d; }, \
+); \
+return drain(); \
+}; \
+exports.resume = async function(ok) { \
+const val = $takeIn(); \
+const cur = pending; \
+if (cur === null) { $emitTurn(\"error\", \"workflow is not paused\", null); return null; } \
+pending = null; \
+if (ok) { cur.resolve(val); } else { cur.reject(new $Error($String(val))); } \
+return drain(); \
+}; \
+return $freeze(exports); \
+}; \
+})(); ";
+
 /// Lines the harness puts ahead of the author's first line.
 const WRAPPER_LINES: u32 = 1;
 /// No longer than `export default `, so replacing it leaves the entry function's column unchanged.
@@ -217,11 +291,14 @@ const ENTRY_BINDING: &str = "const __leary=";
 const RESERVED_PREFIX: &str = "__leary";
 const MAX_ENTRY_PARAMS: usize = 2;
 const MAX_SOURCE_NESTING: usize = 384;
+const SNAPSHOT_FORMAT_PLAIN: u64 = 4;
+const SNAPSHOT_FORMAT_LABELED: u64 = 8;
 
 /// A workflow compiled into the harness, ready to start or restore sessions.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedWorkflow {
     compiled: Compiled,
+    labels_enabled: bool,
     pub(crate) build_tag: String,
 }
 
@@ -233,6 +310,7 @@ pub(crate) fn prepare_workflow(
     source: &str,
     typescript: bool,
     limits: &VmLimits,
+    label_policy: &LabelPolicy,
 ) -> Result<PreparedWorkflow, String> {
     let fail = |msg: String| format!("workflow {name}: {msg}");
     if source.len() > psychoscript::DEFAULT_MAX_SOURCE_BYTES {
@@ -256,6 +334,11 @@ pub(crate) fn prepare_workflow(
         ));
     }
 
+    let prelude = if label_policy.is_enabled() {
+        HARNESS_PRELUDE_LABELED
+    } else {
+        HARNESS_PRELUDE
+    };
     let (wrapped_source, typescript) = if module
         .program
         .body
@@ -264,9 +347,7 @@ pub(crate) fn prepare_workflow(
     {
         let (body, entry_expr) = prepare_module(source, &module).map_err(fail)?;
         (
-            format!(
-                "{HARNESS_PRELUDE}return __leary_boot(() => {{\n{body}\nreturn {entry_expr};\n}});\n"
-            ),
+            format!("{prelude}return __leary_boot(() => {{\n{body}\nreturn {entry_expr};\n}});\n"),
             true,
         )
     } else {
@@ -279,7 +360,7 @@ pub(crate) fn prepare_workflow(
         let parsed = parse(&allocator, &text, source_type);
         check_function_expression(source, &text, &parsed).map_err(fail)?;
         (
-            format!("{HARNESS_PRELUDE}return __leary_boot(() => (\n{source}\n));\n"),
+            format!("{prelude}return __leary_boot(() => (\n{source}\n));\n"),
             typescript,
         )
     };
@@ -300,9 +381,10 @@ pub(crate) fn prepare_workflow(
                 .unwrap_or_default();
             fail(format!("{}{at}", diag.message))
         })?;
-    let build_tag = build_tag(&wrapped_source, typescript);
+    let build_tag = build_tag(&wrapped_source, typescript, label_policy.policy_hash());
     Ok(PreparedWorkflow {
         compiled,
+        labels_enabled: label_policy.is_enabled(),
         build_tag,
     })
 }
@@ -1371,10 +1453,15 @@ impl<'a> AuthorText<'a> {
     }
 }
 
-pub(crate) fn build_tag(wrapped_source: &str, typescript: bool) -> String {
+pub(crate) fn build_tag(wrapped_source: &str, typescript: bool, policy_hash: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(if typescript { b":ts:" } else { b":js:" });
+    if !policy_hash.is_empty() {
+        hasher.update(b"labels:");
+        hasher.update(policy_hash.as_bytes());
+        hasher.update(b":");
+    }
     hasher.update(wrapped_source.as_bytes());
     hex::encode(hasher.finalize())
 }
@@ -1390,12 +1477,90 @@ fn make_runtime(limits: &VmLimits) -> Runtime {
     })
 }
 
+fn make_labeled_runtime(
+    limits: &VmLimits,
+    policy: Arc<LabelPolicy>,
+    bridge: Arc<Mutex<LabelBridge>>,
+) -> Runtime {
+    let hook_policy = Arc::clone(&policy);
+    let max_output_bytes = limits.max_output_bytes;
+    make_runtime(limits)
+        .translate(Translate {
+            functions: TranslateFunctions::Drop,
+            promises: TranslatePromises::Error,
+        })
+        .labels(move |decision| hook_policy.check_decision(decision))
+        .globals(move |_run| {
+            let bridge_in = Arc::clone(&bridge);
+            let take_in = HostFunction::new(move |args, _call| -> HostResult {
+                if !args.is_empty() {
+                    return Err(HostError::new("invalid bridge call").into());
+                }
+                let Ok(mut guard) = bridge_in.lock() else {
+                    return Err(HostError::new("bridge lock failed").into());
+                };
+                guard
+                    .inbound
+                    .take()
+                    .ok_or_else(|| HostError::new("bridge input not armed").into())
+            });
+            let bridge_out = Arc::clone(&bridge);
+            let policy_out = Arc::clone(&policy);
+            let emit_turn = HostFunction::new(move |args, _call| -> HostResult {
+                let Ok(mut guard) = bridge_out.lock() else {
+                    return Err(HostError::new("bridge lock failed").into());
+                };
+                if !guard.expect_outbound || guard.outbound.is_some() {
+                    return Err(HostError::new("bridge output not armed").into());
+                }
+                guard.outbound = Some(decode_labeled_turn(&args, &policy_out, max_output_bytes));
+                Ok(HostValue::Null)
+            });
+            [
+                ("__leary_take_in", HostValue::from(take_in)),
+                ("__leary_emit_turn", HostValue::from(emit_turn)),
+            ]
+        })
+}
+
+fn new_label_bridge() -> Arc<Mutex<LabelBridge>> {
+    Arc::new(Mutex::new(LabelBridge {
+        inbound: None,
+        expect_outbound: false,
+        outbound: None,
+    }))
+}
+
 impl WorkflowSession {
     pub(crate) fn start(
         prepared: &PreparedWorkflow,
         input: &Value,
         limits: &VmLimits,
+        policy: &Arc<LabelPolicy>,
     ) -> Result<(Self, VmTurn), VmError> {
+        if prepared.labels_enabled != policy.is_enabled() {
+            return Err(VmError::Compile("workflow label mode mismatch".to_owned()));
+        }
+        if policy.is_enabled() {
+            let bridge = new_label_bridge();
+            let rt = make_labeled_runtime(limits, Arc::clone(policy), Arc::clone(&bridge));
+            let (mut session, boot) = rt.session(&prepared.compiled, &ProgramOptions::new());
+            if let Err(diag) = boot.json() {
+                return Err(classify_diagnostic(&diag, true));
+            }
+            arm_bridge(&bridge, None)?;
+            let outcome = session.call("start", &[Data::from_json(input)]);
+            let turn = finish_labeled_call(&bridge, outcome)?;
+            return Ok((
+                Self {
+                    session,
+                    max_snapshot_bytes: limits.max_snapshot_bytes,
+                    bridge: Some(bridge),
+                },
+                turn,
+            ));
+        }
+
         let rt = make_runtime(limits);
         let (mut session, boot) = rt.session(&prepared.compiled, &ProgramOptions::new());
         if let Err(diag) = boot.json() {
@@ -1407,16 +1572,32 @@ impl WorkflowSession {
             Self {
                 session,
                 max_snapshot_bytes: limits.max_snapshot_bytes,
+                bridge: None,
             },
             turn,
         ))
     }
 
     pub(crate) fn resume(&mut self, ok: bool, value: &Value) -> Result<VmTurn, VmError> {
+        if self.bridge.is_some() {
+            return self.resume_host(ok, HostValue::from_json(value));
+        }
         let outcome = self
             .session
             .call("resume", &[Data::Bool(ok), Data::from_json(value)]);
         parse_turn(outcome)
+    }
+
+    pub(crate) fn resume_host(&mut self, ok: bool, value: HostValue) -> Result<VmTurn, VmError> {
+        let Some(bridge) = self.bridge.as_ref().map(Arc::clone) else {
+            let json_val = value
+                .to_json()
+                .ok_or_else(|| VmError::Runtime("unexpected labeled value".to_owned()))?;
+            return self.resume(ok, &json_val);
+        };
+        arm_bridge(&bridge, Some(value))?;
+        let outcome = self.session.call("resume", &[Data::Bool(ok)]);
+        finish_labeled_call(&bridge, outcome)
     }
 
     pub(crate) fn save(&self) -> Result<Vec<u8>, VmError> {
@@ -1438,7 +1619,13 @@ impl WorkflowSession {
         bytes: &[u8],
         prepared: &PreparedWorkflow,
         limits: &VmLimits,
+        policy: &Arc<LabelPolicy>,
     ) -> Result<Self, VmError> {
+        if prepared.labels_enabled != policy.is_enabled() {
+            return Err(VmError::Snapshot(
+                "snapshot label mode does not match workflow".to_owned(),
+            ));
+        }
         if bytes.len() > limits.max_snapshot_bytes {
             return Err(VmError::SnapshotTooLarge {
                 bytes: bytes.len(),
@@ -1446,7 +1633,24 @@ impl WorkflowSession {
             });
         }
         let mut snapshot = from_bytes(bytes).map_err(|err| VmError::Snapshot(err.message))?;
-        verify_and_harden_snapshot(&mut snapshot.0, &prepared.compiled, limits)?;
+        verify_and_harden_snapshot(
+            &mut snapshot.0,
+            &prepared.compiled,
+            limits,
+            policy.is_enabled(),
+        )?;
+        if policy.is_enabled() {
+            let bridge = new_label_bridge();
+            let rt = make_labeled_runtime(limits, Arc::clone(policy), Arc::clone(&bridge));
+            let session = rt
+                .restore_session(&snapshot)
+                .map_err(|err| VmError::Snapshot(err.message))?;
+            return Ok(Self {
+                session,
+                max_snapshot_bytes: limits.max_snapshot_bytes,
+                bridge: Some(bridge),
+            });
+        }
         let rt = make_runtime(limits);
         let session = rt
             .restore_session(&snapshot)
@@ -1454,7 +1658,215 @@ impl WorkflowSession {
         Ok(Self {
             session,
             max_snapshot_bytes: limits.max_snapshot_bytes,
+            bridge: None,
         })
+    }
+}
+
+fn arm_bridge(bridge: &Arc<Mutex<LabelBridge>>, inbound: Option<HostValue>) -> Result<(), VmError> {
+    let mut guard = bridge
+        .lock()
+        .map_err(|_| VmError::Runtime("label bridge lock failed".to_owned()))?;
+    guard.inbound = inbound;
+    guard.expect_outbound = true;
+    guard.outbound = None;
+    Ok(())
+}
+
+fn finish_labeled_call(
+    bridge: &Arc<Mutex<LabelBridge>>,
+    outcome: psychoscript::Outcome,
+) -> Result<VmTurn, VmError> {
+    let outbound = {
+        let mut guard = bridge
+            .lock()
+            .map_err(|_| VmError::Runtime("label bridge lock failed".to_owned()))?;
+        guard.inbound = None;
+        guard.expect_outbound = false;
+        guard.outbound.take()
+    };
+    if outcome.truncated {
+        return Err(VmError::Limit(
+            "workflow output exceeded size limit".to_owned(),
+        ));
+    }
+    if let Err(diag) = outcome.result {
+        return Err(classify_diagnostic(&diag, false));
+    }
+    outbound.unwrap_or_else(|| {
+        Err(VmError::Runtime(
+            "workflow turn missing bridge output".to_owned(),
+        ))
+    })
+}
+
+fn map_enforce(err: EnforceError, denied_msg: &str) -> VmError {
+    match err {
+        EnforceError::Denied => VmError::LabelPolicy(denied_msg.to_owned()),
+        EnforceError::SizeLimit => VmError::Limit("workflow output exceeded size limit".to_owned()),
+        EnforceError::DepthLimit => {
+            VmError::Runtime("workflow output exceeded nesting depth".to_owned())
+        }
+    }
+}
+
+fn check_turn_size(turn: VmTurn, max_output_bytes: usize) -> Result<VmTurn, VmError> {
+    let len = serde_json::to_vec(&turn)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    if len > max_output_bytes {
+        return Err(VmError::Limit(
+            "workflow output exceeded size limit".to_owned(),
+        ));
+    }
+    Ok(turn)
+}
+
+fn decode_labeled_turn(
+    args: &[HostValue],
+    policy: &LabelPolicy,
+    max_output_bytes: usize,
+) -> Result<VmTurn, VmError> {
+    let Some(HostValue::String(status_s)) = args.first() else {
+        return Err(VmError::Runtime(
+            "invalid workflow yield payload".to_owned(),
+        ));
+    };
+    let status = status_s.as_str().unwrap_or("");
+    let arg1 = args.get(1).unwrap_or(&HostValue::Undefined);
+    let arg2 = args.get(2).unwrap_or(&HostValue::Undefined);
+    match status {
+        "done" => {
+            let value = policy
+                .enforce_host_value(arg1, SinkMode::ToolReturn, max_output_bytes)
+                .map_err(|e| map_enforce(e, "workflow output blocked by label policy"))?;
+            check_turn_size(VmTurn::Done { value }, max_output_bytes)
+        }
+        "error" => {
+            let value = policy
+                .enforce_host_value(arg1, SinkMode::ToolReturn, max_output_bytes)
+                .map_err(|e| map_enforce(e, "workflow output blocked by label policy"))?;
+            let message = match value {
+                Value::String(s) if !s.is_empty() => s,
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Object(map) => map
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| "workflow error".to_owned(), str::to_owned),
+                _ => "workflow error".to_owned(),
+            };
+            check_turn_size(VmTurn::Error { message }, max_output_bytes)
+        }
+        "call" => {
+            let name_val = policy
+                .enforce_host_value(
+                    arg1,
+                    SinkMode::CapabilityCall {
+                        accepts: policy.empty_accepts(),
+                    },
+                    max_output_bytes,
+                )
+                .map_err(|e| map_enforce(e, "capability call blocked by label policy"))?;
+            let Some(name) = name_val.as_str().map(str::to_owned) else {
+                return Err(VmError::Runtime(
+                    "invalid workflow yield payload".to_owned(),
+                ));
+            };
+            let accepts = policy.capability_accepts(&name);
+            let args = if matches!(arg2, HostValue::Undefined) {
+                json!({})
+            } else {
+                policy
+                    .enforce_host_value(
+                        arg2,
+                        SinkMode::CapabilityCall { accepts },
+                        max_output_bytes,
+                    )
+                    .map_err(|e| map_enforce(e, "capability call blocked by label policy"))?
+            };
+            check_turn_size(VmTurn::Call { name, args }, max_output_bytes)
+        }
+        "elicit" => {
+            let msg_val = policy
+                .enforce_host_value(arg1, SinkMode::ElicitMessage, max_output_bytes)
+                .map_err(|e| map_enforce(e, "elicitation blocked by label policy"))?;
+            let Some(message) = msg_val.as_str().map(str::to_owned) else {
+                return Err(VmError::Runtime(
+                    "invalid workflow yield payload".to_owned(),
+                ));
+            };
+            let requested_schema = policy
+                .enforce_host_value(arg2, SinkMode::ElicitSchema, max_output_bytes)
+                .map_err(|e| map_enforce(e, "elicitation blocked by label policy"))?;
+            check_turn_size(
+                VmTurn::Elicit {
+                    message,
+                    requested_schema,
+                },
+                max_output_bytes,
+            )
+        }
+        "emit_event" => {
+            let name_val = policy
+                .enforce_host_value(
+                    arg1,
+                    SinkMode::EmitEvent {
+                        accepts: policy.empty_accepts(),
+                    },
+                    max_output_bytes,
+                )
+                .map_err(|e| map_enforce(e, "event emission blocked by label policy"))?;
+            let Some(event_name) = name_val.as_str().map(str::to_owned) else {
+                return Err(VmError::Runtime(
+                    "invalid workflow yield payload".to_owned(),
+                ));
+            };
+            let accepts = policy.event_accepts(&event_name);
+            let payload = if matches!(arg2, HostValue::Undefined) {
+                json!({})
+            } else {
+                policy
+                    .enforce_host_value(arg2, SinkMode::EmitEvent { accepts }, max_output_bytes)
+                    .map_err(|e| map_enforce(e, "event emission blocked by label policy"))?
+            };
+            check_turn_size(
+                VmTurn::EmitEvent {
+                    event_name,
+                    payload,
+                },
+                max_output_bytes,
+            )
+        }
+        "wait_event" => {
+            let name_val = policy
+                .enforce_host_value(arg1, SinkMode::WaitEventName, max_output_bytes)
+                .map_err(|e| map_enforce(e, "event wait blocked by label policy"))?;
+            let Some(event_name) = name_val.as_str().map(str::to_owned) else {
+                return Err(VmError::Runtime(
+                    "invalid workflow yield payload".to_owned(),
+                ));
+            };
+            let accepts = policy.event_accepts(&event_name);
+            let filter = if matches!(arg2, HostValue::Undefined | HostValue::Null) {
+                None
+            } else {
+                Some(
+                    policy
+                        .enforce_host_value(
+                            arg2,
+                            SinkMode::WaitEventFilter { accepts },
+                            max_output_bytes,
+                        )
+                        .map_err(|e| map_enforce(e, "event wait blocked by label policy"))?,
+                )
+            };
+            check_turn_size(VmTurn::WaitEvent { event_name, filter }, max_output_bytes)
+        }
+        _ => Err(VmError::Runtime(
+            "invalid workflow yield payload".to_owned(),
+        )),
     }
 }
 
@@ -1462,15 +1874,25 @@ fn verify_and_harden_snapshot(
     root: &mut Value,
     expected: &Compiled,
     limits: &VmLimits,
+    labels_enabled: bool,
 ) -> Result<(), VmError> {
-    if root
-        .get("state")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("modules"))
-        .is_some()
-    {
+    let format = root.get("format").and_then(Value::as_u64);
+    let state = root.get("state").and_then(Value::as_object);
+    if state.and_then(|s| s.get("modules")).is_some() {
         return Err(VmError::Snapshot(
             "snapshot must not contain injected modules".to_owned(),
+        ));
+    }
+    let has_labels_state = state.and_then(|s| s.get("labels")).is_some();
+    if labels_enabled {
+        let valid_format = (!has_labels_state && format == Some(SNAPSHOT_FORMAT_PLAIN))
+            || (has_labels_state && format == Some(SNAPSHOT_FORMAT_LABELED));
+        if !valid_format {
+            return Err(VmError::Snapshot("snapshot format is invalid".to_owned()));
+        }
+    } else if format != Some(SNAPSHOT_FORMAT_PLAIN) || has_labels_state {
+        return Err(VmError::Snapshot(
+            "snapshot labels are not enabled for this workflow".to_owned(),
         ));
     }
     let header = root
@@ -1524,7 +1946,7 @@ fn verify_and_harden_snapshot(
 }
 
 fn classify_diagnostic(diag: &psychoscript::Diagnostic, on_boot: bool) -> VmError {
-    match diag.kind {
+    match &diag.kind {
         DiagnosticKind::StepExceeded => VmError::Limit("workflow exceeded step limit".to_owned()),
         DiagnosticKind::MemoryLimitExceeded
         | DiagnosticKind::ObjectLimitExceeded
@@ -1536,6 +1958,12 @@ fn classify_diagnostic(diag: &psychoscript::Diagnostic, on_boot: bool) -> VmErro
         }
         DiagnosticKind::TimeoutExceeded | DiagnosticKind::SliceExceeded => {
             VmError::Limit("workflow timed out".to_owned())
+        }
+        DiagnosticKind::Host(kind) if &**kind == LABEL_VIOLATION_KIND => {
+            VmError::LabelPolicy("workflow blocked by label policy".to_owned())
+        }
+        DiagnosticKind::Host(kind) if &**kind == LABEL_OUTPUT_VIOLATION_KIND => {
+            VmError::LabelPolicy("workflow output blocked by label policy".to_owned())
         }
         _ if on_boot => VmError::Compile(diag.message.to_string()),
         _ => VmError::Runtime(diag.message.to_string()),
@@ -1560,13 +1988,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn no_labels() -> Arc<LabelPolicy> {
+        Arc::new(LabelPolicy::default())
+    }
+
     fn prepare(source: &str) -> Result<PreparedWorkflow, String> {
-        prepare_workflow("wf", source, false, &VmLimits::default())
+        prepare_workflow("wf", source, false, &VmLimits::default(), &no_labels())
     }
 
     fn start(source: &str, input: &Value) -> Result<(WorkflowSession, VmTurn), VmError> {
         let prepared = prepare(source).map_err(VmError::Compile)?;
-        WorkflowSession::start(&prepared, input, &VmLimits::default())
+        WorkflowSession::start(&prepared, input, &VmLimits::default(), &no_labels())
     }
 
     #[test]
@@ -1583,8 +2015,10 @@ mod tests {
             return { items, chosen: pick.content.project, status: ev.data.status };
         }"#;
         let limits = VmLimits::default();
+        let policy = no_labels();
         let prepared = prepare(source).map_err(VmError::Compile)?;
-        let (mut s1, t1) = WorkflowSession::start(&prepared, &json!({ "owner": "ada" }), &limits)?;
+        let (mut s1, t1) =
+            WorkflowSession::start(&prepared, &json!({ "owner": "ada" }), &limits, &policy)?;
         assert_eq!(
             t1,
             VmTurn::Call {
@@ -1599,7 +2033,7 @@ mod tests {
         let bytes = s1.save()?;
         drop(s1);
 
-        let mut s2 = WorkflowSession::restore(&bytes, &prepared, &limits)?;
+        let mut s2 = WorkflowSession::restore(&bytes, &prepared, &limits, &policy)?;
         let t3 = s2.resume(
             true,
             &json!({ "action": "accept", "content": { "project": "beta" } }),
@@ -1615,7 +2049,7 @@ mod tests {
         let bytes2 = s2.save()?;
         drop(s2);
 
-        let mut s3 = WorkflowSession::restore(&bytes2, &prepared, &limits)?;
+        let mut s3 = WorkflowSession::restore(&bytes2, &prepared, &limits, &policy)?;
         let t4 = s3.resume(
             true,
             &json!({ "name": "deploy.finished", "data": { "status": "ok" } }),
@@ -1664,8 +2098,12 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         let prepared = prepare(module).map_err(VmError::Compile)?;
         assert!(prepared.compiled.is_typescript());
         assert!(!prepared.compiled.code().contains("import"));
-        let (_s, turn) =
-            WorkflowSession::start(&prepared, &json!({ "n": 41 }), &VmLimits::default())?;
+        let (_s, turn) = WorkflowSession::start(
+            &prepared,
+            &json!({ "n": 41 }),
+            &VmLimits::default(),
+            &no_labels(),
+        )?;
         assert_eq!(
             turn,
             VmTurn::Done {
@@ -1675,8 +2113,12 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
 
         let arrow_module = "export default async (input: { n: number }) => ({ n: input.n * 2 });";
         let prepared = prepare(arrow_module).map_err(VmError::Compile)?;
-        let (_s, turn) =
-            WorkflowSession::start(&prepared, &json!({ "n": 4 }), &VmLimits::default())?;
+        let (_s, turn) = WorkflowSession::start(
+            &prepared,
+            &json!({ "n": 4 }),
+            &VmLimits::default(),
+            &no_labels(),
+        )?;
         assert_eq!(
             turn,
             VmTurn::Done {
@@ -1870,10 +2312,22 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
 
         assert!(prepare("async () => \"ok [native code]\"").is_ok());
 
-        let js_tag = prepare_workflow("wf", "async () => 1", false, &VmLimits::default())
-            .map(|p| p.build_tag);
-        let ts_tag = prepare_workflow("wf", "async () => 1", true, &VmLimits::default())
-            .map(|p| p.build_tag);
+        let js_tag = prepare_workflow(
+            "wf",
+            "async () => 1",
+            false,
+            &VmLimits::default(),
+            &no_labels(),
+        )
+        .map(|p| p.build_tag);
+        let ts_tag = prepare_workflow(
+            "wf",
+            "async () => 1",
+            true,
+            &VmLimits::default(),
+            &no_labels(),
+        )
+        .map(|p| p.build_tag);
         assert_ne!(js_tag, ts_tag);
 
         let named_self = "const callRun = () => typeof run;\nexport default async function run() { return { seen: callRun() }; }\n";
@@ -2036,9 +2490,9 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             max_steps: 200,
             ..VmLimits::default()
         };
-        let prepared_loop =
-            prepare_workflow("wf", top_loop_mod, true, &tight).map_err(VmError::Compile)?;
-        let loop_err = WorkflowSession::start(&prepared_loop, &json!({}), &tight);
+        let prepared_loop = prepare_workflow("wf", top_loop_mod, true, &tight, &no_labels())
+            .map_err(VmError::Compile)?;
+        let loop_err = WorkflowSession::start(&prepared_loop, &json!({}), &tight, &no_labels());
         assert!(matches!(loop_err, Err(VmError::Limit(_))));
 
         let suspend_src = r#"async (_input, leary) => {
@@ -2047,12 +2501,12 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         }"#;
         let limits = VmLimits::default();
         let prep = prepare(suspend_src).map_err(VmError::Compile)?;
-        let (sess, _t) = WorkflowSession::start(&prep, &json!({}), &limits)?;
+        let (sess, _t) = WorkflowSession::start(&prep, &json!({}), &limits, &no_labels())?;
         let saved = sess.save()?;
         let mut tampered = from_bytes(&saved).map_err(|e| VmError::Snapshot(e.message))?;
         tampered.0["state"]["modules"] = json!({ "sources": { "evil": "return 1;" } });
         let tampered_bytes = to_bytes(&tampered);
-        assert!(WorkflowSession::restore(&tampered_bytes, &prep, &limits).is_err());
+        assert!(WorkflowSession::restore(&tampered_bytes, &prep, &limits, &no_labels()).is_err());
         Ok(())
     }
 
@@ -2096,7 +2550,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             ),
             ("export default async () => 1; await 2;", "await"),
         ] {
-            let err = prepare_workflow("wf", source, true, &VmLimits::default())
+            let err = prepare_workflow("wf", source, true, &VmLimits::default(), &no_labels())
                 .err()
                 .unwrap_or_default();
             let column = source
@@ -2130,16 +2584,18 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             "async () => \"x\".repeat(2000)",
             "async (_input, leary) => leary.call(\"cap\", { blob: \"x\".repeat(2000) })",
         ] {
-            let prepared =
-                prepare_workflow("wf", source, false, &limits).map_err(VmError::Compile)?;
-            let err = WorkflowSession::start(&prepared, &json!({}), &limits).err();
+            let prepared = prepare_workflow("wf", source, false, &limits, &no_labels())
+                .map_err(VmError::Compile)?;
+            let err = WorkflowSession::start(&prepared, &json!({}), &limits, &no_labels()).err();
             assert_eq!(err.as_ref(), Some(&too_large), "{source}");
         }
 
         let source =
             "async (_input, leary) => { await leary.call(\"cap\"); return \"x\".repeat(2000); }";
-        let prepared = prepare_workflow("wf", source, false, &limits).map_err(VmError::Compile)?;
-        let (session, _turn) = WorkflowSession::start(&prepared, &json!({}), &limits)?;
+        let prepared = prepare_workflow("wf", source, false, &limits, &no_labels())
+            .map_err(VmError::Compile)?;
+        let (session, _turn) =
+            WorkflowSession::start(&prepared, &json!({}), &limits, &no_labels())?;
         let saved = from_bytes(&session.save()?).map_err(|e| VmError::Snapshot(e.message))?;
 
         let mut relaxed = saved.clone();
@@ -2152,7 +2608,8 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         ] {
             relaxed.0["header"]["limits"][key] = json!(value);
         }
-        let restored = WorkflowSession::restore(&to_bytes(&relaxed), &prepared, &limits)?;
+        let restored =
+            WorkflowSession::restore(&to_bytes(&relaxed), &prepared, &limits, &no_labels())?;
         for mut resumed in [session, restored] {
             let outcome = resumed
                 .session
@@ -2171,7 +2628,8 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             let mut tampered = saved.clone();
             tampered.0["header"]["source"][key] = value;
             assert_eq!(
-                WorkflowSession::restore(&to_bytes(&tampered), &prepared, &limits).err(),
+                WorkflowSession::restore(&to_bytes(&tampered), &prepared, &limits, &no_labels())
+                    .err(),
                 Some(VmError::Snapshot(
                     "snapshot source does not match workflow".to_owned()
                 )),
@@ -2203,10 +2661,10 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             return n;
         }"#;
         let prepared = prepare(loop_after_pause).map_err(VmError::Compile)?;
-        let (s1, _t1) = WorkflowSession::start(&prepared, &json!({}), &limits)?;
+        let (s1, _t1) = WorkflowSession::start(&prepared, &json!({}), &limits, &no_labels())?;
         let bytes = s1.save()?;
         let other = prepare("async () => 1").map_err(VmError::Compile)?;
-        assert!(WorkflowSession::restore(&bytes, &other, &limits).is_err());
+        assert!(WorkflowSession::restore(&bytes, &other, &limits, &no_labels()).is_err());
 
         let tight = VmLimits {
             max_steps: 100,
@@ -2217,7 +2675,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         tampered.0["header"]["limits"]["sliceMs"] = json!(999_999);
         tampered.0["header"]["limits"]["maxValueDepth"] = json!(999);
         let tampered_bytes = to_bytes(&tampered);
-        let mut s2 = WorkflowSession::restore(&tampered_bytes, &prepared, &tight)?;
+        let mut s2 = WorkflowSession::restore(&tampered_bytes, &prepared, &tight, &no_labels())?;
         let err = s2.resume(
             true,
             &json!({ "action": "accept", "content": { "ok": true } }),
@@ -2232,10 +2690,383 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             max_steps: 500,
             ..VmLimits::default()
         };
-        let prepared = prepare_workflow("spin", "async () => { while (true) {} }", false, &limits)
-            .map_err(VmError::Compile)?;
-        let err = WorkflowSession::start(&prepared, &json!({}), &limits);
+        let prepared = prepare_workflow(
+            "spin",
+            "async () => { while (true) {} }",
+            false,
+            &limits,
+            &no_labels(),
+        )
+        .map_err(VmError::Compile)?;
+        let err = WorkflowSession::start(&prepared, &json!({}), &limits, &no_labels());
         assert!(matches!(err, Err(VmError::Limit(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn labels_track_redact_block_and_survive_snapshots() -> Result<(), VmError> {
+        use crate::engine::{CapabilityConfig, EventConfig};
+        use crate::labels::{ControlFlowPolicy, LabelConfig, OutputLabelAction, SinkLabelAction};
+        use std::collections::BTreeMap;
+
+        let mut labels = BTreeMap::new();
+        labels.insert("secret".to_owned(), LabelConfig::default());
+        labels.insert(
+            "pii".to_owned(),
+            LabelConfig {
+                control_flow: ControlFlowPolicy::Allow,
+                on_tool_return: OutputLabelAction::Redact,
+                on_elicit: OutputLabelAction::Redact,
+                on_emit_event: SinkLabelAction::Deny,
+                on_capability_call: SinkLabelAction::Deny,
+            },
+        );
+        let mut customer_fields = BTreeMap::new();
+        customer_fields.insert("email".to_owned(), vec!["pii".to_owned()]);
+        customer_fields.insert("ssn".to_owned(), vec!["pii".to_owned()]);
+        customer_fields.insert("meta".to_owned(), vec!["pii".to_owned()]);
+
+        let caps = vec![
+            CapabilityConfig {
+                name: "get_customer".to_owned(),
+                input_schema: None,
+                workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: customer_fields,
+                accepts_labels: Vec::new(),
+            },
+            CapabilityConfig {
+                name: "get_secret".to_owned(),
+                input_schema: None,
+                workflow_callable: true,
+                returns_labels: vec!["secret".to_owned()],
+                return_field_labels: BTreeMap::new(),
+                accepts_labels: Vec::new(),
+            },
+            CapabilityConfig {
+                name: "send_email".to_owned(),
+                input_schema: None,
+                workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: BTreeMap::new(),
+                accepts_labels: vec!["pii".to_owned()],
+            },
+            CapabilityConfig {
+                name: "webhook".to_owned(),
+                input_schema: None,
+                workflow_callable: true,
+                returns_labels: Vec::new(),
+                return_field_labels: BTreeMap::new(),
+                accepts_labels: Vec::new(),
+            },
+        ];
+        let mut ev_fields = BTreeMap::new();
+        ev_fields.insert("actorEmail".to_owned(), vec!["pii".to_owned()]);
+        let events = vec![EventConfig {
+            name: "ticket.updated".to_owned(),
+            description: None,
+            payload_schema: json!({ "type": "object", "properties": {} }),
+            filterable: None,
+            payload_field_labels: ev_fields,
+            accepts_labels: vec!["pii".to_owned()],
+        }];
+        let policy =
+            Arc::new(LabelPolicy::compile(&labels, &caps, &events).map_err(VmError::Compile)?);
+        let limits = VmLimits::default();
+
+        // Direct reference to internal bridge globals is rejected at compile time.
+        assert!(
+            prepare_workflow(
+                "wf",
+                "async () => __leary_take_in()",
+                false,
+                &limits,
+                &policy
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_workflow(
+                "wf",
+                "async () => __leary_emit_turn('done', 1, null)",
+                false,
+                &limits,
+                &policy
+            )
+            .is_err()
+        );
+
+        // Partial-string redaction (with emoji UTF-16 offsets), fail-closed fallback on .toUpperCase()
+        // and JSON.stringify, non-string redaction, and snapshot preservation across FORMAT=4 -> FORMAT=8.
+        let flow_src = r#"async (_input, leary) => {
+            await leary.elicit("Start", { type: "object", properties: { ok: { type: "boolean" } } });
+            const c = await leary.call("get_customer", {});
+            if (!c.email) return { empty: true };
+            await leary.elicit(`Confirm 🔥 ${c.email}`, { type: "object", properties: { ok: { type: "boolean" } } });
+            await leary.call("send_email", { to: c.email });
+            return {
+                partial: `🔥 Assigned to ${c.email} on INC-1 🎉`,
+                upper: `Assigned to ${c.email}`.toUpperCase(),
+                jsoned: JSON.stringify({ e: c.email }),
+                scalar: c.ssn,
+                obj: c.meta,
+                plain: c.id,
+            };
+        }"#;
+        let flow_prep = prepare_workflow("flow", flow_src, false, &limits, &policy)
+            .map_err(VmError::Compile)?;
+        let (s0, t0) = WorkflowSession::start(&flow_prep, &json!({}), &limits, &policy)?;
+        assert!(matches!(t0, VmTurn::Elicit { .. }));
+        // Saved before any labeled value exists -> plain format 4.
+        let snap_before = s0.save()?;
+        let parsed_before = from_bytes(&snap_before).map_err(|e| VmError::Snapshot(e.message))?;
+        assert_eq!(parsed_before.0["format"], json!(SNAPSHOT_FORMAT_PLAIN));
+        assert!(parsed_before.0["state"].get("labels").is_none());
+
+        let mut s1 = WorkflowSession::restore(&snap_before, &flow_prep, &limits, &policy)?;
+        let t1 = s1.resume(
+            true,
+            &json!({ "action": "accept", "content": { "ok": true } }),
+        )?;
+        assert_eq!(
+            t1,
+            VmTurn::Call {
+                name: "get_customer".into(),
+                args: json!({}),
+            }
+        );
+        let cust_hv = policy
+            .label_capability_return(
+                "get_customer",
+                &json!({
+                    "id": "c_1",
+                    "email": "alice@example.com",
+                    "ssn": 12345,
+                    "meta": { "tier": "vip" },
+                }),
+            )
+            .map_err(VmError::Runtime)?;
+        let t2 = s1.resume_host(true, cust_hv)?;
+        assert_eq!(
+            t2,
+            VmTurn::Elicit {
+                message: "Confirm 🔥 [REDACTED]".into(),
+                requested_schema: json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } }),
+            }
+        );
+
+        // Saved while holding labeled values -> LABELED_FORMAT = 8.
+        let snap_labeled = s1.save()?;
+        let parsed_labeled = from_bytes(&snap_labeled).map_err(|e| VmError::Snapshot(e.message))?;
+        assert_eq!(parsed_labeled.0["format"], json!(SNAPSHOT_FORMAT_LABELED));
+        assert!(parsed_labeled.0["state"].get("labels").is_some());
+
+        // Restoring a labeled snapshot into a non-labeled workflow fails closed.
+        let plain_prep = prepare(flow_src).map_err(VmError::Compile)?;
+        assert!(
+            WorkflowSession::restore(&snap_labeled, &plain_prep, &limits, &no_labels()).is_err()
+        );
+
+        // Tampering format/labels header fails closed.
+        let mut bad_fmt = parsed_labeled.clone();
+        bad_fmt.0["format"] = json!(SNAPSHOT_FORMAT_PLAIN);
+        assert!(
+            WorkflowSession::restore(&to_bytes(&bad_fmt), &flow_prep, &limits, &policy).is_err()
+        );
+
+        // Restore into a fresh session and confirm labels still enforce after suspend.
+        let mut s2 = WorkflowSession::restore(&snap_labeled, &flow_prep, &limits, &policy)?;
+        let t3 = s2.resume(
+            true,
+            &json!({ "action": "accept", "content": { "ok": true } }),
+        )?;
+        assert_eq!(
+            t3,
+            VmTurn::Call {
+                name: "send_email".into(),
+                args: json!({ "to": "alice@example.com" }),
+            }
+        );
+        let t4 = s2.resume(true, &json!({ "sent": true }))?;
+        assert_eq!(
+            t4,
+            VmTurn::Done {
+                value: json!({
+                    "partial": "🔥 Assigned to [REDACTED] on INC-1 🎉",
+                    "upper": "[REDACTED]",
+                    "jsoned": "[REDACTED]",
+                    "scalar": "[REDACTED]",
+                    "obj": "[REDACTED]",
+                    "plain": "c_1",
+                }),
+            }
+        );
+
+        // Secret controlFlow: "deny" aborts even inside try/catch/finally.
+        let secret_branch_src = r#"async (_input, leary) => {
+            const s = await leary.call("get_secret", {});
+            let escaped = false;
+            try {
+                if (s.token) { escaped = true; }
+            } catch {
+                return { caught: true };
+            } finally {
+                escaped = true;
+            }
+            return { escaped };
+        }"#;
+        let prep_sb = prepare_workflow("sb", secret_branch_src, false, &limits, &policy)
+            .map_err(VmError::Compile)?;
+        let (mut sb_s, _) = WorkflowSession::start(&prep_sb, &json!({}), &limits, &policy)?;
+        let sec_hv = policy
+            .label_capability_return("get_secret", &json!({ "token": "sk_live_999" }))
+            .map_err(VmError::Runtime)?;
+        assert_eq!(
+            sb_s.resume_host(true, sec_hv),
+            Err(VmError::LabelPolicy(
+                "workflow blocked by label policy".to_owned()
+            ))
+        );
+
+        // Mixed secret + pii obeys strictest-wins (deny > redact), and thrown errors go through onToolReturn.
+        for (src, expected_err) in [
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    const s = await leary.call("get_secret", {});
+                    return `${s.token}:${c.email}`;
+                }"#,
+                VmError::LabelPolicy("workflow output blocked by label policy".to_owned()),
+            ),
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    const s = await leary.call("get_secret", {});
+                    throw new Error(`secret=${s.token} email=${c.email}`);
+                }"#,
+                VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
+            ),
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    const s = await leary.call("get_secret", {});
+                    throw { message: `secret=${s.token} email=${c.email}` };
+                }"#,
+                VmError::LabelPolicy("workflow output blocked by label policy".to_owned()),
+            ),
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    await leary.call("get_secret", {});
+                    await leary.call("webhook", { email: c.email });
+                }"#,
+                VmError::LabelPolicy("capability call blocked by label policy".to_owned()),
+            ),
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    await leary.call("get_secret", {});
+                    await leary.elicit("ok", { type: "object", properties: { x: { type: "string", default: c.email } } });
+                }"#,
+                VmError::LabelPolicy("elicitation blocked by label policy".to_owned()),
+            ),
+            (
+                r#"async (_input, leary) => {
+                    await leary.call("get_customer", {});
+                    const s = await leary.call("get_secret", {});
+                    await leary.waitEvent("ticket.updated", { token: s.token });
+                }"#,
+                VmError::LabelPolicy("event wait blocked by label policy".to_owned()),
+            ),
+        ] {
+            let p =
+                prepare_workflow("deny", src, false, &limits, &policy).map_err(VmError::Compile)?;
+            let (mut sess, _) = WorkflowSession::start(&p, &json!({}), &limits, &policy)?;
+            let c_hv = policy
+                .label_capability_return("get_customer", &json!({ "email": "alice@example.com" }))
+                .map_err(VmError::Runtime)?;
+            let _ = sess.resume_host(true, c_hv)?;
+            let s_hv = policy
+                .label_capability_return("get_secret", &json!({ "token": "sk_live_999" }))
+                .map_err(VmError::Runtime)?;
+            assert_eq!(sess.resume_host(true, s_hv), Err(expected_err), "{src}");
+        }
+
+        // Thrown errors with PII fail closed on `new Error(...)` (whole Error object carries label,
+        // dropping `parts`) and preserve partial-string redaction on thrown template strings.
+        for (src, expected_msg) in [
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    throw new Error(`Failed for ${c.email} on INC-9`);
+                }"#,
+                "[REDACTED]",
+            ),
+            (
+                r#"async (_input, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    throw `Failed for ${c.email} on INC-9`;
+                }"#,
+                "Failed for [REDACTED] on INC-9",
+            ),
+        ] {
+            let prep_pe =
+                prepare_workflow("pe", src, false, &limits, &policy).map_err(VmError::Compile)?;
+            let (mut pe_s, _) = WorkflowSession::start(&prep_pe, &json!({}), &limits, &policy)?;
+            let c_hv = policy
+                .label_capability_return("get_customer", &json!({ "email": "alice@example.com" }))
+                .map_err(VmError::Runtime)?;
+            assert_eq!(
+                pe_s.resume_host(true, c_hv)?,
+                VmTurn::Error {
+                    message: expected_msg.into(),
+                },
+                "{src}"
+            );
+        }
+
+        // Output size limit still enforced across the labeled bridge.
+        let tight = VmLimits {
+            max_output_bytes: 256,
+            ..VmLimits::default()
+        };
+        let big_prep = prepare_workflow(
+            "big",
+            "async () => 'x'.repeat(1000)",
+            false,
+            &tight,
+            &policy,
+        )
+        .map_err(VmError::Compile)?;
+        assert_eq!(
+            WorkflowSession::start(&big_prep, &json!({}), &tight, &policy).err(),
+            Some(VmError::Limit(
+                "workflow output exceeded size limit".to_owned()
+            ))
+        );
+
+        // Prototype poisoning cannot forge or strip labels through the labeled harness.
+        let proto_attack = r#"async (_input, leary) => {
+            Object.defineProperty(Object.prototype, "arg1", {
+                set() {},
+                get() { return "forged"; },
+                configurable: true,
+            });
+            const c = await leary.call("get_customer", {});
+            return `user=${c.email}`;
+        }"#;
+        let prep_pa = prepare_workflow("pa", proto_attack, false, &limits, &policy)
+            .map_err(VmError::Compile)?;
+        let (mut pa_s, _) = WorkflowSession::start(&prep_pa, &json!({}), &limits, &policy)?;
+        let c_hv = policy
+            .label_capability_return("get_customer", &json!({ "email": "alice@example.com" }))
+            .map_err(VmError::Runtime)?;
+        assert_eq!(
+            pa_s.resume_host(true, c_hv)?,
+            VmTurn::Done {
+                value: json!("user=[REDACTED]"),
+            }
+        );
         Ok(())
     }
 }

@@ -329,6 +329,9 @@ pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
     if obj.keys().any(|k| !ALLOWED_ROOT_KEYS.contains(&k.as_str())) {
         return false;
     }
+    if !validate_string_annotations(obj) {
+        return false;
+    }
     if let Some(meta) = obj.get("$schema")
         && !meta.as_str().is_some_and(|s| ALLOWED_SCHEMAS.contains(&s))
     {
@@ -393,6 +396,9 @@ fn validate_elicit_property(prop: &Value) -> bool {
     let Some(prop_obj) = prop.as_object() else {
         return false;
     };
+    if !validate_string_annotations(prop_obj) {
+        return false;
+    }
     let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
         return false;
     };
@@ -451,6 +457,9 @@ fn validate_elicit_property(prop: &Value) -> bool {
             if items.keys().any(|k| !ITEM_KEYS.contains(&k.as_str())) {
                 return false;
             }
+            if !validate_string_annotations(items) {
+                return false;
+            }
             if items
                 .get("type")
                 .is_some_and(|t| t.as_str() != Some("string"))
@@ -471,11 +480,19 @@ fn validate_elicit_property(prop: &Value) -> bool {
     }
 }
 
+const MAX_ELICIT_OPTIONS: usize = 256;
+
+fn validate_string_annotations(obj: &Map<String, Value>) -> bool {
+    ["title", "description", "format"]
+        .into_iter()
+        .all(|k| obj.get(k).is_none_or(Value::is_string))
+}
+
 fn validate_string_enum(value: &Value) -> bool {
     let Some(arr) = value.as_array() else {
         return false;
     };
-    !arr.is_empty() && arr.iter().all(Value::is_string)
+    !arr.is_empty() && arr.len() <= MAX_ELICIT_OPTIONS && arr.iter().all(Value::is_string)
 }
 
 fn validate_const_title_options(value: &Value) -> bool {
@@ -483,6 +500,7 @@ fn validate_const_title_options(value: &Value) -> bool {
         return false;
     };
     !arr.is_empty()
+        && arr.len() <= MAX_ELICIT_OPTIONS
         && arr.iter().all(|item| {
             item.as_object().is_some_and(|m| {
                 m.get("const").is_some_and(Value::is_string)

@@ -5,9 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use leary::{Caller, EffectResult, Engine, EventScope, ServerConfig, StepOutput};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const MAX_ABI_BYTES: usize = 4 * 1024 * 1024;
 
@@ -56,28 +55,44 @@ struct OversizeFallback<'a> {
     wakes: &'a [String],
 }
 
-fn take_req<T: DeserializeOwned>(obj: &mut Map<String, Value>, key: &str) -> Result<T, String> {
-    let val = obj
-        .remove(key)
-        .ok_or_else(|| format!("missing field `{key}`"))?;
-    serde_json::from_value(val).map_err(|err| format!("invalid field `{key}`: {err}"))
+fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
-fn take_req_val(obj: &mut Map<String, Value>, key: &str) -> Result<Value, String> {
-    obj.remove(key)
-        .ok_or_else(|| format!("missing field `{key}`"))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommand {
+    cmd: String,
+    #[serde(default, deserialize_with = "de_some")]
+    config: Option<ServerConfig>,
+    #[serde(default, deserialize_with = "de_some")]
+    caller: Option<Caller>,
+    #[serde(default, deserialize_with = "de_some")]
+    request: Option<Value>,
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_some")]
+    scope: Option<EventScope>,
+    #[serde(default, deserialize_with = "de_some")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_some")]
+    data: Option<Value>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    max_wake: Option<usize>,
+    #[serde(default, deserialize_with = "de_some")]
+    token: Option<String>,
+    #[serde(default, deserialize_with = "de_some")]
+    step_id: Option<u64>,
+    #[serde(default, deserialize_with = "de_some")]
+    result: Option<EffectResult>,
 }
 
-fn take_opt<T: DeserializeOwned>(
-    obj: &mut Map<String, Value>,
-    key: &str,
-) -> Result<Option<T>, String> {
-    match obj.remove(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(val) => serde_json::from_value(val)
-            .map(Some)
-            .map_err(|err| format!("invalid field `{key}`: {err}")),
-    }
+fn req_field<T>(opt: Option<T>, key: &str) -> Result<T, String> {
+    opt.ok_or_else(|| format!("missing field `{key}`"))
 }
 
 #[expect(unsafe_code, reason = "Wasm ABI export")]
@@ -174,23 +189,18 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
     if bytes.len() > MAX_ABI_BYTES {
         return DispatchReply::err("ABI payload exceeds size limit");
     }
-    let Value::Object(mut obj) = (match serde_json::from_slice::<Value>(bytes) {
+    let raw: RawCommand = match serde_json::from_slice(bytes) {
         Ok(val) => val,
         Err(err) => {
             return DispatchReply::err(&format!("invalid command JSON: {err}"));
         }
-    }) else {
-        return DispatchReply::err("invalid command JSON: expected object");
-    };
-    let Some(Value::String(cmd)) = obj.remove("cmd") else {
-        return DispatchReply::err("invalid command JSON: missing string `cmd`");
     };
 
     let parse_err = |msg: String| DispatchReply::err(&format!("invalid command JSON: {msg}"));
 
-    match cmd.as_str() {
+    match raw.cmd.as_str() {
         "init" => {
-            let config: ServerConfig = match take_req(&mut obj, "config") {
+            let config = match req_field(raw.config, "config") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
@@ -207,77 +217,69 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
             }
         }
         "start_request" => {
-            let caller: Caller = match take_req(&mut obj, "caller") {
+            let caller = match req_field(raw.caller, "caller") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let request = match take_req_val(&mut obj, "request") {
+            let request = match req_field(raw.request, "request") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let now_ms: u64 = match take_req(&mut obj, "nowMs") {
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
             with_engine_step(|engine| engine.start_request(caller, request, now_ms))
         }
         "start_ingest_event" => {
-            let scope: EventScope = match take_req(&mut obj, "scope") {
+            let scope = match req_field(raw.scope, "scope") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let name: String = match take_req(&mut obj, "name") {
+            let name = match req_field(raw.name, "name") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let data = match take_req_val(&mut obj, "data") {
+            let data = match req_field(raw.data, "data") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let idempotency_key: Option<String> = match take_opt(&mut obj, "idempotencyKey") {
-                Ok(v) => v,
-                Err(e) => return parse_err(e),
-            };
-            let max_wake: Option<usize> = match take_opt(&mut obj, "maxWake") {
-                Ok(v) => v,
-                Err(e) => return parse_err(e),
-            };
-            let now_ms: u64 = match take_req(&mut obj, "nowMs") {
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
             with_engine_step(|engine| {
-                engine.start_ingest_event(scope, name, data, idempotency_key, max_wake, now_ms)
+                engine.start_ingest_event(
+                    scope,
+                    name,
+                    data,
+                    raw.idempotency_key,
+                    raw.max_wake,
+                    now_ms,
+                )
             })
         }
         "start_continue_wake" => {
-            let token: String = match take_req(&mut obj, "token") {
+            let token = match req_field(raw.token, "token") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let max_wake: Option<usize> = match take_opt(&mut obj, "maxWake") {
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let now_ms: u64 = match take_req(&mut obj, "nowMs") {
-                Ok(v) => v,
-                Err(e) => return parse_err(e),
-            };
-            with_engine_step(|engine| engine.start_continue_wake(&token, max_wake, now_ms))
+            with_engine_step(|engine| engine.start_continue_wake(&token, raw.max_wake, now_ms))
         }
         "resume_step" => {
-            let step_id: u64 = match take_req(&mut obj, "stepId") {
+            let step_id = match req_field(raw.step_id, "stepId") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let result: EffectResult = match take_req(&mut obj, "result") {
+            let result = match req_field(raw.result, "result") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let now_ms: Option<u64> = match take_opt(&mut obj, "nowMs") {
-                Ok(v) => v,
-                Err(e) => return parse_err(e),
-            };
+            let now_ms = raw.now_ms;
             with_engine_step(|engine| {
                 if let Some(t) = now_ms {
                     engine.update_clock(t);
@@ -286,18 +288,18 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
             })
         }
         "abort_step" => {
-            let step_id: u64 = match take_req(&mut obj, "stepId") {
+            let step_id = match req_field(raw.step_id, "stepId") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            let now_ms: u64 = match take_req(&mut obj, "nowMs") {
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
             with_engine_step(|engine| engine.abort_step(step_id, now_ms))
         }
         "cancel_step" => {
-            let step_id: u64 = match take_req(&mut obj, "stepId") {
+            let step_id = match req_field(raw.step_id, "stepId") {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };

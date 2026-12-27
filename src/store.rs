@@ -90,46 +90,52 @@ pub enum WaitCondition {
     },
 }
 
+fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 impl<'de> Deserialize<'de> for WaitCondition {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let Value::Object(mut obj) = Value::deserialize(deserializer)? else {
-            return Err(serde::de::Error::custom("expected WaitCondition object"));
-        };
-        let Some(Value::String(kind)) = obj.remove("kind") else {
-            return Err(serde::de::Error::missing_field("kind"));
-        };
-        let req_str = |m: &mut serde_json::Map<String, Value>, k: &'static str| match m.remove(k) {
-            Some(Value::String(s)) => Ok(s),
-            Some(_) => Err(serde::de::Error::custom(format!("expected string `{k}`"))),
-            None => Err(serde::de::Error::missing_field(k)),
-        };
-        match kind.as_str() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawWaitCondition {
+            kind: String,
+            #[serde(default, deserialize_with = "de_some")]
+            key: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            message: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            requested_schema: Option<Value>,
+            #[serde(default, deserialize_with = "de_some")]
+            event_name: Option<String>,
+            #[serde(default)]
+            filter: Option<Value>,
+            #[serde(default)]
+            after_cursor: Option<String>,
+        }
+
+        let raw = RawWaitCondition::deserialize(deserializer)?;
+        match raw.kind.as_str() {
             "input_required" => Ok(Self::InputRequired {
-                key: req_str(&mut obj, "key")?,
-                message: req_str(&mut obj, "message")?,
-                requested_schema: obj
-                    .remove("requestedSchema")
+                key: raw
+                    .key
+                    .ok_or_else(|| serde::de::Error::missing_field("key"))?,
+                message: raw
+                    .message
+                    .ok_or_else(|| serde::de::Error::missing_field("message"))?,
+                requested_schema: raw
+                    .requested_schema
                     .ok_or_else(|| serde::de::Error::missing_field("requestedSchema"))?,
             }),
-            "event" => {
-                let event_name = req_str(&mut obj, "eventName")?;
-                let filter = match obj.remove("filter") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v),
-                };
-                let after_cursor = match obj.remove("afterCursor") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s),
-                    Some(_) => {
-                        return Err(serde::de::Error::custom("expected string `afterCursor`"));
-                    }
-                };
-                Ok(Self::Event {
-                    event_name,
-                    filter,
-                    after_cursor,
-                })
-            }
+            "event" => Ok(Self::Event {
+                event_name: raw
+                    .event_name
+                    .ok_or_else(|| serde::de::Error::missing_field("eventName"))?,
+                filter: raw.filter,
+                after_cursor: raw.after_cursor,
+            }),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &["input_required", "event"],

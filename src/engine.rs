@@ -50,33 +50,38 @@ pub enum ToolKind {
     },
 }
 
+fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 impl<'de> Deserialize<'de> for ToolKind {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let Value::Object(mut obj) = Value::deserialize(deserializer)? else {
-            return Err(serde::de::Error::custom("expected ToolKind object"));
-        };
-        let Some(Value::String(kind)) = obj.remove("kind") else {
-            return Err(serde::de::Error::missing_field("kind"));
-        };
-        match kind.as_str() {
-            "direct" => match obj.remove("capability") {
-                Some(Value::String(capability)) => Ok(Self::Direct { capability }),
-                Some(_) => Err(serde::de::Error::custom("expected string `capability`")),
-                None => Err(serde::de::Error::missing_field("capability")),
-            },
-            "workflow" => {
-                let source = match obj.remove("source") {
-                    Some(Value::String(s)) => s,
-                    Some(_) => return Err(serde::de::Error::custom("expected string `source`")),
-                    None => return Err(serde::de::Error::missing_field("source")),
-                };
-                let typescript = match obj.remove("typescript") {
-                    None => false,
-                    Some(Value::Bool(b)) => b,
-                    Some(_) => return Err(serde::de::Error::custom("expected bool `typescript`")),
-                };
-                Ok(Self::Workflow { source, typescript })
-            }
+        #[derive(Deserialize)]
+        struct RawToolKind {
+            kind: String,
+            #[serde(default, deserialize_with = "de_some")]
+            capability: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            source: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            typescript: Option<bool>,
+        }
+
+        let raw = RawToolKind::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "direct" => Ok(Self::Direct {
+                capability: raw
+                    .capability
+                    .ok_or_else(|| serde::de::Error::missing_field("capability"))?,
+            }),
+            "workflow" => Ok(Self::Workflow {
+                source: raw
+                    .source
+                    .ok_or_else(|| serde::de::Error::missing_field("source"))?,
+                typescript: raw.typescript.unwrap_or(false),
+            }),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &["direct", "workflow"],
@@ -327,75 +332,82 @@ pub enum EffectResult {
 
 impl<'de> Deserialize<'de> for EffectResult {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let Value::Object(mut obj) = Value::deserialize(deserializer)? else {
-            return Err(serde::de::Error::custom("expected EffectResult object"));
-        };
-        let Some(Value::String(kind)) = obj.remove("kind") else {
-            return Err(serde::de::Error::missing_field("kind"));
-        };
-        let take_bool = |m: &mut serde_json::Map<String, Value>, k: &'static str| match m.remove(k)
-        {
-            Some(Value::Bool(b)) => Ok(b),
-            Some(_) => Err(serde::de::Error::custom(format!("expected bool `{k}`"))),
-            None => Err(serde::de::Error::missing_field(k)),
-        };
-        let take_opt_bool =
-            |m: &mut serde_json::Map<String, Value>, k: &'static str| match m.remove(k) {
-                None => Ok(false),
-                Some(Value::Bool(b)) => Ok(b),
-                Some(_) => Err(serde::de::Error::custom(format!("expected bool `{k}`"))),
-            };
-        match kind.as_str() {
-            "task" => {
-                let task = match obj.remove("task") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v).map_err(serde::de::Error::custom)?),
-                };
-                Ok(Self::Task { task })
-            }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawEffectResult {
+            kind: String,
+            #[serde(default)]
+            task: Option<Box<TaskRecord>>,
+            #[serde(default, deserialize_with = "de_some")]
+            ok: Option<bool>,
+            #[serde(default, deserialize_with = "de_some")]
+            tasks: Option<Vec<TaskRecord>>,
+            #[serde(default, deserialize_with = "de_some")]
+            has_more: Option<bool>,
+            #[serde(default, deserialize_with = "de_some")]
+            record: Option<EventRecord>,
+            #[serde(default, deserialize_with = "de_some")]
+            cursor: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            duplicate: Option<bool>,
+            #[serde(default)]
+            event: Option<StoredEvent>,
+            #[serde(default, deserialize_with = "de_some")]
+            events: Option<Vec<EventRecord>>,
+            #[serde(default, deserialize_with = "de_some")]
+            event_cursors: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "de_some")]
+            truncated: Option<bool>,
+            #[serde(default, deserialize_with = "de_some")]
+            invalid_cursor: Option<bool>,
+            #[serde(default, deserialize_with = "de_some")]
+            value: Option<Value>,
+        }
+
+        let raw = RawEffectResult::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "task" => Ok(Self::Task { task: raw.task }),
             "cas" => Ok(Self::Cas {
-                ok: take_bool(&mut obj, "ok")?,
+                ok: raw
+                    .ok
+                    .ok_or_else(|| serde::de::Error::missing_field("ok"))?,
             }),
-            "tasks" => Ok(Self::Tasks(
-                serde_json::from_value(Value::Object(obj)).map_err(serde::de::Error::custom)?,
-            )),
-            "event_appended" => Ok(Self::EventAppended(
-                serde_json::from_value(Value::Object(obj)).map_err(serde::de::Error::custom)?,
-            )),
-            "event" => {
-                let event = match obj.remove("event") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v).map_err(serde::de::Error::custom)?),
-                };
-                Ok(Self::Event { event })
-            }
-            "events_polled" => {
-                let events = match obj.remove("events") {
-                    Some(v) => serde_json::from_value(v).map_err(serde::de::Error::custom)?,
-                    None => return Err(serde::de::Error::missing_field("events")),
-                };
-                let event_cursors = match obj.remove("eventCursors") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(v) => serde_json::from_value(v).map_err(serde::de::Error::custom)?,
-                };
-                let cursor = match obj.remove("cursor") {
-                    Some(Value::String(s)) => s,
-                    Some(_) => return Err(serde::de::Error::custom("expected string `cursor`")),
-                    None => return Err(serde::de::Error::missing_field("cursor")),
-                };
-                Ok(Self::EventsPolled {
-                    events,
-                    event_cursors,
-                    cursor,
-                    truncated: take_opt_bool(&mut obj, "truncated")?,
-                    has_more: take_opt_bool(&mut obj, "hasMore")?,
-                    invalid_cursor: take_opt_bool(&mut obj, "invalidCursor")?,
-                })
-            }
+            "tasks" => Ok(Self::Tasks(WaiterPage {
+                tasks: raw
+                    .tasks
+                    .ok_or_else(|| serde::de::Error::missing_field("tasks"))?,
+                has_more: raw.has_more.unwrap_or(false),
+            })),
+            "event_appended" => Ok(Self::EventAppended(EventAppended {
+                record: raw
+                    .record
+                    .ok_or_else(|| serde::de::Error::missing_field("record"))?,
+                cursor: raw
+                    .cursor
+                    .ok_or_else(|| serde::de::Error::missing_field("cursor"))?,
+                duplicate: raw
+                    .duplicate
+                    .ok_or_else(|| serde::de::Error::missing_field("duplicate"))?,
+            })),
+            "event" => Ok(Self::Event { event: raw.event }),
+            "events_polled" => Ok(Self::EventsPolled {
+                events: raw
+                    .events
+                    .ok_or_else(|| serde::de::Error::missing_field("events"))?,
+                event_cursors: raw.event_cursors.unwrap_or_default(),
+                cursor: raw
+                    .cursor
+                    .ok_or_else(|| serde::de::Error::missing_field("cursor"))?,
+                truncated: raw.truncated.unwrap_or(false),
+                has_more: raw.has_more.unwrap_or(false),
+                invalid_cursor: raw.invalid_cursor.unwrap_or(false),
+            }),
             "capability" => Ok(Self::Capability {
-                ok: take_bool(&mut obj, "ok")?,
-                value: obj
-                    .remove("value")
+                ok: raw
+                    .ok
+                    .ok_or_else(|| serde::de::Error::missing_field("ok"))?,
+                value: raw
+                    .value
                     .ok_or_else(|| serde::de::Error::missing_field("value"))?,
             }),
             other => Err(serde::de::Error::unknown_variant(

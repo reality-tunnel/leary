@@ -3259,5 +3259,32 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
     );
     assert_eq!(roomy_polled["result"]["cursor"], "3");
     assert_eq!(roomy_polled["result"]["truncated"], false);
+
+    // Custom serde deserializers reject duplicate JSON keys and explicit `eventCursors: null`.
+    assert!(
+        serde_json::from_str::<ToolKind>(r#"{"kind":"direct","capability":"a","capability":"b"}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EffectResult>(r#"{"kind":"cas","ok":true,"ok":false}"#).is_err()
+    );
+    assert!(
+        serde_json::from_str::<EffectResult>(
+            r#"{"kind":"events_polled","events":[],"eventCursors":null,"cursor":"0"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<EffectResult>(
+            r#"{"kind":"events_polled","events":[],"cursor":"0"}"#
+        )
+        .is_ok()
+    );
+    assert!(
+        serde_json::from_str::<leary::WaitCondition>(
+            r#"{"kind":"event","eventName":"a","eventName":"b"}"#
+        )
+        .is_err()
+    );
     Ok(())
 }

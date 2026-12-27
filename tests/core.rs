@@ -3437,6 +3437,10 @@ fn sep3415_delivery_modes_error_codes_and_push_stream() -> Result<(), Box<dyn st
     bad_hb.default_stream_heartbeat_ms = 500;
     assert!(Engine::new(bad_hb).is_err());
 
+    let mut bad_max_hb = base_cfg();
+    bad_max_hb.max_stream_heartbeat_ms = 86_400_001;
+    assert!(Engine::new(bad_max_hb).is_err());
+
     let mut engine = Engine::new(base_cfg())?;
     let store = InMemoryStore::new();
     let t0 = 1_700_000_000_000u64;
@@ -3884,6 +3888,85 @@ fn sep3415_delivery_modes_error_codes_and_push_stream() -> Result<(), Box<dyn st
     assert_eq!(custom_res["frames"][0]["params"]["cursor"], "cur_start");
     assert_eq!(custom_res["frames"][1]["params"]["cursor"], "cur_end");
     assert_eq!(engine.active_steps(), 0);
+
+    // Opaque non-numeric cursor + truncated: true with non-empty events returns a fresh cursor in active.
+    let StepOutput::NeedEffect { step_id, .. } = engine.start_event_stream(
+        alice(),
+        rpc(
+            25,
+            "events/stream",
+            json!({ "name": "push.only", "cursor": "expired-opaque" }),
+        ),
+        t0 + 6_000,
+    ) else {
+        return Err("expected EventPoll".into());
+    };
+    let StepOutput::Done {
+        response: opaque_trunc,
+        ..
+    } = engine.resume_step(
+        step_id,
+        EffectResult::EventsPolled {
+            events: vec![EventRecord {
+                event_id: "evt_fresh".to_owned(),
+                name: "push.only".to_owned(),
+                timestamp: "2023-11-14T22:13:22Z".to_owned(),
+                data: json!({ "id": "fresh" }),
+            }],
+            event_cursors: vec!["fresh-opaque-1".to_owned()],
+            cursor: "fresh-opaque-1".to_owned(),
+            truncated: true,
+            has_more: false,
+            invalid_cursor: false,
+        },
+    )
+    else {
+        return Err("expected opaque truncated response".into());
+    };
+    assert_eq!(opaque_trunc["frames"][0]["params"]["truncated"], true);
+    assert_eq!(
+        opaque_trunc["frames"][0]["params"]["cursor"],
+        "fresh-opaque-1"
+    );
+
+    // Stream steps do not consume max_active_steps budget for general requests.
+    let mut small_cap_cfg = base_cfg();
+    small_cap_cfg.max_active_steps = 1;
+    let mut cap_engine = Engine::new(small_cap_cfg)?;
+    let StepOutput::NeedEffect {
+        step_id: stream_s1, ..
+    } = cap_engine.start_event_stream(
+        alice(),
+        rpc(30, "events/stream", json!({ "name": "push.only" })),
+        t0 + 6_100,
+    )
+    else {
+        return Err("expected stream step 1".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: stream_s2, ..
+    } = cap_engine.start_event_stream(
+        alice(),
+        rpc(31, "events/stream", json!({ "name": "push.only" })),
+        t0 + 6_100,
+    )
+    else {
+        return Err("expected stream step 2".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: general_s, ..
+    } = cap_engine.start_request(
+        alice(),
+        rpc(32, "tasks/get", json!({ "taskId": "t1" })),
+        t0 + 6_100,
+    )
+    else {
+        return Err("expected general step despite active stream steps".into());
+    };
+    cap_engine.cancel_step(stream_s1);
+    cap_engine.cancel_step(stream_s2);
+    cap_engine.cancel_step(general_s);
+    assert_eq!(cap_engine.active_steps(), 0);
 
     Ok(())
 }

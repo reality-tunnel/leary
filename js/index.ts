@@ -1,7 +1,7 @@
 import type { EventDefinition, Infer, Schema } from "./guest.js";
 import { WasmBridge } from "./wasm.js";
 
-export { createHttpHandler, type HttpHandlerOptions } from "./http.js";
+export { createHttpHandler, type HttpEventStreamInfo, type HttpHandlerOptions } from "./http.js";
 export { defineEvents } from "./guest.js";
 export type {
   ElicitResult,
@@ -405,6 +405,12 @@ type EventData<E, K extends keyof E> = E[K] extends { readonly payload: infer S 
   ? Infer<S>
   : Record<string, unknown>;
 
+export interface EventStreamTerminationError {
+  readonly code: number;
+  readonly message: string;
+  readonly data?: Record<string, unknown>;
+}
+
 export interface EventStreamOpenError {
   readonly ok: false;
   readonly response: Record<string, unknown>;
@@ -417,6 +423,8 @@ export interface EventStreamHandle {
   readonly events: AsyncIterable<Record<string, unknown>>;
   /** Gracefully ends the stream and emits the final `StreamEventsResult` frame. */
   close(): void;
+  /** Ends the stream with `notifications/events/terminated` followed by `StreamEventsResult`. */
+  terminate(error: EventStreamTerminationError): void;
 }
 
 export type EventStreamOpenResult = EventStreamHandle | EventStreamOpenError;
@@ -750,12 +758,54 @@ export async function createLeary<
 
   if (
     options.streamPollIntervalMs !== undefined &&
-    (!Number.isSafeInteger(options.streamPollIntervalMs) || options.streamPollIntervalMs < 1)
+    (!Number.isSafeInteger(options.streamPollIntervalMs) ||
+      options.streamPollIntervalMs < 1 ||
+      options.streamPollIntervalMs > MAX_STREAM_TIMER_MS)
   ) {
-    throw new TypeError("streamPollIntervalMs must be a positive safe integer");
+    throw new TypeError(`streamPollIntervalMs must be an integer in 1..=${MAX_STREAM_TIMER_MS}`);
   }
   const streamPollIntervalMs = options.streamPollIntervalMs;
   const streamListeners = new Map<string, Set<() => void>>();
+  let inFlightStreamPolls = 0;
+  const streamPollWaiters: Array<() => void> = [];
+
+  async function withStreamPollSlot<T>(
+    signal: AbortSignal | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
+    if (inFlightStreamPolls >= MAX_CONCURRENT_STREAM_POLLS) {
+      await new Promise<void>((resolve, reject) => {
+        const grant = () => {
+          if (signal !== undefined) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = streamPollWaiters.indexOf(grant);
+          if (idx !== -1) {
+            streamPollWaiters.splice(idx, 1);
+          }
+          reject(signal !== undefined ? abortError(signal) : new Error("aborted"));
+        };
+        streamPollWaiters.push(grant);
+        if (signal !== undefined) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    }
+    inFlightStreamPolls += 1;
+    try {
+      return await run();
+    } finally {
+      inFlightStreamPolls -= 1;
+      const next = streamPollWaiters.shift();
+      next?.();
+    }
+  }
 
   function notifyStreamListeners(scope: EventScope, eventName: string): void {
     const listeners = streamListeners.get(eventStreamKey(scope, eventName));
@@ -1086,12 +1136,70 @@ export async function createLeary<
     async openEventStream(caller, request, callOptions) {
       const signal = callOptions?.signal;
       const initialNowMs = now();
-      const { response } = await drive(
-        { cmd: "start_event_stream", caller, request, nowMs: initialNowMs },
-        signal,
-      );
-      const opened = response as StreamOpenReply | null;
+
+      let closedByServer = false;
+      let terminationError: EventStreamTerminationError | null = null;
+      let consumed = false;
+      let cleanedUp = false;
+      let dirty = false;
+      let wakeup: (() => void) | null = null;
+      let registeredKey: string | null = null;
+
+      const triggerWake = () => {
+        const fn = wakeup;
+        wakeup = null;
+        fn?.();
+      };
+      const onEvent = () => {
+        dirty = true;
+        triggerWake();
+      };
+      const unregisterListener = () => {
+        if (registeredKey === null) {
+          return;
+        }
+        const set = streamListeners.get(registeredKey);
+        if (set !== undefined) {
+          set.delete(onEvent);
+          if (set.size === 0) {
+            streamListeners.delete(registeredKey);
+          }
+        }
+        registeredKey = null;
+      };
+      const registerListener = (key: string) => {
+        if (registeredKey === key) {
+          return;
+        }
+        unregisterListener();
+        let listeners = streamListeners.get(key);
+        if (listeners === undefined) {
+          listeners = new Set();
+          streamListeners.set(key, listeners);
+        }
+        listeners.add(onEvent);
+        registeredKey = key;
+      };
+
+      // Subscribe before the opening poll so events appended mid-open mark `dirty` immediately.
+      const preOpenName = extractStreamEventName(request);
+      if (preOpenName !== null && isValidCallerIdentity(caller) && !signal?.aborted) {
+        registerListener(eventStreamKey(callerEventScope(caller), preOpenName));
+      }
+
+      let opened: StreamOpenReply | null;
+      try {
+        const { response } = await withStreamPollSlot(signal, () =>
+          drive({ cmd: "start_event_stream", caller, request, nowMs: initialNowMs }, signal),
+        );
+        opened = response as StreamOpenReply | null;
+      } catch (err) {
+        unregisterListener();
+        throw err;
+      }
+
       if (opened === null || !opened.ok) {
+        unregisterListener();
         return {
           ok: false,
           response: opened?.error ?? {
@@ -1116,21 +1224,6 @@ export async function createLeary<
         replayMaxAgeMs = undefined;
       }
 
-      let closedByServer = false;
-      let consumed = false;
-      let cleanedUp = false;
-      let dirty = false;
-      let wakeup: (() => void) | null = null;
-
-      const triggerWake = () => {
-        const fn = wakeup;
-        wakeup = null;
-        fn?.();
-      };
-      const onEvent = () => {
-        dirty = true;
-        triggerWake();
-      };
       const onAbort = () => {
         cleanup();
         triggerWake();
@@ -1140,27 +1233,19 @@ export async function createLeary<
           return;
         }
         cleanedUp = true;
-        const set = streamListeners.get(listenerKey);
-        if (set !== undefined) {
-          set.delete(onEvent);
-          if (set.size === 0) {
-            streamListeners.delete(listenerKey);
-          }
-        }
+        unregisterListener();
         if (signal !== undefined) {
           signal.removeEventListener("abort", onAbort);
         }
       };
 
       if (signal?.aborted) {
-        cleanedUp = true;
+        cleanup();
       } else {
-        let listeners = streamListeners.get(listenerKey);
-        if (listeners === undefined) {
-          listeners = new Set();
-          streamListeners.set(listenerKey, listeners);
+        if (registeredKey !== listenerKey) {
+          registerListener(listenerKey);
+          dirty = true;
         }
-        listeners.add(onEvent);
         if (signal !== undefined) {
           signal.addEventListener("abort", onAbort, { once: true });
         }
@@ -1173,13 +1258,19 @@ export async function createLeary<
           triggerWake();
         }
       };
+      const terminate = (error: EventStreamTerminationError) => {
+        if (!closedByServer) {
+          terminationError = error;
+          closedByServer = true;
+          cleanup();
+          triggerWake();
+        }
+      };
 
       async function* streamFrames(): AsyncGenerator<Record<string, unknown>, void, void> {
-        if (consumed) {
-          throw new Error("event stream already consumed");
-        }
-        consumed = true;
         let lastActivityAt = Date.now();
+        let consecutiveErrors = 0;
+        let nextRetryAt = 0;
         try {
           for (const frame of initialFrames) {
             if (signal?.aborted) {
@@ -1191,18 +1282,27 @@ export async function createLeary<
 
           while (!signal?.aborted) {
             if (closedByServer) {
+              if (terminationError !== null) {
+                yield streamTerminatedNotification(subscriptionId, terminationError);
+              }
               yield streamCloseResult(subscriptionId);
               return;
             }
 
+            const nowWall = Date.now();
+            const retryPending = nextRetryAt > 0;
+            const retryDue = retryPending && nowWall >= nextRetryAt;
             let pollTimerFired = false;
-            if (!hasMore && !dirty) {
-              const elapsed = Date.now() - lastActivityAt;
-              const heartbeatRemaining = Math.max(0, heartbeatMs - elapsed);
-              const waitMs =
+
+            if (!hasMore && !dirty && !retryDue) {
+              const heartbeatRemaining = Math.max(0, heartbeatMs - (nowWall - lastActivityAt));
+              let waitMs =
                 streamPollIntervalMs !== undefined
                   ? Math.min(heartbeatRemaining, streamPollIntervalMs)
                   : heartbeatRemaining;
+              if (retryPending) {
+                waitMs = Math.min(waitMs, Math.max(0, nextRetryAt - nowWall));
+              }
               if (waitMs > 0) {
                 pollTimerFired = await new Promise<boolean>((resolve) => {
                   const timer = setTimeout(() => {
@@ -1223,43 +1323,63 @@ export async function createLeary<
               return;
             }
             if (closedByServer) {
+              if (terminationError !== null) {
+                yield streamTerminatedNotification(subscriptionId, terminationError);
+              }
               yield streamCloseResult(subscriptionId);
               return;
             }
 
-            const heartbeatDue = Date.now() - lastActivityAt >= heartbeatMs;
+            const afterWaitWall = Date.now();
+            const heartbeatDue = afterWaitWall - lastActivityAt >= heartbeatMs;
+            const retryReady = nextRetryAt > 0 && afterWaitWall >= nextRetryAt;
             const shouldPoll =
               dirty ||
               hasMore ||
               heartbeatDue ||
+              retryReady ||
               (streamPollIntervalMs !== undefined && pollTimerFired);
             if (!shouldPoll) {
               continue;
             }
             dirty = false;
+            nextRetryAt = 0;
+            const prevCursor = cursor;
 
             try {
-              const { response: pollRes } = await drive(
-                {
-                  cmd: "start_event_stream_poll",
-                  caller,
-                  subscriptionId,
-                  name: eventName,
-                  ...(hasSubArgs ? { arguments: subArgs } : {}),
-                  cursor,
-                  ...(replayMaxAgeMs !== undefined ? { maxAgeMs: replayMaxAgeMs } : {}),
-                  heartbeatMs,
-                  emitHeartbeatIfEmpty: heartbeatDue,
-                  nowMs: replayMaxAgeMs !== undefined ? initialNowMs : now(),
-                },
-                signal,
+              const { response: pollRes } = await withStreamPollSlot(signal, () =>
+                drive(
+                  {
+                    cmd: "start_event_stream_poll",
+                    caller,
+                    subscriptionId,
+                    name: eventName,
+                    ...(hasSubArgs ? { arguments: subArgs } : {}),
+                    cursor,
+                    ...(replayMaxAgeMs !== undefined ? { maxAgeMs: replayMaxAgeMs } : {}),
+                    heartbeatMs,
+                    emitHeartbeatIfEmpty: heartbeatDue,
+                    nowMs: replayMaxAgeMs !== undefined ? initialNowMs : now(),
+                  },
+                  signal,
+                ),
               );
               const polled = pollRes as StreamPollReply | null;
               if (polled === null || !polled.ok) {
                 throw new Error(polled?.error ?? "missing stream poll response");
               }
+              consecutiveErrors = 0;
               cursor = polled.cursor;
-              hasMore = polled.hasMore;
+              // Guard against a misbehaving store reporting `hasMore: true` without advancing.
+              if (polled.hasMore && polled.cursor === prevCursor) {
+                hasMore = false;
+                if (polled.frames.length === 0) {
+                  consecutiveErrors = 1;
+                  nextRetryAt = Date.now() + Math.min(heartbeatMs, 50);
+                }
+              } else {
+                hasMore = polled.hasMore;
+              }
               if (!hasMore) {
                 replayMaxAgeMs = undefined;
               }
@@ -1278,10 +1398,16 @@ export async function createLeary<
                 return;
               }
               if (closedByServer) {
+                if (terminationError !== null) {
+                  yield streamTerminatedNotification(subscriptionId, terminationError);
+                }
                 yield streamCloseResult(subscriptionId);
                 return;
               }
               hasMore = false;
+              consecutiveErrors += 1;
+              const backoffMs = Math.min(heartbeatMs, 50 * 2 ** Math.min(consecutiveErrors - 1, 6));
+              nextRetryAt = Date.now() + backoffMs;
               lastActivityAt = Date.now();
               yield {
                 jsonrpc: "2.0",
@@ -1298,12 +1424,39 @@ export async function createLeary<
         }
       }
 
+      const events: AsyncIterable<Record<string, unknown>> = {
+        [Symbol.asyncIterator]() {
+          if (consumed) {
+            throw new Error("event stream already consumed");
+          }
+          consumed = true;
+          const gen = streamFrames();
+          return {
+            next: () => gen.next(),
+            return: async () => {
+              cleanup();
+              triggerWake();
+              return gen.return();
+            },
+            throw: async (err: unknown) => {
+              cleanup();
+              triggerWake();
+              return gen.throw(err);
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        },
+      };
+
       return {
         ok: true,
         subscriptionId,
         heartbeatMs,
-        events: streamFrames(),
+        events,
         close,
+        terminate,
       };
     },
 
@@ -1370,6 +1523,8 @@ export async function createLeary<
 }
 
 const MAX_INLINE_WAKE_DEPTH = 4;
+const MAX_CONCURRENT_STREAM_POLLS = 16;
+const MAX_STREAM_TIMER_MS = 86_400_000;
 
 async function reportWakeError(
   handler: ((error: unknown, token: string) => void | Promise<void>) | undefined,
@@ -1536,6 +1691,44 @@ function extractReplayMaxAgeMs(request: unknown): number | undefined {
   return typeof maxAgeMs === "number" && Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0
     ? maxAgeMs
     : undefined;
+}
+
+function extractStreamEventName(request: unknown): string | null {
+  if (typeof request !== "object" || request === null || Array.isArray(request)) {
+    return null;
+  }
+  const params = (request as Record<string, unknown>)["params"];
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return null;
+  }
+  const name = (params as Record<string, unknown>)["name"];
+  return typeof name === "string" && name.length > 0 ? name : null;
+}
+
+function isValidCallerIdentity(caller: Caller): boolean {
+  return (
+    typeof caller.subject === "string" &&
+    caller.subject.length > 0 &&
+    (caller.tenant === undefined || (typeof caller.tenant === "string" && caller.tenant.length > 0))
+  );
+}
+
+function streamTerminatedNotification(
+  subscriptionId: string | number,
+  error: EventStreamTerminationError,
+): Record<string, unknown> {
+  return {
+    jsonrpc: "2.0",
+    method: "notifications/events/terminated",
+    params: {
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.data !== undefined ? { data: error.data } : {}),
+      },
+      _meta: { "io.modelcontextprotocol/subscriptionId": subscriptionId },
+    },
+  };
 }
 
 function streamCloseResult(subscriptionId: string | number): Record<string, unknown> {

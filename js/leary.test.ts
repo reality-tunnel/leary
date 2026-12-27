@@ -3306,8 +3306,16 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
   assert.equal(siblingDone.done, true);
 
   // Streamable HTTP SSE end-to-end over real loopback server.
+  let activeHttpStream: {
+    close?: () => void;
+    terminate?: (error: { code: number; message: string; data?: Record<string, unknown> }) => void;
+  } = {};
   const fetchHandler = createHttpHandler(leary, {
     authenticate: (req) => (req.headers.get("authorization") === "Bearer alice" ? alice : null),
+    onStreamOpen: (stream) => {
+      activeHttpStream.close = () => stream.close();
+      activeHttpStream.terminate = (err) => stream.terminate(err);
+    },
   });
   const server = createServer((req, res) => {
     void (async () => {
@@ -3372,6 +3380,31 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
       }),
     });
     assert.equal(badAccept.status, 406);
+
+    // Missing Mcp-Name on events/poll and events/stream returns HTTP 400 with HeaderMismatch (-32020).
+    for (const [id, method, accept] of [
+      [2001, "events/poll", "application/json"],
+      [2002, "events/stream", "text/event-stream"],
+    ] as const) {
+      const missingName = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer alice",
+          "Content-Type": "application/json",
+          Accept: accept,
+          "Mcp-Method": method,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method,
+          params: { name: "alerts.live" },
+        }),
+      });
+      assert.equal(missingName.status, 400);
+      const missingBody = (await missingName.json()) as Record<string, unknown>;
+      assert.equal((missingBody["error"] as Record<string, unknown>)["code"], -32020);
+    }
 
     // Mcp-Name mismatch on events/stream returns HTTP 400 with HeaderMismatch (-32020).
     const badHeader = await fetch(endpoint, {
@@ -3477,7 +3510,291 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
 
     httpAbort.abort();
     await reader.cancel().catch(() => {});
+
+    // Access revocation via onStreamOpen.terminate emits terminated + StreamEventsResult and closes SSE.
+    const revokeRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer alice",
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "alerts.live",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 204,
+        method: "events/stream",
+        params: { name: "alerts.live", heartbeatMs: 500 },
+      }),
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.ok(revokeRes.body);
+    const revokeReader = revokeRes.body.getReader();
+    let revokeBuf = "";
+    const readRevokeFrame = async (): Promise<Record<string, unknown> | null> => {
+      while (true) {
+        const sep = revokeBuf.indexOf("\n\n");
+        if (sep !== -1) {
+          const chunk = revokeBuf.slice(0, sep);
+          revokeBuf = revokeBuf.slice(sep + 2);
+          return JSON.parse(chunk.slice(6)) as Record<string, unknown>;
+        }
+        const { done, value } = await revokeReader.read();
+        if (done) return null;
+        revokeBuf += decoder.decode(value, { stream: true });
+      }
+    };
+    const revActive = await readRevokeFrame();
+    assert.equal(revActive?.["method"], "notifications/events/active");
+    activeHttpStream.terminate?.({
+      code: -32024,
+      message: "Forbidden",
+      data: { reason: "Access revoked" },
+    });
+    const revTerm = await readRevokeFrame();
+    assert.ok(revTerm);
+    assert.equal(revTerm["method"], "notifications/events/terminated");
+    assert.equal(
+      ((revTerm["params"] as Record<string, unknown>)["error"] as Record<string, unknown>)["code"],
+      -32024,
+    );
+    const revResult = await readRevokeFrame();
+    assert.equal(revResult?.["id"], 204);
+    assert.equal(await readRevokeFrame(), null);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+
+  // Regression tests for fan-out concurrency, mid-open wakeups, prompt error retry, stalled store,
+  // and pre-first-next iterator.return() listener cleanup.
+  const fanStore = new InMemoryStore();
+  let gateOpenPoll: (() => void) | null = null;
+  let openPollStarted: (() => void) | null = null;
+  let delayPollMs = 0;
+  let failFanOnce = false;
+  let stallHasMore = false;
+  let pollCalls = 0;
+
+  const fanWrapped = {
+    taskGet: (id: string) => fanStore.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      fanStore.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => fanStore.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => fanStore.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => fanStore.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => {
+      pollCalls += 1;
+      const res = fanStore.eventPoll(q);
+      if (stallHasMore && q.afterCursor !== null && q.afterCursor !== undefined) {
+        return { ...res, events: [], cursor: q.afterCursor, hasMore: true };
+      }
+      if (gateOpenPoll !== null) {
+        openPollStarted?.();
+        return new Promise<typeof res>((resolve) => {
+          gateOpenPoll = () => resolve(res);
+        }).finally(() => {
+          gateOpenPoll = null;
+        });
+      }
+      if (delayPollMs > 0) {
+        return new Promise<typeof res>((resolve, reject) => {
+          setTimeout(() => {
+            if (failFanOnce) {
+              failFanOnce = false;
+              reject(new Error("transient store outage"));
+              return;
+            }
+            resolve(fanStore.eventPoll(q));
+          }, delayPollMs);
+        });
+      }
+      if (failFanOnce) {
+        failFanOnce = false;
+        throw new Error("transient store outage");
+      }
+      return res;
+    },
+  };
+
+  const fanLeary = await createLeary({
+    name: "fanout-test",
+    version: "0.1.0",
+    wasm,
+    store: fanWrapped,
+    now: () => clock.now,
+    maxActiveSteps: 16,
+    minStreamHeartbeatMs: 30,
+    defaultStreamHeartbeatMs: 10_000,
+    maxStreamHeartbeatMs: 10_000,
+    events: defineEvents({
+      "fan.ev": {
+        delivery: ["push"],
+        payload: {
+          type: "object",
+          properties: { n: { type: "number" } },
+          required: ["n"],
+        },
+      },
+    }),
+    capabilities: {
+      ping_cap: capability({
+        input: { type: "object", properties: {} },
+        handler: () => ({ ok: true }),
+      }),
+    },
+    tools: {
+      ping_tool: { capability: "ping_cap" },
+    },
+  });
+
+  // 1) 80 concurrent streams (> maxActiveSteps=16) wake on 1 event with zero errors and zero tool starvation.
+  delayPollMs = 5;
+  const fanControllers: AbortController[] = [];
+  const fanIters: Array<AsyncIterator<Record<string, unknown>>> = [];
+  for (let i = 0; i < 80; i++) {
+    const c = new AbortController();
+    fanControllers.push(c);
+    const h = await fanLeary.openEventStream(
+      alice,
+      {
+        jsonrpc: "2.0",
+        id: `fan-${i}`,
+        method: "events/stream",
+        params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+      },
+      { signal: c.signal },
+    );
+    assert.equal(h.ok, true);
+    const it = h.events[Symbol.asyncIterator]();
+    const first = await it.next();
+    assert.equal(first.value?.["method"], "notifications/events/active");
+    fanIters.push(it);
+  }
+  const eventPromises = fanIters.map((it) => it.next());
+  const ingestPromise = fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 1 });
+  const toolPromise = fanLeary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 500,
+    method: "tools/call",
+    params: { name: "ping_tool", arguments: {} },
+  });
+  const [, toolRes, delivered] = await Promise.all([
+    ingestPromise,
+    toolPromise,
+    Promise.all(eventPromises),
+  ]);
+  assert.ok(toolRes);
+  assert.equal((toolRes["result"] as Record<string, unknown>)["isError"], false);
+  for (const res of delivered) {
+    assert.equal(res.done, false);
+    assert.equal(res.value["method"], "notifications/events/event");
+    assert.deepEqual((res.value["params"] as Record<string, unknown>)["data"], { n: 1 });
+  }
+  for (const c of fanControllers) c.abort();
+  await Promise.all(fanIters.map((it) => it.next()));
+  delayPollMs = 0;
+  assert.equal(fanLeary.activeSteps(), 0);
+
+  // 2) Event ingested during open is delivered promptly (not delayed to 10s heartbeat).
+  let openGateReady!: () => void;
+  const openStartedPromise = new Promise<void>((resolve) => {
+    openPollStarted = resolve;
+  });
+  gateOpenPoll = () => {};
+  const midOpenAbort = new AbortController();
+  const midOpenPromise = fanLeary.openEventStream(
+    alice,
+    {
+      jsonrpc: "2.0",
+      id: "mid-open",
+      method: "events/stream",
+      params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+    },
+    { signal: midOpenAbort.signal },
+  );
+  await openStartedPromise;
+  openPollStarted = null;
+  // Release open poll right after ingesting an event while open was paused.
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 2 });
+  openGateReady = gateOpenPoll;
+  openGateReady();
+  const midHandle = await midOpenPromise;
+  assert.equal(midHandle.ok, true);
+  const midIter = midHandle.events[Symbol.asyncIterator]();
+  const midStart = Date.now();
+  const midActive = await midIter.next();
+  assert.equal(midActive.value?.["method"], "notifications/events/active");
+  const midEv = await midIter.next();
+  assert.equal(midEv.done, false);
+  assert.equal(midEv.value["method"], "notifications/events/event");
+  assert.deepEqual((midEv.value["params"] as Record<string, unknown>)["data"], { n: 2 });
+  assert.ok(Date.now() - midStart < 1_000, "mid-open event should not wait for 10s heartbeat");
+
+  // 3) Transient poll error retries promptly via bounded backoff (not 10s heartbeat).
+  const errStart = Date.now();
+  failFanOnce = true;
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 3 });
+  const fanErr = await midIter.next();
+  assert.equal(fanErr.done, false);
+  assert.equal(fanErr.value["method"], "notifications/events/error");
+  const fanRec = await midIter.next();
+  assert.equal(fanRec.done, false);
+  assert.equal(fanRec.value["method"], "notifications/events/event");
+  assert.deepEqual((fanRec.value["params"] as Record<string, unknown>)["data"], { n: 3 });
+  assert.ok(Date.now() - errStart < 1_000, "error retry should not wait for 10s heartbeat");
+  midOpenAbort.abort();
+  await midIter.next();
+
+  // 4) Synchronous stalled store returning hasMore: true with unchanged cursor does not hang event loop.
+  stallHasMore = true;
+  const stallAbort = new AbortController();
+  const stallHandle = await fanLeary.openEventStream(
+    alice,
+    {
+      jsonrpc: "2.0",
+      id: "stall",
+      method: "events/stream",
+      params: { name: "fan.ev", cursor: "0", heartbeatMs: 10_000 },
+    },
+    { signal: stallAbort.signal },
+  );
+  assert.equal(stallHandle.ok, true);
+  const stallIter = stallHandle.events[Symbol.asyncIterator]();
+  await stallIter.next(); // active
+  const stalledNext = stallIter.next();
+  let timerFired = false;
+  await new Promise<void>((resolve) =>
+    setTimeout(() => {
+      timerFired = true;
+      resolve();
+    }, 25),
+  );
+  assert.equal(timerFired, true);
+  stallAbort.abort();
+  await stalledNext;
+  stallHasMore = false;
+
+  // 5) Calling return() before first next() cleans up streamListeners with zero residual polls.
+  for (let i = 0; i < 5; i++) {
+    const h = await fanLeary.openEventStream(alice, {
+      jsonrpc: "2.0",
+      id: `early-ret-${i}`,
+      method: "events/stream",
+      params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+    });
+    assert.equal(h.ok, true);
+    const it = h.events[Symbol.asyncIterator]();
+    await it.return?.();
+  }
+  const callsBefore = pollCalls;
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pollCalls, callsBefore);
 });

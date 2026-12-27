@@ -112,6 +112,13 @@ pub(super) enum PendingStep {
 }
 
 impl PendingStep {
+    pub(super) fn is_stream_step(&self) -> bool {
+        matches!(
+            self,
+            Self::EventStreamOpen { .. } | Self::EventStreamPoll { .. }
+        )
+    }
+
     pub(super) fn busy_response(&self) -> Value {
         match self {
             Self::DirectTool { rpc_id, .. }

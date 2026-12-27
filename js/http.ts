@@ -1,4 +1,4 @@
-import type { Caller, LearyInstance } from "./index.js";
+import type { Caller, EventStreamTerminationError, LearyInstance } from "./index.js";
 
 const SUPPORTED_PROTOCOL_VERSION = "2026-07-28";
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
@@ -12,6 +12,14 @@ const BASE64_HEADER_SUFFIX = "?=";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const utf8Encoder = new TextEncoder();
+
+/** Handle passed to `HttpHandlerOptions.onStreamOpen` for graceful shutdown or access revocation. */
+export interface HttpEventStreamInfo {
+  readonly caller: Caller;
+  readonly subscriptionId: string | number;
+  close(): void;
+  terminate(error: EventStreamTerminationError): void;
+}
 
 /** Options for the Web-standard Fetch (`Request -> Response`) MCP HTTP handler. */
 export interface HttpHandlerOptions {
@@ -30,6 +38,11 @@ export interface HttpHandlerOptions {
   maxBodyBytes?: number;
   /** Optional `WWW-Authenticate` header sent on default `401` responses. */
   wwwAuthenticate?: string;
+  /**
+   * Called when an `events/stream` SSE stream opens so the host can gracefully `close()` it on
+   * shutdown or `terminate(...)` it on access revocation.
+   */
+  onStreamOpen?: (stream: HttpEventStreamInfo) => void;
 }
 
 /**
@@ -228,6 +241,12 @@ export function createHttpHandler(
             },
           });
         }
+        options.onStreamOpen?.({
+          caller,
+          subscriptionId: opened.subscriptionId,
+          close: () => opened.close(),
+          terminate: (error) => opened.terminate(error),
+        });
         const iterator = opened.events[Symbol.asyncIterator]();
         const sse = new ReadableStream<Uint8Array>({
           async pull(controller) {
@@ -329,33 +348,39 @@ function validateMcpRoutingHeaders(headers: Headers, body: Record<string, unknow
     return "Mcp-Method header does not match body method";
   }
 
+  const params =
+    typeof body["params"] === "object" && body["params"] !== null && !Array.isArray(body["params"])
+      ? (body["params"] as Record<string, unknown>)
+      : null;
+
   const rawMcpName = headers.get("mcp-name");
-  if (rawMcpName !== null) {
-    const decoded = decodeHeaderValue(rawMcpName);
-    if (decoded === null) {
-      return "invalid Mcp-Name header encoding";
+  if (rawMcpName === null) {
+    if (
+      (bodyMethod === "events/poll" || bodyMethod === "events/stream") &&
+      typeof params?.["name"] === "string" &&
+      params["name"].length > 0
+    ) {
+      return "missing Mcp-Name header";
     }
-    const params =
-      typeof body["params"] === "object" &&
-      body["params"] !== null &&
-      !Array.isArray(body["params"])
-        ? (body["params"] as Record<string, unknown>)
-        : null;
-    const expectedName =
-      bodyMethod === "tools/call" || bodyMethod === "events/poll" || bodyMethod === "events/stream"
-        ? typeof params?.["name"] === "string"
-          ? params["name"]
+    return null;
+  }
+
+  const decoded = decodeHeaderValue(rawMcpName);
+  if (decoded === null) {
+    return "invalid Mcp-Name header encoding";
+  }
+  const expectedName =
+    bodyMethod === "tools/call" || bodyMethod === "events/poll" || bodyMethod === "events/stream"
+      ? typeof params?.["name"] === "string"
+        ? params["name"]
+        : null
+      : bodyMethod === "tasks/get" || bodyMethod === "tasks/update" || bodyMethod === "tasks/cancel"
+        ? typeof params?.["taskId"] === "string"
+          ? params["taskId"]
           : null
-        : bodyMethod === "tasks/get" ||
-            bodyMethod === "tasks/update" ||
-            bodyMethod === "tasks/cancel"
-          ? typeof params?.["taskId"] === "string"
-            ? params["taskId"]
-            : null
-          : null;
-    if (expectedName === null || decoded !== expectedName) {
-      return "Mcp-Name header does not match body";
-    }
+        : null;
+  if (expectedName === null || decoded !== expectedName) {
+    return "Mcp-Name header does not match body";
   }
 
   return null;

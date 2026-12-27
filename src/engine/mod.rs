@@ -721,8 +721,21 @@ impl Engine {
     }
 
     fn park(&mut self, step: PendingStep, effect: Effect) -> StepOutput {
-        if self.pending.len() >= self.max_active_steps {
-            return StepOutput::done(step.busy_response());
+        const MAX_ACTIVE_STREAM_STEPS: usize = 4_096;
+        if step.is_stream_step() {
+            let active_stream = self.pending.values().filter(|s| s.is_stream_step()).count();
+            if active_stream >= MAX_ACTIVE_STREAM_STEPS {
+                return StepOutput::done(step.busy_response());
+            }
+        } else {
+            let active_general = self
+                .pending
+                .values()
+                .filter(|s| !s.is_stream_step())
+                .count();
+            if active_general >= self.max_active_steps {
+                return StepOutput::done(step.busy_response());
+            }
         }
         self.next_step_id = self.next_step_id.saturating_add(1);
         let step_id = self.next_step_id;
@@ -838,13 +851,21 @@ fn compute_active_cursor(after_cursor: Option<&str>, filtered: &FilteredEvents) 
     if filtered.events.is_empty() {
         return filtered.cursor.clone();
     }
-    if filtered.truncated
-        && let Some(first_c) = filtered.event_cursors.first()
-        && let (Ok(first_seq), Ok(req_seq)) = (first_c.parse::<u64>(), req_cursor.parse::<u64>())
-        && first_seq > 0
-        && first_seq - 1 > req_seq
-    {
-        return (first_seq - 1).to_string();
+    if filtered.truncated {
+        if let Some(first_c) = filtered.event_cursors.first() {
+            if let (Ok(first_seq), Ok(req_seq)) =
+                (first_c.parse::<u64>(), req_cursor.parse::<u64>())
+            {
+                if first_seq > 0 && first_seq - 1 > req_seq {
+                    return (first_seq - 1).to_string();
+                }
+                return req_cursor.to_owned();
+            }
+            return first_c.clone();
+        }
+        if req_cursor.parse::<u64>().is_err() {
+            return filtered.cursor.clone();
+        }
     }
     req_cursor.to_owned()
 }

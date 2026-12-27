@@ -22,6 +22,11 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
       - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
       - run: npm ci
       - run: just check
+      - run: just bun-test
+      - run: just pack-smoke bun

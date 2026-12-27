@@ -386,6 +386,10 @@ pub struct WebhookSubscriptionRecord {
     pub id: String,
     #[serde(default)]
     pub version: u64,
+    /// Immutable per-creation instance ID so stale outcome retries never commit onto a
+    /// recreated subscription with the same deterministic `id`.
+    #[serde(default)]
+    pub generation: u64,
     pub caller: Caller,
     pub scope: EventScope,
     pub event_name: String,

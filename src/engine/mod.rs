@@ -42,7 +42,7 @@ use crate::time::format_iso8601;
 use crate::vm::VmLimits;
 use compile::{CompiledCapability, CompiledEvent, CompiledTool, CompiledWebhookConfig};
 use errors::{rejected, sanitize_error, value_to_message};
-use steps::PendingStep;
+use steps::{PendingStep, StepPool};
 use wakes::{WakeLoop, WakeOrigin, WakeToken};
 
 /// Sans-IO MCP server state machine for tools, tasks, events, and Psychoscript workflows.
@@ -71,6 +71,7 @@ pub struct Engine {
     next_step_id: u64,
     pending: HashMap<u64, PendingStep>,
     verify_rate: BTreeMap<String, VecDeque<u64>>,
+    verify_caller_rate: BTreeMap<String, VecDeque<u64>>,
 }
 
 impl Engine {
@@ -775,6 +776,10 @@ impl Engine {
                 self.handle_webhook_subscribe_refresh_polled(*state, *existing, result)
             }
 
+            PendingStep::WebhookSubscribeRefreshResetPoll { state, existing } => {
+                self.handle_webhook_subscribe_refresh_reset_polled(*state, *existing, result)
+            }
+
             PendingStep::WebhookSubscribePersist { state, reply } => {
                 self.handle_webhook_subscribe_persisted(*state, *reply, result)
             }
@@ -824,6 +829,11 @@ impl Engine {
                 now_ms,
             } => self.handle_webhook_replay_polled(*subscription, after_cursor, now_ms, result),
 
+            PendingStep::WebhookReplayResetPoll {
+                subscription,
+                now_ms,
+            } => self.handle_webhook_replay_reset_polled(*subscription, now_ms, result),
+
             PendingStep::WebhookResignLoad {
                 webhook_id,
                 body,
@@ -861,25 +871,17 @@ impl Engine {
     }
 
     fn park(&mut self, step: PendingStep, effect: Effect) -> StepOutput {
+        const MAX_ACTIVE_SUBSCRIBE_STEPS: usize = 64;
         const MAX_ACTIVE_BACKGROUND_STEPS: usize = 4_096;
-        if step.is_background_step() {
-            let active_bg = self
-                .pending
-                .values()
-                .filter(|s| s.is_background_step())
-                .count();
-            if active_bg >= MAX_ACTIVE_BACKGROUND_STEPS {
-                return StepOutput::done(step.busy_response());
-            }
-        } else {
-            let active_general = self
-                .pending
-                .values()
-                .filter(|s| !s.is_background_step())
-                .count();
-            if active_general >= self.max_active_steps {
-                return StepOutput::done(step.busy_response());
-            }
+        let pool = step.pool();
+        let cap = match pool {
+            StepPool::General => self.max_active_steps,
+            StepPool::Subscribe => MAX_ACTIVE_SUBSCRIBE_STEPS,
+            StepPool::Background => MAX_ACTIVE_BACKGROUND_STEPS,
+        };
+        let active_in_pool = self.pending.values().filter(|s| s.pool() == pool).count();
+        if active_in_pool >= cap {
+            return StepOutput::done(step.busy_response());
         }
         self.next_step_id = self.next_step_id.saturating_add(1);
         let step_id = self.next_step_id;

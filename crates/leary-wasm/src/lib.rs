@@ -114,6 +114,10 @@ struct RawCommand {
     #[serde(default)]
     event_cursor: Option<String>,
     #[serde(default)]
+    expected_generation: Option<u64>,
+    #[serde(default)]
+    reset_cursor: Option<bool>,
+    #[serde(default)]
     status: Option<u16>,
     #[serde(default)]
     error: Option<WebhookErrorCategory>,
@@ -402,9 +406,11 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
                 Err(e) => return parse_err(e),
             };
             with_engine_step(|engine| {
-                engine.start_webhook_record_outcome(
+                engine.start_webhook_record_outcome_with_options(
                     sub_id,
                     event_cursor,
+                    raw.expected_generation,
+                    raw.reset_cursor.unwrap_or(false),
                     raw.status,
                     raw.error,
                     attempt,

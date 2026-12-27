@@ -204,6 +204,7 @@ export type SubscriptionPutStatus = "ok" | "conflict" | "quota_exceeded";
 export interface WebhookSubscriptionRecord {
   id: string;
   version: number;
+  generation: number;
   caller: Caller;
   scope: EventScope;
   eventName: string;
@@ -690,10 +691,12 @@ type StreamPollReply =
 
 interface PreparedWebhookDelivery {
   subscriptionId: string;
+  generation?: number;
   fairKey?: string;
   url: string;
   webhookId: string;
   eventCursor: string;
+  resetCursor?: boolean;
   headers: Record<string, string>;
   body: string;
   isGap: boolean;
@@ -1119,7 +1122,7 @@ export async function createLeary<
   const pendingReplayOpts = new Map<string, { maxAgeMs?: number; nowMs: number }>();
   const webhookSubAborts = new Map<string, AbortController>();
   const deliverySlotPool = createFairSlotPool(MAX_CONCURRENT_WEBHOOK_DELIVERIES);
-  const verifySlotPool = createFairSlotPool(MAX_CONCURRENT_WEBHOOK_DELIVERIES);
+  const verifySlotPool = createFairSlotPool(MAX_CONCURRENT_WEBHOOK_DELIVERIES, 64);
 
   function trackWebhookTask(promise: Promise<void>): void {
     webhookTasks.add(promise);
@@ -1174,7 +1177,13 @@ export async function createLeary<
     }
   }
 
-  function cancelSubscriptionPump(subId: string): void {
+  function cancelSubscriptionPump(subId: string, expectedAbort?: AbortController): void {
+    if (expectedAbort !== undefined) {
+      expectedAbort.abort(new Error("subscription cancelled"));
+      if (webhookSubAborts.get(subId) !== expectedAbort) {
+        return;
+      }
+    }
     dirtyWebhookPumps.delete(subId);
     pendingReplayOpts.delete(subId);
     const activeAbort = webhookSubAborts.get(subId);
@@ -1182,6 +1191,10 @@ export async function createLeary<
       activeAbort.abort(new Error("subscription cancelled"));
       webhookSubAborts.delete(subId);
     }
+  }
+
+  function snapshotSubscriptionPump(subId: string): AbortController | undefined {
+    return webhookSubAborts.get(subId);
   }
 
   function wakeSubscription(
@@ -1232,16 +1245,20 @@ export async function createLeary<
         while (!webhooksClosed && !subAbort.signal.aborted) {
           let page: WebhookReplayPage | null;
           try {
+            const liveNow = now();
+            const effectiveMaxAgeMs =
+              replayOpts?.maxAgeMs !== undefined
+                ? replayOpts.maxAgeMs + Math.max(0, liveNow - replayOpts.nowMs)
+                : undefined;
             const { response } = await drive({
               cmd: "start_webhook_replay",
               subscriptionId: subId,
               ...(skipAfterCursor !== undefined ? { cursor: skipAfterCursor } : {}),
-              ...(replayOpts?.maxAgeMs !== undefined ? { maxAgeMs: replayOpts.maxAgeMs } : {}),
-              nowMs: replayOpts !== undefined ? replayOpts.nowMs : now(),
+              ...(effectiveMaxAgeMs !== undefined ? { maxAgeMs: effectiveMaxAgeMs } : {}),
+              nowMs: liveNow,
             });
             page = response as WebhookReplayPage | null;
             replayOpts = undefined;
-            consecutiveStoreErrors = 0;
           } catch (err) {
             await reportWebhookError(err, { subscriptionId: subId });
             consecutiveStoreErrors += 1;
@@ -1256,11 +1273,18 @@ export async function createLeary<
             continue;
           }
 
-          if (page === null || !page.ok || page.stop) {
+          if (page === null || !page.ok) {
+            await reportWebhookError(new Error(page?.error ?? "webhook replay failed"), {
+              subscriptionId: subId,
+            });
+            return;
+          }
+          if (page.stop) {
             return;
           }
 
           if (page.delivery === null) {
+            consecutiveStoreErrors = 0;
             if (
               page.hasMore &&
               page.nextCursor !== null &&
@@ -1298,33 +1322,49 @@ export async function createLeary<
               return;
             }
 
-            let outcome: WebhookOutcomeReply | null;
-            try {
-              const { response: outcomeRaw } = await drive({
-                cmd: "start_webhook_record_outcome",
-                subscriptionId: subId,
-                eventCursor: item.eventCursor,
-                ...(postRes.status !== undefined ? { status: postRes.status } : {}),
-                ...(postRes.error !== undefined ? { error: postRes.error } : {}),
-                attempt,
-                nowMs: now(),
-              });
-              outcome = outcomeRaw as WebhookOutcomeReply | null;
-            } catch (err) {
-              await reportWebhookError(err, { subscriptionId: subId });
-              consecutiveStoreErrors += 1;
-              if (consecutiveStoreErrors > MAX_PUMP_STORE_RETRIES) {
-                return;
+            // Retry only the outcome store write without ever re-POSTing the delivered event.
+            let outcome: WebhookOutcomeReply | null = null;
+            let outcomeErrors = 0;
+            while (!webhooksClosed && !subAbort.signal.aborted) {
+              try {
+                const { response: outcomeRaw } = await drive({
+                  cmd: "start_webhook_record_outcome",
+                  subscriptionId: subId,
+                  eventCursor: item.eventCursor,
+                  ...(item.generation !== undefined ? { expectedGeneration: item.generation } : {}),
+                  ...(item.resetCursor === true ? { resetCursor: true } : {}),
+                  ...(postRes.status !== undefined ? { status: postRes.status } : {}),
+                  ...(postRes.error !== undefined ? { error: postRes.error } : {}),
+                  attempt,
+                  nowMs: now(),
+                });
+                outcome = outcomeRaw as WebhookOutcomeReply | null;
+                consecutiveStoreErrors = 0;
+                break;
+              } catch (err) {
+                await reportWebhookError(err, { subscriptionId: subId });
+                outcomeErrors += 1;
+                if (outcomeErrors > MAX_PUMP_STORE_RETRIES) {
+                  return;
+                }
+                const backoffMs = Math.min(5_000, 50 * 2 ** (outcomeErrors - 1));
+                const keepGoing = await waitWebhookDelay(backoffMs, subAbort.signal);
+                if (!keepGoing) {
+                  return;
+                }
               }
-              const backoffMs = Math.min(5_000, 50 * 2 ** (consecutiveStoreErrors - 1));
-              const keepGoing = await waitWebhookDelay(backoffMs, subAbort.signal);
-              if (!keepGoing) {
-                return;
-              }
-              break;
             }
 
-            if (outcome === null || !outcome.ok || outcome.stop || outcome.suspended) {
+            if (webhooksClosed || subAbort.signal.aborted) {
+              return;
+            }
+            if (outcome === null || !outcome.ok) {
+              await reportWebhookError(new Error(outcome?.error ?? "webhook outcome failed"), {
+                subscriptionId: subId,
+              });
+              return;
+            }
+            if (outcome.stop || outcome.suspended) {
               return;
             }
             if (!outcome.retry) {
@@ -1342,14 +1382,35 @@ export async function createLeary<
             }
 
             attempt += 1;
-            const { response: resignRaw } = await drive({
-              cmd: "start_webhook_resign",
-              subscriptionId: subId,
-              webhookId: item.webhookId,
-              body: item.body,
-              nowMs: now(),
-            });
-            const resigned = resignRaw as WebhookResignReply | null;
+            let resigned: WebhookResignReply | null = null;
+            let resignErrors = 0;
+            while (!webhooksClosed && !subAbort.signal.aborted) {
+              try {
+                const { response: resignRaw } = await drive({
+                  cmd: "start_webhook_resign",
+                  subscriptionId: subId,
+                  webhookId: item.webhookId,
+                  body: item.body,
+                  nowMs: now(),
+                });
+                resigned = resignRaw as WebhookResignReply | null;
+                break;
+              } catch (err) {
+                await reportWebhookError(err, { subscriptionId: subId });
+                resignErrors += 1;
+                if (resignErrors > MAX_PUMP_STORE_RETRIES) {
+                  return;
+                }
+                const backoffMs = Math.min(5_000, 50 * 2 ** (resignErrors - 1));
+                const keepResigning = await waitWebhookDelay(backoffMs, subAbort.signal);
+                if (!keepResigning) {
+                  return;
+                }
+              }
+            }
+            if (webhooksClosed || subAbort.signal.aborted) {
+              return;
+            }
             if (resigned === null || !resigned.ok || resigned.stop) {
               return;
             }
@@ -1391,17 +1452,30 @@ export async function createLeary<
       if (webhooksClosed || signal?.aborted) {
         break;
       }
-      const { response } = await drive(
-        {
-          cmd: "start_webhook_dispatch",
-          scope,
-          eventId,
-          ...(afterId !== null ? { afterId } : {}),
-          nowMs: now(),
-        },
-        signal,
-      );
-      const page = response as WebhookDispatchPage | null;
+      let page: WebhookDispatchPage | null = null;
+      let dispatchErrors = 0;
+      while (!webhooksClosed && !signal?.aborted) {
+        try {
+          const { response } = await drive(
+            {
+              cmd: "start_webhook_dispatch",
+              scope,
+              eventId,
+              ...(afterId !== null ? { afterId } : {}),
+              nowMs: now(),
+            },
+            signal,
+          );
+          page = response as WebhookDispatchPage | null;
+          break;
+        } catch (err) {
+          dispatchErrors += 1;
+          if (dispatchErrors > 3 || signal?.aborted || webhooksClosed) {
+            throw err;
+          }
+          await waitWebhookDelay(50 * 2 ** (dispatchErrors - 1), signal);
+        }
+      }
       if (page === null || !page.ok) {
         throw new Error(page?.error ?? "webhook dispatch failed");
       }
@@ -1583,6 +1657,7 @@ export async function createLeary<
           capabilities,
           undefined,
           notifyEventAppended,
+          snapshotSubscriptionPump,
           cancelSubscriptionPump,
           verifySlotPool,
           "abort",
@@ -1679,6 +1754,7 @@ export async function createLeary<
               capabilities,
               signal,
               notifyEventAppended,
+              snapshotSubscriptionPump,
               cancelSubscriptionPump,
               verifySlotPool,
               fairKey,
@@ -1692,6 +1768,7 @@ export async function createLeary<
                 capabilities,
                 signal,
                 notifyEventAppended,
+                snapshotSubscriptionPump,
                 cancelSubscriptionPump,
                 verifySlotPool,
                 fairKey,
@@ -2345,10 +2422,20 @@ interface FairSlotPool {
  * Bounded concurrency pool with round-robin fairness across waiter keys so one tenant's
  * slow endpoints cannot starve another tenant behind a deep FIFO burst.
  */
-function createFairSlotPool(maxConcurrent: number): FairSlotPool {
+function createFairSlotPool(maxConcurrent: number, maxQueued?: number): FairSlotPool {
   let inFlight = 0;
+  let queuedTotal = 0;
   const queues = new Map<string, Array<() => void>>();
+  const queuedKeys = new Set<string>();
   const keyOrder: string[] = [];
+
+  const removeKeyFromOrder = (key: string): void => {
+    queuedKeys.delete(key);
+    const idx = keyOrder.indexOf(key);
+    if (idx !== -1) {
+      keyOrder.splice(idx, 1);
+    }
+  };
 
   const grantNext = (): boolean => {
     while (keyOrder.length > 0) {
@@ -2359,13 +2446,16 @@ function createFairSlotPool(maxConcurrent: number): FairSlotPool {
       const bucket = queues.get(key);
       if (bucket === undefined || bucket.length === 0) {
         queues.delete(key);
+        queuedKeys.delete(key);
         continue;
       }
       const next = bucket.shift();
+      queuedTotal -= 1;
       if (bucket.length > 0) {
         keyOrder.push(key);
       } else {
         queues.delete(key);
+        queuedKeys.delete(key);
       }
       if (next !== undefined) {
         next();
@@ -2383,6 +2473,10 @@ function createFairSlotPool(maxConcurrent: number): FairSlotPool {
       if (inFlight < maxConcurrent) {
         inFlight += 1;
       } else {
+        if (maxQueued !== undefined && queuedTotal >= maxQueued) {
+          throw new Error("slot pool busy");
+        }
+        queuedTotal += 1;
         await new Promise<void>((resolve, reject) => {
           const grant = () => {
             if (signal !== undefined) {
@@ -2396,9 +2490,11 @@ function createFairSlotPool(maxConcurrent: number): FairSlotPool {
               const idx = bucket.indexOf(grant);
               if (idx !== -1) {
                 bucket.splice(idx, 1);
+                queuedTotal -= 1;
               }
               if (bucket.length === 0) {
                 queues.delete(key);
+                removeKeyFromOrder(key);
               }
             }
             reject(signal !== undefined ? abortError(signal) : new Error("aborted"));
@@ -2407,6 +2503,9 @@ function createFairSlotPool(maxConcurrent: number): FairSlotPool {
           if (bucket === undefined) {
             bucket = [];
             queues.set(key, bucket);
+          }
+          if (!queuedKeys.has(key)) {
+            queuedKeys.add(key);
             keyOrder.push(key);
           }
           bucket.push(grant);
@@ -2493,7 +2592,8 @@ async function executeEffect(
   capabilities: Map<string, CapabilityDefinition>,
   signal?: AbortSignal,
   onEventAppended?: (scope: EventScope, name: string, eventId: string) => void,
-  onSubscriptionDeleted?: (subscriptionId: string) => void,
+  onSubscriptionDeleteStart?: (subscriptionId: string) => AbortController | undefined,
+  onSubscriptionDeleted?: (subscriptionId: string, expectedAbort?: AbortController) => void,
   verifySlotPool?: FairSlotPool,
   fairKey = "default",
 ): Promise<Record<string, unknown>> {
@@ -2597,9 +2697,10 @@ async function executeEffect(
       if (subscriptionStore === undefined) {
         throw new Error("webhook subscription store not configured");
       }
+      const preDeleteAbort = onSubscriptionDeleteStart?.(effect.id);
       const deleted = await subscriptionStore.subscriptionDelete(effect.id);
-      if (deleted) {
-        onSubscriptionDeleted?.(effect.id);
+      if (deleted && preDeleteAbort !== undefined) {
+        onSubscriptionDeleted?.(effect.id, preDeleteAbort);
       }
       return {
         kind: "subscription_deleted",

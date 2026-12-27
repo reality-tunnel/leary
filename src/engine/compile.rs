@@ -363,6 +363,7 @@ impl Engine {
             next_step_id: 0,
             pending: HashMap::new(),
             verify_rate: BTreeMap::new(),
+            verify_caller_rate: BTreeMap::new(),
         })
     }
 }

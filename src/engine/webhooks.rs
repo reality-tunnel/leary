@@ -21,15 +21,17 @@ use crate::store::{
 };
 use crate::time::format_iso8601;
 use crate::webhook::{
-    UrlValidationError, ct_eq, decode_whsec, derive_subscription_id, derive_verification_key,
-    is_valid_webhook_id, parse_https_url, sign_webhook, validate_callback_url,
+    UrlValidationError, ct_eq, decode_whsec, derive_delivery_webhook_id, derive_subscription_id,
+    derive_verification_key, is_valid_webhook_id, parse_https_url, sign_webhook,
+    validate_callback_url,
 };
 
 const MAX_SUBSCRIPTION_ARGS_BYTES: usize = 16 * 1024;
+const MAX_DISPATCH_SUB_PAGE: usize = 128;
 const MAX_REPLAY_POLL_BYTES: usize = 1_500_000;
 const MAX_CAS_RETRIES: u8 = 3;
 const VERIFY_RATE_WINDOW_MS: u64 = 60_000;
-const MAX_TRACKED_VERIFY_HOSTS: usize = 256;
+const MAX_TRACKED_VERIFY_ENTRIES: usize = 256;
 
 impl Engine {
     pub(super) fn start_event_subscribe(
@@ -275,7 +277,7 @@ impl Engine {
             ));
         }
 
-        if !self.allow_and_record_verify_attempt(&state.url_host, state.now_ms) {
+        if !self.allow_and_record_verify_attempt(&state.caller, &state.url_host, state.now_ms) {
             return StepOutput::done(json_rpc_error_with_data(
                 state.rpc_id,
                 ERR_RESOURCE_EXHAUSTED,
@@ -473,16 +475,19 @@ impl Engine {
             has_more,
         );
         let start_cursor = compute_active_cursor(state.cursor.as_deref(), &filtered);
-        // Random 48-bit initial version (< 2^53 JS safe int) prevents delete+recreate ABA races.
-        let base_ver = (Uuid::new_v4().as_u128() as u64 & 0x0000_ffff_ffff_ffff).max(1);
+        // Random 48-bit initial version & generation (< 2^53 JS safe int) prevent delete+recreate
+        // ABA and cross-generation outcome corruption.
+        let base_ver = random_safe_id();
         let new_version = if base_ver == state.prior_version {
             base_ver.saturating_add(1)
         } else {
             base_ver
         };
+        let generation = random_safe_id();
         let record = WebhookSubscriptionRecord {
             id: state.sub_id.clone(),
             version: new_version,
+            generation,
             caller: state.caller.clone(),
             scope: state.caller.event_scope(),
             event_name: state.event_name.clone(),
@@ -532,7 +537,7 @@ impl Engine {
         existing: WebhookSubscriptionRecord,
         result: EffectResult,
     ) -> StepOutput {
-        let (safe_cursor, truncated) = match result {
+        let (events, event_cursors, cursor, truncated, has_more, invalid_cursor) = match result {
             EffectResult::EventsPolled {
                 events,
                 event_cursors,
@@ -540,28 +545,14 @@ impl Engine {
                 truncated,
                 has_more,
                 invalid_cursor,
-            } => {
-                if invalid_cursor {
-                    (existing.cursor.clone(), false)
-                } else {
-                    let filtered = self.filter_polled_events(
-                        &state.event_name,
-                        events,
-                        event_cursors,
-                        cursor,
-                        truncated,
-                        has_more,
-                    );
-                    if filtered.events.is_empty() && !filtered.has_more {
-                        (filtered.cursor, filtered.truncated)
-                    } else {
-                        (
-                            compute_active_cursor(Some(&existing.cursor), &filtered),
-                            filtered.truncated,
-                        )
-                    }
-                }
-            }
+            } => (
+                events,
+                event_cursors,
+                cursor,
+                truncated,
+                has_more,
+                invalid_cursor,
+            ),
             _ => {
                 return StepOutput::done(json_rpc_error(
                     state.rpc_id,
@@ -571,6 +562,72 @@ impl Engine {
             }
         };
 
+        // Stored cursor became invalid (e.g. event store reset): reset to current head with truncated=true.
+        if invalid_cursor {
+            let effect = Effect::EventPoll {
+                scope: state.caller.event_scope(),
+                name: state.event_name.clone(),
+                arguments: state.arguments.clone(),
+                after_cursor: None,
+                max_age_ms: None,
+                now_ms: state.now_ms,
+                limit: 1,
+                max_bytes: self.max_event_poll_bytes.min(MAX_REPLAY_POLL_BYTES),
+            };
+            return self.park(
+                PendingStep::WebhookSubscribeRefreshResetPoll {
+                    state: Box::new(state),
+                    existing: Box::new(existing),
+                },
+                effect,
+            );
+        }
+
+        let filtered = self.filter_polled_events(
+            &state.event_name,
+            events,
+            event_cursors,
+            cursor,
+            truncated,
+            has_more,
+        );
+        let (safe_cursor, out_truncated) = if filtered.events.is_empty() && !filtered.has_more {
+            (filtered.cursor, filtered.truncated)
+        } else {
+            (
+                compute_active_cursor(Some(&existing.cursor), &filtered),
+                filtered.truncated,
+            )
+        };
+        self.persist_webhook_refresh(state, existing, safe_cursor, out_truncated)
+    }
+
+    pub(super) fn handle_webhook_subscribe_refresh_reset_polled(
+        &mut self,
+        state: WebhookSubscribeState,
+        existing: WebhookSubscriptionRecord,
+        result: EffectResult,
+    ) -> StepOutput {
+        let head_cursor = match result {
+            EffectResult::EventsPolled { cursor, .. } => cursor,
+            _ => {
+                return StepOutput::done(json_rpc_error(
+                    state.rpc_id,
+                    ERR_INTERNAL,
+                    "unexpected effect result",
+                ));
+            }
+        };
+        self.persist_webhook_refresh(state, existing, head_cursor, true)
+    }
+
+    fn persist_webhook_refresh(
+        &mut self,
+        state: WebhookSubscribeState,
+        existing: WebhookSubscriptionRecord,
+        safe_cursor: String,
+        truncated: bool,
+    ) -> StepOutput {
         let prior_status = build_delivery_status(&existing);
         let secret_changed = !ct_eq(existing.secret.as_bytes(), state.secret.as_bytes());
         let (previous_secret, previous_secret_until_ms) = if secret_changed {
@@ -599,6 +656,7 @@ impl Engine {
         let updated = WebhookSubscriptionRecord {
             id: existing.id,
             version: expected_version.saturating_add(1),
+            generation: existing.generation,
             caller: existing.caller,
             scope: existing.scope,
             event_name: existing.event_name,
@@ -846,8 +904,8 @@ impl Engine {
     }
 
     /// Finds one page of matching webhook subscription IDs to wake for a persisted event.
-    /// Returns only IDs (never duplicated payload bodies) so dispatch stays bounded under the
-    /// Wasm ABI limit; each subscription pump delivers strictly in cursor order.
+    /// Returns only IDs (never duplicated payload bodies) and bounds subscription page size
+    /// under the 4 MiB Wasm ABI limit; each subscription pump delivers strictly in cursor order.
     pub fn start_webhook_dispatch(
         &mut self,
         scope: EventScope,
@@ -930,7 +988,8 @@ impl Engine {
             };
 
         let event_name = stored.record.name.clone();
-        let limit = self.max_wake_batch;
+        // Bound inbound SubscriptionFindMatching page so maxWakeBatch cannot exceed 4 MiB ABI.
+        let limit = self.max_wake_batch.min(MAX_DISPATCH_SUB_PAGE);
         self.park(
             PendingStep::WebhookDispatchSubs {
                 stored,
@@ -1138,7 +1197,7 @@ impl Engine {
     }
 
     pub(super) fn handle_webhook_replay_polled(
-        &self,
+        &mut self,
         sub: WebhookSubscriptionRecord,
         after_cursor: String,
         now_ms: u64,
@@ -1167,14 +1226,27 @@ impl Engine {
                 }));
             }
         };
+
+        // Stored cursor became invalid (e.g. event store reset): fetch fresh head cursor and
+        // emit a signed `gap` delivery with `resetCursor: true` so the subscription recovers.
         if invalid_cursor {
-            return StepOutput::done(json!({
-                "ok": true,
-                "stop": true,
-                "delivery": null,
-                "hasMore": false,
-                "nextCursor": null,
-            }));
+            let effect = Effect::EventPoll {
+                scope: sub.scope.clone(),
+                name: sub.event_name.clone(),
+                arguments: sub.arguments.clone(),
+                after_cursor: None,
+                max_age_ms: None,
+                now_ms,
+                limit: 1,
+                max_bytes: self.max_event_poll_bytes.min(MAX_REPLAY_POLL_BYTES),
+            };
+            return self.park(
+                PendingStep::WebhookReplayResetPoll {
+                    subscription: Box::new(sub),
+                    now_ms,
+                },
+                effect,
+            );
         }
 
         let filtered = self.filter_polled_events(
@@ -1187,9 +1259,23 @@ impl Engine {
         );
 
         if filtered.truncated {
-            let gap_cursor = compute_active_cursor(Some(&after_cursor), &filtered);
-            let delivery = build_prepared_gap_delivery(&sub, &gap_cursor, now_ms, &self.webhooks);
-            let more_after_gap = !filtered.events.is_empty() || filtered.has_more;
+            let mut gap_cursor = compute_active_cursor(Some(&after_cursor), &filtered);
+            if gap_cursor == after_cursor {
+                gap_cursor = filtered.cursor.clone();
+            }
+            if gap_cursor == after_cursor {
+                return StepOutput::done(json!({
+                    "ok": true,
+                    "stop": true,
+                    "delivery": null,
+                    "hasMore": false,
+                    "nextCursor": null,
+                }));
+            }
+            let delivery =
+                build_prepared_gap_delivery(&sub, &gap_cursor, false, now_ms, &self.webhooks);
+            let more_after_gap =
+                (!filtered.events.is_empty() && gap_cursor != filtered.cursor) || filtered.has_more;
             return StepOutput::done(json!({
                 "ok": true,
                 "stop": false,
@@ -1228,6 +1314,41 @@ impl Engine {
             "delivery": null,
             "hasMore": filtered.has_more,
             "nextCursor": filtered.cursor,
+        }))
+    }
+
+    pub(super) fn handle_webhook_replay_reset_polled(
+        &self,
+        sub: WebhookSubscriptionRecord,
+        now_ms: u64,
+        result: EffectResult,
+    ) -> StepOutput {
+        let head_cursor = match result {
+            EffectResult::EventsPolled { cursor, .. } if !cursor.is_empty() => cursor,
+            EffectResult::EventsPolled { .. } => {
+                return StepOutput::done(json!({
+                    "ok": true,
+                    "stop": true,
+                    "delivery": null,
+                    "hasMore": false,
+                    "nextCursor": null,
+                }));
+            }
+            _ => {
+                return StepOutput::done(json!({
+                    "ok": false,
+                    "error": "unexpected effect result",
+                }));
+            }
+        };
+        let delivery =
+            build_prepared_gap_delivery(&sub, &head_cursor, true, now_ms, &self.webhooks);
+        StepOutput::done(json!({
+            "ok": true,
+            "stop": false,
+            "delivery": delivery,
+            "hasMore": false,
+            "nextCursor": head_cursor,
         }))
     }
 
@@ -1317,13 +1438,39 @@ impl Engine {
         attempt: u32,
         now_ms: u64,
     ) -> StepOutput {
+        self.start_webhook_record_outcome_with_options(
+            subscription_id,
+            event_cursor,
+            None,
+            false,
+            status,
+            error,
+            attempt,
+            now_ms,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "sans-IO ABI entry point")]
+    pub fn start_webhook_record_outcome_with_options(
+        &mut self,
+        subscription_id: String,
+        event_cursor: String,
+        expected_generation: Option<u64>,
+        reset_cursor: bool,
+        status: Option<u16>,
+        error: Option<WebhookErrorCategory>,
+        attempt: u32,
+        now_ms: u64,
+    ) -> StepOutput {
         self.last_now_ms = now_ms;
         if subscription_id.is_empty() {
             return StepOutput::done(json!({ "ok": false, "error": "missing subscriptionId" }));
         }
         let state = WebhookOutcomeState {
             subscription_id: subscription_id.clone(),
+            expected_generation,
             event_cursor,
+            reset_cursor,
             status,
             error,
             attempt,
@@ -1340,7 +1487,7 @@ impl Engine {
 
     pub(super) fn handle_webhook_outcome_loaded(
         &mut self,
-        state: WebhookOutcomeState,
+        mut state: WebhookOutcomeState,
         result: EffectResult,
     ) -> StepOutput {
         let mut sub = match result {
@@ -1365,6 +1512,21 @@ impl Engine {
             }
         };
 
+        // Guard against stale outcomes committing onto a newly recreated subscription instance.
+        if let Some(expected_gen) = state.expected_generation {
+            if sub.generation != expected_gen {
+                return StepOutput::done(json!({
+                    "ok": true,
+                    "stop": true,
+                    "retry": false,
+                    "retryDelayMs": null,
+                    "suspended": false,
+                }));
+            }
+        } else {
+            state.expected_generation = Some(sub.generation);
+        }
+
         let expected_version = sub.version;
         let mut retry = false;
         let mut retry_delay_ms: Option<u64> = None;
@@ -1374,11 +1536,11 @@ impl Engine {
             sub.last_error = None;
             sub.failed_since_ms = None;
             sub.consecutive_failures = 0;
-            advance_watermark(&mut sub.cursor, &state.event_cursor);
+            apply_watermark(&mut sub.cursor, &state.event_cursor, state.reset_cursor);
         } else if state.error.is_none() && matches!(state.status, Some(410 | 413)) {
             // 410 Gone and 413 Payload Too Large abandon this single delivery without penalizing
             // or suspending the subscription itself.
-            advance_watermark(&mut sub.cursor, &state.event_cursor);
+            apply_watermark(&mut sub.cursor, &state.event_cursor, state.reset_cursor);
         } else {
             let category = state.error.unwrap_or(match state.status {
                 Some(400..=499) => WebhookErrorCategory::Http4xx,
@@ -1397,7 +1559,7 @@ impl Engine {
                 retry_delay_ms = Some(webhook_retry_delay_ms(state.attempt));
             } else {
                 // Retries exhausted: abandon this event for watermark purposes.
-                advance_watermark(&mut sub.cursor, &state.event_cursor);
+                apply_watermark(&mut sub.cursor, &state.event_cursor, state.reset_cursor);
             }
         }
 
@@ -1578,35 +1740,35 @@ impl Engine {
         }
     }
 
-    fn allow_and_record_verify_attempt(&mut self, host: &str, now_ms: u64) -> bool {
+    fn allow_and_record_verify_attempt(
+        &mut self,
+        caller: &Caller,
+        host: &str,
+        now_ms: u64,
+    ) -> bool {
         let cutoff = now_ms.saturating_sub(VERIFY_RATE_WINDOW_MS);
-        let cap = self.webhooks.max_verifications_per_host_per_minute as usize;
-        if let Some(window) = self.verify_rate.get_mut(host) {
-            while window.front().is_some_and(|ts| *ts <= cutoff) {
-                window.pop_front();
-            }
-            if window.len() >= cap {
-                return false;
-            }
-            window.push_back(now_ms);
-            return true;
+        let host_cap = self.webhooks.max_verifications_per_host_per_minute as usize;
+        let caller_cap = host_cap.saturating_mul(2).max(host_cap);
+        let caller_key = canonical_json_str(&json!([caller.tenant, caller.subject]));
+
+        if !check_rate_bucket(&mut self.verify_rate, host, cutoff, host_cap) {
+            return false;
         }
-        if self.verify_rate.len() >= MAX_TRACKED_VERIFY_HOSTS {
-            self.verify_rate.retain(|_, w| {
-                while w.front().is_some_and(|ts| *ts <= cutoff) {
-                    w.pop_front();
-                }
-                !w.is_empty()
-            });
-            if self.verify_rate.len() >= MAX_TRACKED_VERIFY_HOSTS
-                && let Some(oldest_key) = self.verify_rate.keys().next().cloned()
-            {
-                self.verify_rate.remove(&oldest_key);
-            }
+        if !check_rate_bucket(
+            &mut self.verify_caller_rate,
+            &caller_key,
+            cutoff,
+            caller_cap,
+        ) {
+            return false;
         }
-        let mut window = VecDeque::with_capacity(cap.min(16));
-        window.push_back(now_ms);
-        self.verify_rate.insert(host.to_owned(), window);
+        record_rate_bucket(&mut self.verify_rate, host, now_ms, host_cap);
+        record_rate_bucket(
+            &mut self.verify_caller_rate,
+            &caller_key,
+            now_ms,
+            caller_cap,
+        );
         true
     }
 
@@ -1635,6 +1797,53 @@ enum SanitizedWebhookEvent {
     Allowed(Value),
     Denied,
     Gap,
+}
+
+/// Checks whether `key` has capacity under `cap` within the active rate window without ever
+/// evicting an active entry (refusing new keys if all 256 active slots are occupied).
+fn check_rate_bucket(
+    table: &mut BTreeMap<String, VecDeque<u64>>,
+    key: &str,
+    cutoff: u64,
+    cap: usize,
+) -> bool {
+    if let Some(window) = table.get_mut(key) {
+        while window.front().is_some_and(|ts| *ts <= cutoff) {
+            window.pop_front();
+        }
+        return window.len() < cap;
+    }
+    if table.len() >= MAX_TRACKED_VERIFY_ENTRIES {
+        table.retain(|_, w| {
+            while w.front().is_some_and(|ts| *ts <= cutoff) {
+                w.pop_front();
+            }
+            !w.is_empty()
+        });
+        if table.len() >= MAX_TRACKED_VERIFY_ENTRIES {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_rate_bucket(
+    table: &mut BTreeMap<String, VecDeque<u64>>,
+    key: &str,
+    now_ms: u64,
+    cap: usize,
+) {
+    if let Some(window) = table.get_mut(key) {
+        window.push_back(now_ms);
+        return;
+    }
+    let mut window = VecDeque::with_capacity(cap.min(16));
+    window.push_back(now_ms);
+    table.insert(key.to_owned(), window);
+}
+
+fn random_safe_id() -> u64 {
+    (Uuid::new_v4().as_u128() as u64 & 0x0000_ffff_ffff_ffff).max(1)
 }
 
 fn is_valid_webhook_cursor(cursor: &str) -> bool {
@@ -1746,9 +1955,9 @@ fn build_prepared_event_delivery(
         .filter(|b| b.len() <= cfg.max_body_bytes)
     });
     let Some(body) = body else {
-        return build_prepared_gap_delivery(sub, event_cursor, now_ms, cfg);
+        return build_prepared_gap_delivery(sub, event_cursor, false, now_ms, cfg);
     };
-    let webhook_id = format!("msg_{}", Uuid::new_v4().simple());
+    let webhook_id = derive_delivery_webhook_id(&sub.id, sub.generation, event_cursor, false);
     let secrets = active_signing_secrets(sub, now_ms);
     let headers = build_webhook_headers(
         &webhook_id,
@@ -1760,10 +1969,12 @@ fn build_prepared_event_delivery(
     .ok()?;
     Some(json!({
         "subscriptionId": sub.id,
+        "generation": sub.generation,
         "fairKey": sub.scope.tenant.as_deref().or(sub.scope.subject.as_deref()).unwrap_or(&sub.id),
         "url": sub.url,
         "webhookId": webhook_id,
         "eventCursor": event_cursor,
+        "resetCursor": false,
         "headers": headers,
         "body": body,
         "isGap": false,
@@ -1774,6 +1985,7 @@ fn build_prepared_event_delivery(
 fn build_prepared_gap_delivery(
     sub: &WebhookSubscriptionRecord,
     gap_cursor: &str,
+    reset_cursor: bool,
     now_ms: u64,
     cfg: &CompiledWebhookConfig,
 ) -> Option<Value> {
@@ -1782,7 +1994,7 @@ fn build_prepared_gap_delivery(
         "cursor": gap_cursor,
     }))
     .ok()?;
-    let webhook_id = format!("msg_gap_{}", Uuid::new_v4().simple());
+    let webhook_id = derive_delivery_webhook_id(&sub.id, sub.generation, gap_cursor, true);
     let secrets = active_signing_secrets(sub, now_ms);
     let headers = build_webhook_headers(
         &webhook_id,
@@ -1794,10 +2006,12 @@ fn build_prepared_gap_delivery(
     .ok()?;
     Some(json!({
         "subscriptionId": sub.id,
+        "generation": sub.generation,
         "fairKey": sub.scope.tenant.as_deref().or(sub.scope.subject.as_deref()).unwrap_or(&sub.id),
         "url": sub.url,
         "webhookId": webhook_id,
         "eventCursor": gap_cursor,
+        "resetCursor": reset_cursor,
         "headers": headers,
         "body": body,
         "isGap": true,
@@ -1805,8 +2019,12 @@ fn build_prepared_gap_delivery(
     }))
 }
 
-fn advance_watermark(current: &mut String, candidate: &str) {
+fn apply_watermark(current: &mut String, candidate: &str, reset_cursor: bool) {
     if candidate.is_empty() {
+        return;
+    }
+    if reset_cursor {
+        *current = candidate.to_owned();
         return;
     }
     match (current.parse::<u64>(), candidate.parse::<u64>()) {

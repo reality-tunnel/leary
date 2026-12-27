@@ -18,6 +18,7 @@ pub(crate) struct ParsedHttpsUrl {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) path: String,
+    pub(crate) query: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,8 +133,10 @@ pub(crate) fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, &'static str>
         return Err("webhook URL authority must be a host without credentials");
     }
     let tail = &rest[auth_end..];
-    let path_end = tail.find('?').unwrap_or(tail.len());
-    let raw_path = &tail[..path_end];
+    let (raw_path, query) = match tail.find('?') {
+        Some(idx) => (&tail[..idx], Some(tail[idx + 1..].to_owned())),
+        None => (tail, None),
+    };
     let path = if raw_path.is_empty() {
         "/".to_owned()
     } else if !raw_path.starts_with('/') {
@@ -146,7 +149,12 @@ pub(crate) fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, &'static str>
     }
 
     let (host, port) = parse_authority(authority)?;
-    Ok(ParsedHttpsUrl { host, port, path })
+    Ok(ParsedHttpsUrl {
+        host,
+        port,
+        path,
+        query,
+    })
 }
 
 /// Validates a client-supplied callback URL against syntax, static IP/localhost SSRF checks,
@@ -210,7 +218,7 @@ pub(crate) fn derive_subscription_id(
     format!("sub_{}", &digest[..32])
 }
 
-/// Deterministic verification cache key over `(principal, canonical_host, port, path)`.
+/// Deterministic verification cache key over `(principal, canonical_host, port, path, query)`.
 pub(crate) fn derive_verification_key(caller: &Caller, parsed: &ParsedHttpsUrl) -> String {
     let key = serde_json::json!([
         "mcp-vfy/v1",
@@ -218,10 +226,34 @@ pub(crate) fn derive_verification_key(caller: &Caller, parsed: &ParsedHttpsUrl) 
         caller.subject,
         parsed.host,
         parsed.port,
-        parsed.path
+        parsed.path,
+        parsed.query
     ]);
     let digest = hex::encode(Sha256::digest(canonical_json_str(&key).as_bytes()));
     format!("vfy_{}", &digest[..32])
+}
+
+/// Deterministic `webhook-id` for an event or gap delivery so receivers can deduplicate
+/// across retries, re-polls, and restarts.
+pub(crate) fn derive_delivery_webhook_id(
+    subscription_id: &str,
+    generation: u64,
+    event_cursor: &str,
+    is_gap: bool,
+) -> String {
+    let key = serde_json::json!([
+        "mcp-msg/v1",
+        subscription_id,
+        generation,
+        event_cursor,
+        is_gap
+    ]);
+    let digest = hex::encode(Sha256::digest(canonical_json_str(&key).as_bytes()));
+    if is_gap {
+        format!("msg_gap_{}", &digest[..32])
+    } else {
+        format!("msg_{}", &digest[..32])
+    }
 }
 
 /// Validates a Standard Webhooks `webhook-id` (ASCII letters, digits, `_`, `-`; no `.` or CTL).
@@ -480,6 +512,7 @@ mod tests {
                     host: String::new(),
                     port: 443,
                     path: "/".to_owned(),
+                    query: None,
                 }),
             ];
         assert_eq!(

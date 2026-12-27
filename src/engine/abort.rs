@@ -167,6 +167,7 @@ fn collect_abort_state(
         | PendingStep::WebhookSubscribeVerifyStored(_)
         | PendingStep::WebhookSubscribeInitialPoll(_)
         | PendingStep::WebhookSubscribeRefreshPoll { .. }
+        | PendingStep::WebhookSubscribeRefreshResetPoll { .. }
         | PendingStep::WebhookSubscribePersist { .. }
         | PendingStep::WebhookUnsubscribeLoad { .. }
         | PendingStep::WebhookUnsubscribeDelete { .. }
@@ -174,6 +175,7 @@ fn collect_abort_state(
         | PendingStep::WebhookDispatchSubs { .. }
         | PendingStep::WebhookReplayLoad { .. }
         | PendingStep::WebhookReplayPoll { .. }
+        | PendingStep::WebhookReplayResetPoll { .. }
         | PendingStep::WebhookResignLoad { .. }
         | PendingStep::WebhookOutcomeLoad(_)
         | PendingStep::WebhookOutcomePersist { .. }

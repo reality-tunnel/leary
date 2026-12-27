@@ -5081,4 +5081,369 @@ test("SEP-3415 webhook resilience: CAS races, 400-event replay, unsubscribe/expi
   } finally {
     v2.closeWebhooks();
   }
+
+  // 6. Write-failing outcome store must NOT endlessly re-POST (Opus R2 B1).
+  const roInner = new InMemoryStore();
+  let roPostCount = 0;
+  let roErrors = 0;
+  const roStore = {
+    taskGet: (id: string) => roInner.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      roInner.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => roInner.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => roInner.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => roInner.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => roInner.eventPoll(q),
+    subscriptionGet: (id: string) => roInner.subscriptionGet(id),
+    subscriptionPutIfVersion: (
+      expectedVersion: number,
+      record: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      maxPerCaller: number,
+      nowMs: number,
+    ) => {
+      if (expectedVersion > 0) {
+        throw new Error("read-only replica: writes disabled");
+      }
+      return roInner.subscriptionPutIfVersion(expectedVersion, record, maxPerCaller, nowMs);
+    },
+    subscriptionDelete: (id: string) => roInner.subscriptionDelete(id),
+    subscriptionCount: (caller: Caller, nowMs: number) => roInner.subscriptionCount(caller, nowMs),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      roInner.subscriptionFindMatching(e, s, n, l, a),
+    verificationGet: (k: string, n: number) => roInner.verificationGet(k, n),
+    verificationPut: (k: string, u: number) => roInner.verificationPut(k, u),
+  };
+  const roLeary = await createLeary({
+    name: "ro-outcome",
+    version: "0.1.0",
+    wasm,
+    store: roStore,
+    subscriptionStore: roStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      roPostCount += 1;
+      return { status: 200, body: "ok" };
+    },
+    onWebhookError: () => {
+      roErrors += 1;
+    },
+    events,
+    tools: {},
+  });
+  try {
+    await roLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://ro.example.com/cb", secret: makeSecret() },
+      },
+    });
+    await roLeary.flushWebhooks();
+    await roLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1 });
+    await roLeary.flushWebhooks();
+    assert.equal(roPostCount, 1, "write-failing outcome store must never re-POST the event");
+    assert.ok(roErrors >= 1);
+  } finally {
+    roLeary.closeWebhooks();
+  }
+
+  // 7. Stale outcome CAS retry cannot corrupt a recreated subscription's cursor or status (Neon R2 B3).
+  const genInner = new InMemoryStore();
+  let holdGenPut = false;
+  const genHeld: { release: (() => void) | null } = { release: null };
+  let genPutEntered: (() => void) | null = null;
+  const genStore = {
+    taskGet: (id: string) => genInner.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      genInner.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => genInner.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => genInner.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => genInner.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => genInner.eventPoll(q),
+    subscriptionGet: (id: string) => Promise.resolve(genInner.subscriptionGet(id)),
+    subscriptionPutIfVersion: async (
+      expectedVersion: number,
+      record: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      maxPerCaller: number,
+      nowMs: number,
+    ) => {
+      if (expectedVersion > 0 && holdGenPut) {
+        holdGenPut = false;
+        const wait = new Promise<void>((resolve) => {
+          genHeld.release = resolve;
+        });
+        genPutEntered?.();
+        genPutEntered = null;
+        await wait;
+        genHeld.release = null;
+      }
+      return genInner.subscriptionPutIfVersion(expectedVersion, record, maxPerCaller, nowMs);
+    },
+    subscriptionDelete: (id: string) => Promise.resolve(genInner.subscriptionDelete(id)),
+    subscriptionCount: (caller: Caller, nowMs: number) =>
+      Promise.resolve(genInner.subscriptionCount(caller, nowMs)),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      Promise.resolve(genInner.subscriptionFindMatching(e, s, n, l, a)),
+    verificationGet: (k: string, n: number) => Promise.resolve(genInner.verificationGet(k, n)),
+    verificationPut: (k: string, u: number) => Promise.resolve(genInner.verificationPut(k, u)),
+  };
+  const genDelivered: number[] = [];
+  const genLeary = await createLeary({
+    name: "gen-guard",
+    version: "0.1.0",
+    wasm,
+    store: genStore,
+    subscriptionStore: genStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      genDelivered.push((parsed["data"] as { n: number }).n);
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    const cb = "https://gen.example.com/cb";
+    await genLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1 });
+    await genLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 2 });
+    await genLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    await genLeary.flushWebhooks();
+
+    const waitPut = new Promise<void>((resolve) => {
+      genPutEntered = resolve;
+    });
+    holdGenPut = true;
+    await genLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 3 });
+    await waitPut;
+
+    // Unsubscribe & recreate with cursor "0" while old outcome for event 3 is paused!
+    await genLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/unsubscribe",
+      params: { name: "work.ev", delivery: { url: cb } },
+    });
+    genDelivered.length = 0;
+    await genLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s }, cursor: "0" },
+    });
+    genHeld.release?.();
+    await genLeary.flushWebhooks();
+    assert.deepEqual(
+      genDelivered,
+      [1, 2, 3],
+      "stale outcome from previous subscription generation must not advance recreated cursor",
+    );
+  } finally {
+    genLeary.closeWebhooks();
+  }
+
+  // 8. Custom store omitting eventCursors does not infinite-loop gap envelopes (Neon R2 B4),
+  //    invalid stored cursor recovers via gap/reset (Opus R2 SF1), query strings are preserved in
+  //    verification cache (Neon R2 SF2), and verify_rate cannot be evicted by decoys (Neon R2 B1).
+  const noCursorsInner = new InMemoryStore();
+  let forceInvalidCursorOnce = false;
+  const customStore = {
+    taskGet: (id: string) => noCursorsInner.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      noCursorsInner.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => noCursorsInner.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => noCursorsInner.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) =>
+      noCursorsInner.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => {
+      if (forceInvalidCursorOnce && q.afterCursor !== null && q.afterCursor !== undefined) {
+        forceInvalidCursorOnce = false;
+        return { events: [], cursor: "", truncated: false, hasMore: false, invalidCursor: true };
+      }
+      const res = noCursorsInner.eventPoll(q);
+      return {
+        events: res.events,
+        cursor: res.cursor,
+        truncated: res.truncated ?? false,
+        hasMore: res.hasMore ?? false,
+        invalidCursor: res.invalidCursor ?? false,
+      };
+    },
+    subscriptionGet: (id: string) => noCursorsInner.subscriptionGet(id),
+    subscriptionPutIfVersion: (
+      v: number,
+      r: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      m: number,
+      n: number,
+    ) => noCursorsInner.subscriptionPutIfVersion(v, r, m, n),
+    subscriptionDelete: (id: string) => noCursorsInner.subscriptionDelete(id),
+    subscriptionCount: (c: Caller, n: number) => noCursorsInner.subscriptionCount(c, n),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      noCursorsInner.subscriptionFindMatching(e, s, n, l, a),
+    verificationGet: (k: string, n: number) => noCursorsInner.verificationGet(k, n),
+    verificationPut: (k: string, u: number) => noCursorsInner.verificationPut(k, u),
+  };
+  const gapMsgs: Array<Record<string, unknown>> = [];
+  let verifyAttemptsVictim = 0;
+  let verifyAttemptsQueryB = 0;
+  const edgeClock = { now: 1_700_000_000_000 };
+  const edgeLeary = await createLeary({
+    name: "edge-r2",
+    version: "0.1.0",
+    wasm,
+    store: customStore,
+    subscriptionStore: customStore,
+    now: () => edgeClock.now,
+    maxEventPollBytes: 1_024,
+    webhooks: {
+      maxVerificationsPerHostPerMinute: 2,
+      maxSubscriptionsPerCaller: 10,
+    },
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        if (req.url.includes("victim.example.com")) {
+          verifyAttemptsVictim += 1;
+          return { status: 403 };
+        }
+        if (req.url.includes("dest=b")) {
+          verifyAttemptsQueryB += 1;
+          return { status: 403 };
+        }
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      gapMsgs.push(parsed);
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    await edgeLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1, blob: "x".repeat(2_000) });
+    await edgeLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 2 });
+    const s = makeSecret();
+    await edgeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://gap.example.com/cb", secret: s },
+        cursor: "0",
+      },
+    });
+    await edgeLeary.flushWebhooks();
+    assert.ok(gapMsgs.length <= 2, `expected bounded deliveries, got ${gapMsgs.length}`);
+
+    gapMsgs.length = 0;
+    forceInvalidCursorOnce = true;
+    await edgeLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 3 });
+    await edgeLeary.flushWebhooks();
+    assert.equal(gapMsgs[0]?.["type"], "gap");
+
+    const qa = await edgeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://router.example.com/hook?dest=a", secret: s },
+      },
+    });
+    assert.ok(qa?.["result"]);
+    const qb = await edgeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://router.example.com/hook?dest=b", secret: s },
+      },
+    });
+    assert.ok(qb);
+    assert.equal(verifyAttemptsQueryB, 1);
+    assert.equal((qb["error"] as Record<string, unknown>)["code"], -32027);
+
+    for (let i = 0; i < 3; i++) {
+      await edgeLeary.handleRequest(
+        { subject: `v-${i}`, tenant: "t-v" },
+        {
+          jsonrpc: "2.0",
+          id: 10 + i,
+          method: "events/subscribe",
+          params: {
+            name: "work.ev",
+            delivery: { mode: "webhook", url: "https://victim.example.com/cb", secret: s },
+          },
+        },
+      );
+    }
+    assert.equal(verifyAttemptsVictim, 2);
+    for (let d = 0; d < 260; d++) {
+      await edgeLeary.handleRequest(
+        { subject: `decoy-${d}`, tenant: `td-${d}` },
+        {
+          jsonrpc: "2.0",
+          id: 100 + d,
+          method: "events/subscribe",
+          params: {
+            name: "work.ev",
+            delivery: {
+              mode: "webhook",
+              url: `https://zz${String(d).padStart(3, "0")}.decoy.example/cb`,
+              secret: s,
+            },
+          },
+        },
+      );
+    }
+    const postDecoy = await edgeLeary.handleRequest(
+      { subject: "v-after", tenant: "t-v-after" },
+      {
+        jsonrpc: "2.0",
+        id: 999,
+        method: "events/subscribe",
+        params: {
+          name: "work.ev",
+          delivery: { mode: "webhook", url: "https://victim.example.com/cb", secret: s },
+        },
+      },
+    );
+    assert.ok(postDecoy);
+    assert.equal(verifyAttemptsVictim, 2, "decoy hosts must never evict active victim rate bucket");
+    assert.equal((postDecoy["error"] as Record<string, unknown>)["code"], -32025);
+  } finally {
+    edgeLeary.closeWebhooks();
+  }
 });

@@ -122,6 +122,10 @@ pub(super) enum PendingStep {
         state: Box<WebhookSubscribeState>,
         existing: Box<WebhookSubscriptionRecord>,
     },
+    WebhookSubscribeRefreshResetPoll {
+        state: Box<WebhookSubscribeState>,
+        existing: Box<WebhookSubscriptionRecord>,
+    },
     WebhookSubscribePersist {
         state: Box<WebhookSubscribeState>,
         reply: Box<WebhookSubscribeReply>,
@@ -158,6 +162,10 @@ pub(super) enum PendingStep {
         after_cursor: String,
         now_ms: u64,
     },
+    WebhookReplayResetPoll {
+        subscription: Box<WebhookSubscriptionRecord>,
+        now_ms: u64,
+    },
     WebhookResignLoad {
         webhook_id: String,
         body: String,
@@ -181,30 +189,39 @@ pub(super) enum PendingStep {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepPool {
+    General,
+    Subscribe,
+    Background,
+}
+
 impl PendingStep {
-    pub(super) fn is_background_step(&self) -> bool {
-        matches!(
-            self,
+    pub(super) fn pool(&self) -> StepPool {
+        match self {
+            Self::WebhookSubscribeLoad(_)
+            | Self::WebhookSubscribeVerifyCheck(_)
+            | Self::WebhookSubscribeQuotaCheck(_)
+            | Self::WebhookSubscribeVerifyPost { .. }
+            | Self::WebhookSubscribeVerifyStored(_)
+            | Self::WebhookSubscribeInitialPoll(_)
+            | Self::WebhookSubscribeRefreshPoll { .. }
+            | Self::WebhookSubscribeRefreshResetPoll { .. }
+            | Self::WebhookSubscribePersist { .. } => StepPool::Subscribe,
             Self::EventStreamOpen { .. }
-                | Self::EventStreamPoll { .. }
-                | Self::WebhookSubscribeLoad(_)
-                | Self::WebhookSubscribeVerifyCheck(_)
-                | Self::WebhookSubscribeQuotaCheck(_)
-                | Self::WebhookSubscribeVerifyPost { .. }
-                | Self::WebhookSubscribeVerifyStored(_)
-                | Self::WebhookSubscribeInitialPoll(_)
-                | Self::WebhookSubscribeRefreshPoll { .. }
-                | Self::WebhookSubscribePersist { .. }
-                | Self::WebhookDispatchEvent { .. }
-                | Self::WebhookDispatchSubs { .. }
-                | Self::WebhookReplayLoad { .. }
-                | Self::WebhookReplayPoll { .. }
-                | Self::WebhookResignLoad { .. }
-                | Self::WebhookOutcomeLoad(_)
-                | Self::WebhookOutcomePersist { .. }
-                | Self::WebhookTerminateLoad { .. }
-                | Self::WebhookTerminateDelete { .. }
-        )
+            | Self::EventStreamPoll { .. }
+            | Self::WebhookDispatchEvent { .. }
+            | Self::WebhookDispatchSubs { .. }
+            | Self::WebhookReplayLoad { .. }
+            | Self::WebhookReplayPoll { .. }
+            | Self::WebhookReplayResetPoll { .. }
+            | Self::WebhookResignLoad { .. }
+            | Self::WebhookOutcomeLoad(_)
+            | Self::WebhookOutcomePersist { .. }
+            | Self::WebhookTerminateLoad { .. }
+            | Self::WebhookTerminateDelete { .. } => StepPool::Background,
+            _ => StepPool::General,
+        }
     }
 
     pub(super) fn busy_response(&self) -> Value {
@@ -232,11 +249,14 @@ impl PendingStep {
             | Self::WebhookSubscribeVerifyStored(s)
             | Self::WebhookSubscribeInitialPoll(s)
             | Self::WebhookSubscribeVerifyPost { state: s, .. }
-            | Self::WebhookSubscribeRefreshPoll { state: s, .. } => crate::mcp::json_rpc_error(
-                s.rpc_id.clone(),
-                crate::mcp::ERR_INTERNAL,
-                "too many active steps",
-            ),
+            | Self::WebhookSubscribeRefreshPoll { state: s, .. }
+            | Self::WebhookSubscribeRefreshResetPoll { state: s, .. } => {
+                crate::mcp::json_rpc_error(
+                    s.rpc_id.clone(),
+                    crate::mcp::ERR_INTERNAL,
+                    "too many active steps",
+                )
+            }
             Self::EventStreamOpen { rpc_id, .. } => serde_json::json!({
                 "ok": false,
                 "error": crate::mcp::json_rpc_error(
@@ -293,6 +313,7 @@ impl PendingStep {
             | Self::WebhookDispatchSubs { .. }
             | Self::WebhookReplayLoad { .. }
             | Self::WebhookReplayPoll { .. }
+            | Self::WebhookReplayResetPoll { .. }
             | Self::WebhookResignLoad { .. }
             | Self::WebhookOutcomeLoad(_)
             | Self::WebhookOutcomePersist { .. }
@@ -400,7 +421,9 @@ pub(super) struct WebhookSubscribeReply {
 
 pub(super) struct WebhookOutcomeState {
     pub(super) subscription_id: String,
+    pub(super) expected_generation: Option<u64>,
     pub(super) event_cursor: String,
+    pub(super) reset_cursor: bool,
     pub(super) status: Option<u16>,
     pub(super) error: Option<WebhookErrorCategory>,
     pub(super) attempt: u32,

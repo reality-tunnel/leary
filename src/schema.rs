@@ -26,7 +26,6 @@ const MAX_TOTAL_REGEX_NFA_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_REGEX_DFA_BYTES: usize = 64 * 1024;
 const MAX_REGEX_DFA_BYTES: usize = 256 * 1024;
 const MAX_TOTAL_EVAL_DFA_BYTES: usize = 1024 * 1024;
-const MAX_DFA_CACHES_PER_EVAL: usize = 32;
 const MAX_COMPILE_DEPTH: usize = 96;
 const MAX_EVAL_DEPTH: usize = 128;
 const MAX_NODES: usize = 4_096;
@@ -100,7 +99,6 @@ impl CompiledRegex {
             let cache = ctx.regex_caches.get_or_create_dfa(
                 self.id,
                 dfa,
-                self.dfa_capacity,
                 self.nfa_states,
                 &mut ctx.budget,
             )?;
@@ -135,7 +133,10 @@ impl CompiledRegex {
             }
 
             match res {
-                Ok(matched) => return Ok(matched.is_some()),
+                Ok(matched) => {
+                    ctx.regex_caches.update_dfa_mem(self.id, mem_after);
+                    return Ok(matched.is_some());
+                }
                 Err(_) => {
                     ctx.regex_caches.retire_dfa(self.id);
                 }
@@ -156,67 +157,95 @@ impl CompiledRegex {
 }
 
 struct DfaCacheSlot {
-    regex_id: usize,
     cache: hybrid_dfa::Cache,
-    dfa_capacity: usize,
+    live_bytes: usize,
     last_used: u64,
 }
 
 #[derive(Default)]
 struct RegexCaches {
-    dfa_slots: Vec<DfaCacheSlot>,
-    total_dfa_capacity: usize,
+    /// Indexed directly by dense `CompiledRegex::id` (`0..MAX_REGEXES_PER_SCHEMA`).
+    dfa_slots: Vec<Option<DfaCacheSlot>>,
+    total_live_dfa_bytes: usize,
     use_clock: u64,
     gave_up_ids: HashSet<usize>,
     pikevm_cache: Option<(usize, pikevm::Cache)>,
 }
 
 impl RegexCaches {
+    fn evict_until_within(&mut self, target_max: usize, keep_id: Option<usize>) {
+        while self.total_live_dfa_bytes > target_max {
+            let mut lru: Option<(usize, u64)> = None;
+            for (idx, maybe_slot) in self.dfa_slots.iter().enumerate() {
+                if keep_id == Some(idx) {
+                    continue;
+                }
+                if let Some(slot) = maybe_slot
+                    && lru.is_none_or(|(_, ts)| slot.last_used < ts)
+                {
+                    lru = Some((idx, slot.last_used));
+                }
+            }
+            let Some((victim, _)) = lru else {
+                break;
+            };
+            if let Some(evicted) = self.dfa_slots[victim].take() {
+                self.total_live_dfa_bytes =
+                    self.total_live_dfa_bytes.saturating_sub(evicted.live_bytes);
+            }
+        }
+    }
+
     fn get_or_create_dfa(
         &mut self,
         regex_id: usize,
         dfa: &HybridDfa,
-        dfa_capacity: usize,
         nfa_states: usize,
         budget: &mut usize,
     ) -> Result<&mut hybrid_dfa::Cache, EvalLimit> {
         self.use_clock = self.use_clock.wrapping_add(1);
         let now = self.use_clock;
-        if let Some(pos) = self.dfa_slots.iter().position(|s| s.regex_id == regex_id) {
-            let slot = &mut self.dfa_slots[pos];
-            slot.last_used = now;
-            return Ok(&mut slot.cache);
-        }
-        charge(budget, (nfa_states / 2).max(128))?;
-        while !self.dfa_slots.is_empty()
-            && (self.dfa_slots.len() >= MAX_DFA_CACHES_PER_EVAL
-                || self.total_dfa_capacity.saturating_add(dfa_capacity) > MAX_TOTAL_EVAL_DFA_BYTES)
-        {
-            let mut lru_idx = 0usize;
-            for (idx, slot) in self.dfa_slots.iter().enumerate().skip(1) {
-                if slot.last_used < self.dfa_slots[lru_idx].last_used {
-                    lru_idx = idx;
-                }
+        if self.dfa_slots.get(regex_id).is_none_or(Option::is_none) {
+            charge(budget, (nfa_states / 2).max(128))?;
+            let cache = hybrid_dfa::Cache::new(dfa);
+            let init_bytes = cache.memory_usage();
+            self.evict_until_within(MAX_TOTAL_EVAL_DFA_BYTES.saturating_sub(init_bytes), None);
+            if self.dfa_slots.len() <= regex_id {
+                self.dfa_slots.resize_with(regex_id + 1, || None);
             }
-            let evicted = self.dfa_slots.swap_remove(lru_idx);
-            self.total_dfa_capacity = self.total_dfa_capacity.saturating_sub(evicted.dfa_capacity);
+            self.total_live_dfa_bytes = self.total_live_dfa_bytes.saturating_add(init_bytes);
+            self.dfa_slots[regex_id] = Some(DfaCacheSlot {
+                cache,
+                live_bytes: init_bytes,
+                last_used: now,
+            });
         }
-        self.dfa_slots.push(DfaCacheSlot {
-            regex_id,
+        let slot = self.dfa_slots[regex_id].get_or_insert_with(|| DfaCacheSlot {
             cache: hybrid_dfa::Cache::new(dfa),
-            dfa_capacity,
+            live_bytes: 0,
             last_used: now,
         });
-        self.total_dfa_capacity = self.total_dfa_capacity.saturating_add(dfa_capacity);
-        let last = self.dfa_slots.len().saturating_sub(1);
-        Ok(&mut self.dfa_slots[last].cache)
+        slot.last_used = now;
+        Ok(&mut slot.cache)
+    }
+
+    fn update_dfa_mem(&mut self, regex_id: usize, mem_after: usize) {
+        if let Some(Some(slot)) = self.dfa_slots.get_mut(regex_id) {
+            let old = slot.live_bytes;
+            slot.live_bytes = mem_after;
+            self.total_live_dfa_bytes = self
+                .total_live_dfa_bytes
+                .saturating_sub(old)
+                .saturating_add(mem_after);
+        }
+        self.evict_until_within(MAX_TOTAL_EVAL_DFA_BYTES, Some(regex_id));
     }
 
     fn retire_dfa(&mut self, regex_id: usize) {
         self.gave_up_ids.insert(regex_id);
-        if let Some(pos) = self.dfa_slots.iter().position(|s| s.regex_id == regex_id) {
-            let removed = self.dfa_slots.swap_remove(pos);
-            self.total_dfa_capacity = self.total_dfa_capacity.saturating_sub(removed.dfa_capacity);
+        if let Some(removed) = self.dfa_slots.get_mut(regex_id).and_then(Option::take) {
+            self.total_live_dfa_bytes =
+                self.total_live_dfa_bytes.saturating_sub(removed.live_bytes);
         }
     }
 
@@ -1843,10 +1872,10 @@ fn take_hex_u16(
     Some((val, raw))
 }
 
-/// Translates ECMA-262 regex constructs (`.`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\b`/`\B`, `\0`,
+/// Translates ECMA-262 regex constructs (`.`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\b`, `\0`,
 /// `\cX`, UTF-16 surrogate pairs, empty classes `[]`/`[^]`, character-class range hyphens, and
-/// Rust-only class operators) while rejecting Rust-only inline flags/escapes and bounding
-/// quantifier/pattern complexity.
+/// Rust-only class operators) while rejecting `\B` and Rust-only inline flags/escapes and
+/// bounding quantifier/pattern complexity.
 fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err(SchemaError(
@@ -1938,13 +1967,7 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
                     };
                 }
                 Some('B') => {
-                    out.push_str(if in_class { r"\B" } else { r"(?-u:\B)" });
-                    is_assertion = !in_class;
-                    class_state = if class_state == ClassState::RangeDash {
-                        ClassState::AfterRange
-                    } else {
-                        ClassState::Atom
-                    };
+                    return Err(SchemaError("unsupported regex escape `\\B`".to_owned()));
                 }
                 Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => {
                     out.push_str(r"\x00");
@@ -1969,8 +1992,8 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
                         ClassState::Atom
                     };
                 }
-                Some('a') => {
-                    return Err(SchemaError("unsupported regex escape `\\a`".to_owned()));
+                Some(esc @ ('a' | 'A' | 'z')) => {
+                    return Err(SchemaError(format!("unsupported regex escape `\\{esc}`")));
                 }
                 Some('x') => {
                     if chars.peek() == Some(&'{') {
@@ -2295,7 +2318,7 @@ fn compile_regex(
     let base_dfa_cfg = hybrid_dfa::Config::new()
         .skip_cache_capacity_check(false)
         .minimum_cache_clear_count(Some(1))
-        .minimum_bytes_per_state(Some(16));
+        .minimum_bytes_per_state(None);
     let min_cache = base_dfa_cfg
         .get_minimum_cache_capacity(&nfa)
         .unwrap_or(usize::MAX);
@@ -2951,6 +2974,8 @@ mod tests {
         assert!(Validator::compile(&json!({ "pattern": r"^\U00000041$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^\pL$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^\a$" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"\Afoo\z" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"\B" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^{0}abc" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^?abc" })).is_err());
         // Standard ECMA-262 escapes (\0, \cA, surrogate pairs) and Unicode property classes.
@@ -3014,6 +3039,51 @@ mod tests {
             thrash_v
                 .as_ref()
                 .is_some_and(|v| !v.is_valid(&json!(thrash_input)))
+        );
+        // Spaced-thrash padding cannot keep the lazy DFA alive past the cache-clear bound.
+        let spaced_pat = r"^(?:[01]|-)*1(?:-*[01!#%')+/3579;=?ACEGIKMOQSUWY_acegikmoqsuwy{}]){20}(?:-*[01!#%')+/3579;=?ACEGIKMOQSUWY_acegikmoqsuwy{}]?){220}2$";
+        let spaced_v = Validator::compile(&json!({ "type": "string", "pattern": spaced_pat })).ok();
+        let mut sx: u32 = 7;
+        let mut spaced_input = String::with_capacity(200_000);
+        for _ in 0..10_000 {
+            sx ^= sx << 13;
+            sx ^= sx >> 17;
+            sx ^= sx << 5;
+            spaced_input.push_str("-----------------");
+            spaced_input.push(if sx & 1 != 0 { '1' } else { '0' });
+        }
+        assert!(
+            spaced_v
+                .as_ref()
+                .is_some_and(|v| !v.is_valid(&json!(spaced_input)))
+        );
+        // Many distinct normal patterns across large row batches stay warm in the live-byte
+        // DFA cache pool without thrashing LRU eviction.
+        let mut forty_props = serde_json::Map::new();
+        for i in 0..40 {
+            forty_props.insert(
+                format!("f{i}"),
+                json!({ "type": "string", "pattern": format!("^p{i}-[a-z0-9]{{4,12}}$") }),
+            );
+        }
+        let forty_v = Validator::compile(&json!({
+            "type": "array",
+            "items": { "type": "object", "properties": forty_props }
+        }))
+        .ok();
+        let forty_rows: Vec<Value> = (0..1_000)
+            .map(|row| {
+                let mut obj = serde_json::Map::new();
+                for i in 0..40 {
+                    obj.insert(format!("f{i}"), json!(format!("p{i}-val{row}")));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        assert!(
+            forty_v
+                .as_ref()
+                .is_some_and(|v| v.is_valid(&Value::Array(forty_rows)))
         );
         // Repeated identical patterns (e.g. 50 UUID fields) deduplicate cleanly.
         let mut uuid_props = serde_json::Map::new();

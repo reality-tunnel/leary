@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Number, Value};
@@ -11,6 +12,7 @@ use serde_json::{Map, Number, Value};
 const MAX_REGEX_PATTERN_BYTES: usize = 2_048;
 const MAX_REGEX_REPEAT: u64 = 256;
 const MAX_REGEX_COMPLEXITY: u64 = 512;
+const UNICODE_PROP_WEIGHT: u64 = 32;
 const MAX_REGEXES_PER_SCHEMA: usize = 128;
 const MAX_TOTAL_REGEX_COMPLEXITY: u64 = 4_096;
 const MAX_REGEX_NFA_BYTES: usize = 512 * 1024;
@@ -72,18 +74,16 @@ struct CompiledRegex {
     regex: Regex,
     /// Base complexity (`>= 1`) charged proportionally to input bytes.
     complexity: usize,
-    /// True when the pattern can thrash the lazy DFA on long strings (`> 512 B`) and spill to PikeVM.
-    dfa_risk: bool,
+    /// True when high suffix complexity (`> 140`) follows an unbounded/unanchored prefix and can
+    /// spill the lazy DFA into PikeVM across batches of strings.
+    tail_risk: bool,
 }
 
 impl CompiledRegex {
     fn is_match(&self, text: &str, budget: &mut usize) -> Result<bool, EvalLimit> {
         let len = text.len();
-        let byte_cost = if self.dfa_risk && len > 512 {
-            len.saturating_mul(self.complexity) / 4
-        } else {
-            len.saturating_mul(self.complexity) / 32
-        };
+        let divisor = if self.tail_risk { 4 } else { 32 };
+        let byte_cost = len.saturating_mul(self.complexity) / divisor;
         charge(budget, 1usize.saturating_add(byte_cost))?;
         Ok(self.regex.is_match(text))
     }
@@ -158,7 +158,7 @@ struct ObjectNode {
     const_value: Option<Value>,
     min_length: Option<u64>,
     max_length: Option<u64>,
-    pattern: Option<CompiledRegex>,
+    pattern: Option<Arc<CompiledRegex>>,
     minimum: Option<Decimal>,
     maximum: Option<Decimal>,
     exclusive_minimum: Option<Decimal>,
@@ -166,7 +166,7 @@ struct ObjectNode {
     multiple_of: Option<Decimal>,
     /// BTreeMap keeps lookup O(log P) while preserving deterministic traversal order across builds.
     properties: BTreeMap<String, usize>,
-    pattern_properties: Vec<(CompiledRegex, usize)>,
+    pattern_properties: Vec<(Arc<CompiledRegex>, usize)>,
     additional_properties: Option<usize>,
     required: Vec<String>,
     property_names: Option<usize>,
@@ -343,6 +343,7 @@ impl Validator {
             draft,
             nodes: Vec::new(),
             refs: HashMap::new(),
+            regex_cache: HashMap::new(),
             regex_count: 0,
             regex_complexity_total: 0,
         };
@@ -934,18 +935,27 @@ struct Compiler<'a> {
     /// Memoizes compiled subschemas by `&Value` address inside `root_doc` so `$ref` and
     /// `$defs` validation share the exact same node id without double-counting `MAX_NODES`.
     refs: HashMap<usize, usize>,
+    /// Deduplicates identical pattern strings within one schema so repeated field patterns
+    /// (e.g. UUIDs) share a single compiled `Regex` and count once against regex caps.
+    regex_cache: HashMap<&'a str, Arc<CompiledRegex>>,
     regex_count: usize,
     regex_complexity_total: u64,
 }
 
 impl<'a> Compiler<'a> {
-    fn compile_schema_regex(&mut self, pattern: &str) -> Result<CompiledRegex, SchemaError> {
+    fn compile_schema_regex(
+        &mut self,
+        pattern: &'a str,
+    ) -> Result<Arc<CompiledRegex>, SchemaError> {
+        if let Some(cached) = self.regex_cache.get(pattern) {
+            return Ok(Arc::clone(cached));
+        }
         if self.regex_count >= MAX_REGEXES_PER_SCHEMA {
             return Err(SchemaError(
                 "schema exceeds maximum compiled regex count".to_owned(),
             ));
         }
-        let compiled = compile_regex(pattern)?;
+        let compiled = Arc::new(compile_regex(pattern)?);
         let next_total = self
             .regex_complexity_total
             .saturating_add(compiled.complexity as u64);
@@ -956,6 +966,7 @@ impl<'a> Compiler<'a> {
         }
         self.regex_count += 1;
         self.regex_complexity_total = next_total;
+        self.regex_cache.insert(pattern, Arc::clone(&compiled));
         Ok(compiled)
     }
     fn alloc(&mut self, node: Node) -> Result<usize, SchemaError> {
@@ -1401,17 +1412,48 @@ fn validate_id(val: &Value, is_root: bool) -> Result<(), SchemaError> {
     if let Some(rest) = after_scheme.strip_prefix("//") {
         let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..auth_end];
-        let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        let hostport = if let Some((userinfo, hp)) = authority.split_once('@') {
+            if userinfo.contains(['[', ']']) || hp.contains('@') {
+                return Err(SchemaError(format!("invalid $id `{s}`")));
+            }
+            hp
+        } else {
+            authority
+        };
         if let Some(ip_rest) = hostport.strip_prefix('[') {
             let Some((ip, after_ip)) = ip_rest.split_once(']') else {
                 return Err(SchemaError(format!("invalid $id `{s}`")));
             };
-            if ip.is_empty()
-                || !ip.contains(':')
-                || !ip
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
-            {
+            let is_ipv_future = ip
+                .strip_prefix(['v', 'V'])
+                .and_then(|r| r.split_once('.'))
+                .is_some_and(|(ver, addr)| {
+                    !ver.is_empty()
+                        && ver.bytes().all(|b| b.is_ascii_hexdigit())
+                        && !addr.is_empty()
+                        && addr.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(
+                                    b,
+                                    b'-' | b'.'
+                                        | b'_'
+                                        | b'~'
+                                        | b'!'
+                                        | b'$'
+                                        | b'&'
+                                        | b'\''
+                                        | b'('
+                                        | b')'
+                                        | b'*'
+                                        | b'+'
+                                        | b','
+                                        | b';'
+                                        | b'='
+                                        | b':'
+                                )
+                        })
+                });
+            if !is_ipv_future && ip.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(SchemaError(format!("invalid $id `{s}`")));
             }
             if !after_ip.is_empty() {
@@ -1653,13 +1695,12 @@ fn copy_fixed_hex(
 struct TranslatedPattern {
     source: String,
     complexity: u64,
-    has_unbounded_repeat: bool,
-    has_top_level_alt: bool,
+    post_unbounded: u64,
 }
 
 /// Translates ECMA-262 regex constructs (`.`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\b`/`\B`, empty
 /// classes `[]`/`[^]`, character-class range hyphens, and Rust-only class operators) while
-/// rejecting Rust-only inline flag groups and bounding quantifier/pattern complexity.
+/// rejecting Rust-only inline flag groups/escapes and bounding quantifier/pattern complexity.
 fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaError> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err(SchemaError(
@@ -1670,54 +1711,85 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut class_state = ClassState::Start;
+    let mut class_weight: u64 = 1;
     let mut group_weights: Vec<u64> = Vec::new();
     let mut last_atom_weight: u64 = 1;
+    let mut last_was_assertion = false;
     let mut total_complexity: u64 = 0;
     let mut has_unbounded_repeat = false;
+    let mut complexity_at_first_unbounded: u64 = 0;
     let mut has_top_level_alt = false;
 
-    let bump_atom = |total: &mut u64, groups: &mut [u64]| -> Result<(), SchemaError> {
-        *total = total.saturating_add(1);
-        if *total > MAX_REGEX_COMPLEXITY {
-            return Err(SchemaError(
-                "regex complexity exceeds safety budget".to_owned(),
-            ));
-        }
-        if let Some(top) = groups.last_mut() {
-            *top = top.saturating_add(1);
-        }
-        Ok(())
-    };
+    let bump_weight =
+        |total: &mut u64, groups: &mut [u64], weight: u64| -> Result<(), SchemaError> {
+            *total = total.saturating_add(weight);
+            if *total > MAX_REGEX_COMPLEXITY {
+                return Err(SchemaError(
+                    "regex complexity exceeds safety budget".to_owned(),
+                ));
+            }
+            if let Some(top) = groups.last_mut() {
+                *top = top.saturating_add(weight);
+            }
+            Ok(())
+        };
 
     while let Some(c) = chars.next() {
         if c == '\\' {
+            let mut atom_weight: u64 = 1;
+            let mut is_assertion = false;
             match chars.next() {
                 Some('d') => {
                     out.push_str("[0-9]");
-                    class_state = ClassState::Shorthand;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some('D') => {
                     out.push_str("[^0-9]");
-                    class_state = ClassState::Shorthand;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some('w') => {
                     out.push_str("[A-Za-z0-9_]");
-                    class_state = ClassState::Shorthand;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some('W') => {
                     out.push_str("[^A-Za-z0-9_]");
-                    class_state = ClassState::Shorthand;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some('s') => {
                     out.push_str(ECMA_SPACE_CLASS);
-                    class_state = ClassState::Shorthand;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some('S') => {
                     out.push_str(ECMA_NON_SPACE_CLASS);
-                    class_state = ClassState::Shorthand;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some('b') => {
                     out.push_str(if in_class { r"\x08" } else { r"(?-u:\b)" });
+                    is_assertion = !in_class;
                     class_state = if class_state == ClassState::RangeDash {
                         ClassState::AfterRange
                     } else {
@@ -1726,6 +1798,7 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                 }
                 Some('B') => {
                     out.push_str(if in_class { r"\B" } else { r"(?-u:\B)" });
+                    is_assertion = !in_class;
                     class_state = if class_state == ClassState::RangeDash {
                         ClassState::AfterRange
                     } else {
@@ -1759,11 +1832,27 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                         ClassState::Atom
                     };
                 }
+                Some('U') => {
+                    return Err(SchemaError("unsupported regex escape `\\U`".to_owned()));
+                }
                 Some(esc @ ('p' | 'P')) => {
+                    if chars.peek() != Some(&'{') {
+                        return Err(SchemaError(
+                            "unicode property escape must use `{...}`".to_owned(),
+                        ));
+                    }
                     out.push('\\');
                     out.push(esc);
                     copy_braced_escape(&mut chars, &mut out);
-                    class_state = ClassState::Shorthand;
+                    atom_weight = UNICODE_PROP_WEIGHT;
+                    if in_class {
+                        class_weight = class_weight.saturating_add(UNICODE_PROP_WEIGHT);
+                    }
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Shorthand
+                    };
                 }
                 Some(other) => {
                     out.push('\\');
@@ -1780,8 +1869,9 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                 }
             }
             if !in_class {
-                last_atom_weight = 1;
-                bump_atom(&mut total_complexity, &mut group_weights)?;
+                last_was_assertion = is_assertion;
+                last_atom_weight = atom_weight;
+                bump_weight(&mut total_complexity, &mut group_weights, atom_weight)?;
             }
             continue;
         }
@@ -1790,8 +1880,11 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             if c == ']' {
                 in_class = false;
                 class_state = ClassState::Start;
-                last_atom_weight = 1;
-                bump_atom(&mut total_complexity, &mut group_weights)?;
+                let w = class_weight.max(1);
+                class_weight = 1;
+                last_was_assertion = false;
+                last_atom_weight = w;
+                bump_weight(&mut total_complexity, &mut group_weights, w)?;
                 out.push(']');
                 continue;
             }
@@ -1814,15 +1907,17 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                     };
                 }
                 '-' => {
+                    let next_is_shorthand = peek_is_class_shorthand(&chars);
                     let can_be_range = class_state == ClassState::Atom
                         && chars.peek().is_some_and(|&next| next != ']')
-                        && !peek_is_class_shorthand(&chars);
+                        && !next_is_shorthand;
                     if can_be_range {
                         out.push('-');
                         class_state = ClassState::RangeDash;
                     } else {
                         out.push_str(r"\-");
                         class_state = match class_state {
+                            ClassState::Atom if next_is_shorthand => ClassState::RangeDash,
                             ClassState::RangeDash => ClassState::AfterRange,
                             ClassState::Shorthand => ClassState::RangeDash,
                             _ => ClassState::Atom,
@@ -1855,11 +1950,13 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                     } else {
                         r"[\x00&&\x01]"
                     });
+                    last_was_assertion = false;
                     last_atom_weight = 1;
-                    bump_atom(&mut total_complexity, &mut group_weights)?;
+                    bump_weight(&mut total_complexity, &mut group_weights, 1)?;
                 } else {
                     in_class = true;
                     class_state = ClassState::Start;
+                    class_weight = 1;
                     out.push('[');
                     if negated {
                         out.push('^');
@@ -1868,11 +1965,13 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             }
             '.' => {
                 out.push_str(ECMA_DOT_CLASS);
+                last_was_assertion = false;
                 last_atom_weight = 1;
-                bump_atom(&mut total_complexity, &mut group_weights)?;
+                bump_weight(&mut total_complexity, &mut group_weights, 1)?;
             }
             '(' => {
                 group_weights.push(0);
+                last_was_assertion = false;
                 last_atom_weight = 1;
                 out.push('(');
                 if chars.peek() == Some(&'?') {
@@ -1916,6 +2015,7 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             }
             ')' => {
                 let inner = group_weights.pop().unwrap_or(1).max(1);
+                last_was_assertion = false;
                 last_atom_weight = inner;
                 if let Some(top) = group_weights.last_mut() {
                     *top = top.saturating_add(inner);
@@ -1924,8 +2024,14 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             }
             '{' => {
                 if let Some((min, max_opt, raw)) = try_consume_quantifier(&mut chars) {
-                    if max_opt.is_none() {
+                    if last_was_assertion {
+                        return Err(SchemaError(
+                            "regex quantifier cannot follow assertion".to_owned(),
+                        ));
+                    }
+                    if max_opt.is_none() && !has_unbounded_repeat {
                         has_unbounded_repeat = true;
+                        complexity_at_first_unbounded = total_complexity;
                     }
                     let upper = max_opt.unwrap_or(min);
                     if min > MAX_REGEX_REPEAT || upper > MAX_REGEX_REPEAT {
@@ -1948,39 +2054,67 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                     out.push('{');
                     out.push_str(&raw);
                 } else {
+                    last_was_assertion = false;
                     last_atom_weight = 1;
-                    bump_atom(&mut total_complexity, &mut group_weights)?;
+                    bump_weight(&mut total_complexity, &mut group_weights, 1)?;
                     // Escape literal `{` so Rust `regex` never interprets spaces like `a{257 }`
                     // or `a{ 2 }` as repetition quantifiers.
                     out.push_str(r"\{");
                 }
             }
             '*' | '+' => {
-                has_unbounded_repeat = true;
+                if last_was_assertion {
+                    return Err(SchemaError(
+                        "regex quantifier cannot follow assertion".to_owned(),
+                    ));
+                }
+                if !has_unbounded_repeat {
+                    has_unbounded_repeat = true;
+                    complexity_at_first_unbounded = total_complexity;
+                }
                 out.push(c);
             }
             '?' => {
+                if last_was_assertion {
+                    return Err(SchemaError(
+                        "regex quantifier cannot follow assertion".to_owned(),
+                    ));
+                }
                 out.push(c);
             }
-            '^' | '$' | '|' => {
-                if c == '|' && group_weights.is_empty() {
+            '^' | '$' => {
+                last_was_assertion = true;
+                last_atom_weight = 1;
+                out.push(c);
+            }
+            '|' => {
+                if group_weights.is_empty() {
                     has_top_level_alt = true;
                 }
+                last_was_assertion = false;
                 last_atom_weight = 1;
                 out.push(c);
             }
             _ => {
+                last_was_assertion = false;
                 last_atom_weight = 1;
-                bump_atom(&mut total_complexity, &mut group_weights)?;
+                bump_weight(&mut total_complexity, &mut group_weights, 1)?;
                 out.push(c);
             }
         }
     }
+    let is_start_anchored = pattern.starts_with('^') && !has_top_level_alt;
+    let post_unbounded = if !is_start_anchored {
+        total_complexity
+    } else if has_unbounded_repeat {
+        total_complexity.saturating_sub(complexity_at_first_unbounded)
+    } else {
+        0
+    };
     Ok(TranslatedPattern {
         source: out,
         complexity: total_complexity,
-        has_unbounded_repeat,
-        has_top_level_alt,
+        post_unbounded,
     })
 }
 
@@ -1991,16 +2125,12 @@ fn compile_regex(pattern: &str) -> Result<CompiledRegex, SchemaError> {
         .dfa_size_limit(MAX_REGEX_DFA_BYTES)
         .build()
         .map_err(|err| SchemaError(format!("invalid or oversized regex pattern: {err}")))?;
-    // Unanchored patterns carry an implicit `(?s:.)*?` prefix, so either an unbounded repeat or
-    // lack of a start anchor with complexity > 12 can overflow the lazy DFA cache on long inputs.
-    let is_start_anchored = pattern.starts_with('^') && !translated.has_top_level_alt;
-    let dfa_risk =
-        (translated.has_unbounded_repeat || !is_start_anchored) && translated.complexity > 12;
     let complexity = usize::try_from(translated.complexity.max(1)).unwrap_or(usize::MAX);
+    let tail_risk = translated.post_unbounded > 140;
     Ok(CompiledRegex {
         regex,
         complexity,
-        dfa_risk,
+        tail_risk,
     })
 }
 
@@ -2439,9 +2569,16 @@ mod tests {
         // Root $id permits empty fragment per Draft 2020-12 §8.2.1 and rejects malformed URIs.
         assert!(Validator::compile(&json!({ "$id": "https://example.org/root#" })).is_ok());
         assert!(Validator::compile(&json!({ "$id": "https://[::1]:8080/schema" })).is_ok());
+        assert!(Validator::compile(&json!({ "$id": "https://[v1.a]/schema" })).is_ok());
         assert!(Validator::compile(&json!({ "$id": "https://example.org/%GG" })).is_err());
         assert!(Validator::compile(&json!({ "$id": "http://[broken" })).is_err());
         assert!(Validator::compile(&json!({ "$id": "https://[not-an-ip]/schema" })).is_err());
+        assert!(Validator::compile(&json!({ "$id": "https://[1:2]/schema" })).is_err());
+        assert!(Validator::compile(&json!({ "$id": "https://[:::]/schema" })).is_err());
+        assert!(Validator::compile(&json!({ "$id": "http://a@b@c/" })).is_err());
+        assert!(
+            Validator::compile(&json!({ "$id": "http://bad[auth@example.org/schema" })).is_err()
+        );
         assert!(Validator::compile(&json!({ "$id": "http://foo:badport/" })).is_err());
         assert!(Validator::compile(&json!({ "$id": "1invalid:abc" })).is_err());
         // Reject malformed trailing ### on $schema and mismatched subschema $schema.
@@ -2601,7 +2738,46 @@ mod tests {
         let d_dash_z =
             Validator::compile(&json!({ "type": "string", "pattern": r"^[\d--z]$" })).ok();
         assert!(d_dash_z.as_ref().is_some_and(|v| !v.is_valid(&json!("a"))));
+        let a_d_az =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^[a-\d-a-z]$" })).ok();
+        assert!(a_d_az.as_ref().is_some_and(|v| v.is_valid(&json!("m"))));
+        let neg_a_d_az =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^[^a-\d-a-z]$" })).ok();
+        assert!(
+            neg_a_d_az
+                .as_ref()
+                .is_some_and(|v| !v.is_valid(&json!("m")))
+        );
         assert!(Validator::compile(&json!({ "pattern": r"\x{3000}" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^\U00000041$" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^\pL$" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^{0}abc" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^?abc" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^\p{L}{22}$" })).is_err());
+        // Valid 1 MB base64 data URI passes comfortably under the uniform regex budget.
+        let data_uri_v = Validator::compile(&json!({
+            "type": "string",
+            "pattern": r"^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$"
+        }))
+        .ok();
+        let data_uri = format!("data:image/png;base64,{}", "A".repeat(1_000_000));
+        assert!(
+            data_uri_v
+                .as_ref()
+                .is_some_and(|v| v.is_valid(&json!(data_uri)))
+        );
+        // Repeated identical patterns (e.g. 50 UUID fields) deduplicate cleanly.
+        let mut uuid_props = serde_json::Map::new();
+        for i in 0..50 {
+            uuid_props.insert(
+                format!("id{i}"),
+                json!({
+                    "type": "string",
+                    "pattern": r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                }),
+            );
+        }
+        assert!(Validator::compile(&json!({ "type": "object", "properties": uuid_props })).is_ok());
         // Spaces inside `{...}` are literal text, not Rust repetition quantifiers.
         let sp_q = Validator::compile(&json!({ "type": "string", "pattern": r"^a{257 }$" })).ok();
         assert!(

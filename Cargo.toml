@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 base64 = "0.23.1"
 hex = "0.4.3"
-jsonschema = { version = "0.67.0", default-features = false }
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode"] }
 oxc_allocator = "=0.159.0"
 oxc_ast = "=0.159.0"
 oxc_parser = { version = "=0.159.0", default-features = false }

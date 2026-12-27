@@ -297,15 +297,8 @@ pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> V
 
 pub(crate) fn build_validator(
     schema: &Value,
-) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
-    const MAX_REGEX_BYTES: usize = 64 * 1024;
-    jsonschema::options()
-        .with_pattern_options(
-            jsonschema::PatternOptions::regex()
-                .size_limit(MAX_REGEX_BYTES)
-                .dfa_size_limit(MAX_REGEX_BYTES),
-        )
-        .build(schema)
+) -> Result<crate::schema::Validator, crate::schema::SchemaError> {
+    crate::schema::Validator::compile(schema)
 }
 
 pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {

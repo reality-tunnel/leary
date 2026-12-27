@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::{CapabilityError, Effect, EffectResult, Engine, StepOutput};
 use crate::mcp::{ERR_INTERNAL, json_rpc_error};
-use crate::store::{Caller, EventPollQuery, Store};
+use crate::store::{Caller, EventPollQuery, Store, WebhookSubscriptionStore};
 
 const MAX_INLINE_WAKE_DEPTH: usize = 4;
 
@@ -69,7 +69,63 @@ pub fn execute_store_effect(
         Effect::EventGet { scope, event_id } => EffectResult::Event {
             event: store.event_get(&scope, &event_id),
         },
-        call @ Effect::CallCapability { .. } => return Err(Box::new(call)),
+        other => return Err(Box::new(other)),
+    })
+}
+
+/// Answers a webhook subscription persistence [`Effect`] from `subscriptions`, handing back
+/// non-subscription effects (`Err`) for the caller.
+pub fn execute_subscription_effect(
+    subscriptions: &impl WebhookSubscriptionStore,
+    effect: Effect,
+) -> Result<EffectResult, Box<Effect>> {
+    Ok(match effect {
+        Effect::SubscriptionGet { id } => EffectResult::Subscription {
+            subscription: subscriptions.subscription_get(&id).map(Box::new),
+        },
+        Effect::SubscriptionPutIfVersion {
+            expected_version,
+            subscription,
+            max_per_caller,
+            now_ms,
+        } => EffectResult::SubscriptionPut {
+            status: subscriptions.subscription_put_if_version(
+                expected_version,
+                *subscription,
+                max_per_caller,
+                now_ms,
+            ),
+        },
+        Effect::SubscriptionDelete { id } => EffectResult::SubscriptionDeleted {
+            deleted: subscriptions.subscription_delete(&id),
+        },
+        Effect::SubscriptionCount { caller, now_ms } => EffectResult::SubscriptionCount {
+            count: subscriptions.subscription_count(&caller, now_ms),
+        },
+        Effect::SubscriptionFindMatching {
+            event_name,
+            scope,
+            now_ms,
+            limit,
+            after_id,
+        } => EffectResult::Subscriptions(subscriptions.subscription_find_matching(
+            &event_name,
+            &scope,
+            now_ms,
+            limit,
+            after_id.as_deref(),
+        )),
+        Effect::VerificationGet { key, now_ms } => EffectResult::Verification {
+            verified: subscriptions.verification_get(&key, now_ms),
+        },
+        Effect::VerificationPut {
+            key,
+            verified_until_ms,
+        } => {
+            subscriptions.verification_put(key, verified_until_ms);
+            EffectResult::VerificationStored
+        }
+        other => return Err(Box::new(other)),
     })
 }
 

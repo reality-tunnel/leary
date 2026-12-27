@@ -1,8 +1,24 @@
 import type { EventDefinition, Infer, Schema } from "./guest.js";
 import { WasmBridge } from "./wasm.js";
+import {
+  createNodeWebhookDeliverer,
+  type WebhookDeliverer,
+  type WebhookDeliveryResponse,
+  type WebhookErrorCategory,
+} from "./webhook.js";
 
 export { createHttpHandler, type HttpEventStreamInfo, type HttpHandlerOptions } from "./http.js";
 export { defineEvents } from "./guest.js";
+export {
+  createNodeWebhookDeliverer,
+  isGloballyRoutableIp,
+  type NodeWebhookDelivererOptions,
+  type ResolvedAddress,
+  type WebhookDeliverer,
+  type WebhookDeliveryRequest,
+  type WebhookDeliveryResponse,
+  type WebhookErrorCategory,
+} from "./webhook.js";
 export type {
   ElicitResult,
   EmittedEventReceipt,
@@ -183,6 +199,96 @@ export interface LearyStore {
   eventGet(scope: EventScope, eventId: string): Awaitable<StoredEvent | null>;
 }
 
+export type SubscriptionPutStatus = "ok" | "conflict" | "quota_exceeded";
+
+export interface WebhookSubscriptionRecord {
+  id: string;
+  version: number;
+  generation: number;
+  caller: Caller;
+  scope: EventScope;
+  eventName: string;
+  arguments?: unknown;
+  url: string;
+  secret: string;
+  previousSecret?: string;
+  previousSecretUntilMs?: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs?: number | null;
+  cursor: string;
+  active: boolean;
+  verified: boolean;
+  lastDeliveryAtMs?: number;
+  lastError?: WebhookErrorCategory;
+  failedSinceMs?: number;
+  consecutiveFailures: number;
+}
+
+export interface WebhookSubscriptionPage {
+  subscriptions: WebhookSubscriptionRecord[];
+  hasMore: boolean;
+}
+
+/**
+ * Optional persistence port for SEP-3415 webhook subscriptions (`events/subscribe`).
+ * Required only when at least one event advertises `"webhook"` delivery; `InMemoryStore`
+ * implements both `LearyStore` and `WebhookSubscriptionStore`.
+ */
+export interface WebhookSubscriptionStore {
+  subscriptionGet(id: string): Awaitable<WebhookSubscriptionRecord | null>;
+  /**
+   * Conditionally writes `record`:
+   * - `expectedVersion === 0`: creates or replaces an expired subscription; returns `"conflict"`
+   *   if a live record already exists, or `"quota_exceeded"` if `caller` holds `>= maxPerCaller`
+   *   live subscriptions at `nowMs`.
+   * - `expectedVersion > 0`: updates only if the record exists, is not expired at `nowMs`, and
+   *   its stored `version === expectedVersion`; otherwise returns `"conflict"`.
+   */
+  subscriptionPutIfVersion(
+    expectedVersion: number,
+    record: WebhookSubscriptionRecord,
+    maxPerCaller: number,
+    nowMs: number,
+  ): Awaitable<SubscriptionPutStatus>;
+  subscriptionDelete(id: string): Awaitable<boolean>;
+  /** Counts live (non-expired at `nowMs`) subscriptions belonging to `caller`. */
+  subscriptionCount(caller: Caller, nowMs: number): Awaitable<number>;
+  /**
+   * Active, verified, non-expired subscriptions for `eventName` in `scope`, ordered strictly by
+   * `id > afterId`.
+   */
+  subscriptionFindMatching(
+    eventName: string,
+    scope: EventScope,
+    nowMs: number,
+    limit: number,
+    afterId: string | null,
+  ): Awaitable<WebhookSubscriptionPage>;
+  verificationGet(key: string, nowMs: number): Awaitable<boolean>;
+  verificationPut(key: string, verifiedUntilMs: number): Awaitable<void>;
+}
+
+export interface WebhookConfig {
+  defaultTtlMs?: number;
+  minTtlMs?: number;
+  maxTtlMs?: number;
+  allowNoExpiry?: boolean;
+  maxSubscriptionsPerCaller?: number;
+  verificationTtlMs?: number;
+  secretRotationGraceMs?: number;
+  allowedUrlPrefixes?: readonly string[];
+  requireAllowlist?: boolean;
+  maxDeliveryAttempts?: number;
+  suspendAfterFailures?: number;
+  maxBodyBytes?: number;
+  maxVerificationsPerHostPerMinute?: number;
+}
+
+export interface WebhookDispatchResult {
+  queued: number;
+}
+
 export interface VmLimits {
   maxSteps?: number;
   maxHeapBytes?: number;
@@ -352,7 +458,31 @@ export interface LearyOptions<
    * immediately without waiting for this interval.
    */
   streamPollIntervalMs?: number;
+  webhooks?: WebhookConfig;
   store?: LearyStore;
+  /**
+   * Persistence port for webhook subscriptions (`events/subscribe`). Defaults to `store` when
+   * `store` implements `WebhookSubscriptionStore` (as `InMemoryStore` does).
+   */
+  subscriptionStore?: WebhookSubscriptionStore;
+  /**
+   * Outbound HTTPS POST transport for webhook verification and event delivery. Defaults to
+   * `createNodeWebhookDeliverer()` (SSRF IP-pinned Node/Bun HTTPS). Pass a custom deliverer on
+   * runtimes without `node:https` (such as Cloudflare Workers) or in tests.
+   */
+  deliverWebhook?: WebhookDeliverer;
+  /**
+   * Offloads outbound webhook dispatch when an event is appended (pass `{ scope, eventId }` to
+   * `dispatchWebhooks`). When omitted, matching webhooks deliver in-process with per-subscription
+   * FIFO ordering and exponential retry backoff.
+   */
+  onWebhookDispatch?: (event: { scope: EventScope; eventId: string }) => void | Promise<void>;
+  onWebhookError?: (
+    error: unknown,
+    context: { subscriptionId?: string; eventId?: string },
+  ) => void | Promise<void>;
+  /** Optional retry delay override (ms) for deterministic backoff testing. */
+  webhookRetryDelayMs?: (attempt: number, suggestedDelayMs: number) => number;
   wasm?: BufferSource | WebAssembly.Module;
   now?: () => number;
   /**
@@ -449,6 +579,26 @@ export interface LearyInstance<E = Record<string, EventDefinition>> {
     options?: IngestEventOptions,
   ): Promise<IngestEventResult>;
   continueWake(token: string, options?: WakeOptions): Promise<WakeResult>;
+  /** Fans out a persisted event to matching webhook subscriptions (for queue workers or tests). */
+  dispatchWebhooks(
+    scope: EventScope,
+    eventId: string,
+    options?: CallOptions,
+  ): Promise<WebhookDispatchResult>;
+  /**
+   * Wakes a persisted webhook subscription's cursor-driven delivery pump (e.g. after restarting
+   * a process holding durable `allowNoExpiry` subscriptions).
+   */
+  resumeWebhookSubscription(subscriptionId: string): void;
+  /** Terminates a webhook subscription, deletes it, and sends a signed `terminated` POST. */
+  terminateWebhookSubscription(
+    subscriptionId: string,
+    error: EventStreamTerminationError,
+  ): Promise<boolean>;
+  /** Waits for all queued/in-flight in-process webhook deliveries and retries to settle. */
+  flushWebhooks(): Promise<void>;
+  /** Cancels pending webhook retry timers and aborts in-flight webhook deliveries on shutdown. */
+  closeWebhooks(): void;
   activeSteps(): number;
 }
 
@@ -472,7 +622,28 @@ type Effect =
       caller: Caller;
       args: unknown;
       idempotencyKey: string;
-    };
+    }
+  | { kind: "subscription_get"; id: string }
+  | {
+      kind: "subscription_put_if_version";
+      expectedVersion: number;
+      subscription: WebhookSubscriptionRecord;
+      maxPerCaller: number;
+      nowMs: number;
+    }
+  | { kind: "subscription_delete"; id: string }
+  | { kind: "subscription_count"; caller: Caller; nowMs: number }
+  | {
+      kind: "subscription_find_matching";
+      eventName: string;
+      scope: EventScope;
+      nowMs: number;
+      limit: number;
+      afterId?: string | null;
+    }
+  | { kind: "verification_get"; key: string; nowMs: number }
+  | { kind: "verification_put"; key: string; verifiedUntilMs: number }
+  | { kind: "webhook_post"; url: string; headers: Record<string, string>; body: string };
 
 type StepOutput =
   | { status: "need_effect"; stepId: number; effect: Effect }
@@ -518,6 +689,62 @@ type StreamPollReply =
     }
   | { ok: false; code?: string; error: string };
 
+interface PreparedWebhookDelivery {
+  subscriptionId: string;
+  generation?: number;
+  fairKey?: string;
+  url: string;
+  webhookId: string;
+  eventCursor: string;
+  resetCursor?: boolean;
+  headers: Record<string, string>;
+  body: string;
+  isGap: boolean;
+  maxAttempts: number;
+}
+
+type WebhookDispatchPage =
+  | { ok: true; subscriptionIds: string[]; nextAfterId: string | null }
+  | { ok: false; error: string };
+
+type WebhookReplayPage =
+  | {
+      ok: true;
+      stop: boolean;
+      delivery: PreparedWebhookDelivery | null;
+      hasMore: boolean;
+      nextCursor: string | null;
+    }
+  | { ok: false; error: string };
+
+type WebhookResignReply =
+  | { ok: true; stop: true }
+  | { ok: true; stop: false; url: string; headers: Record<string, string> }
+  | { ok: false; error: string };
+
+type WebhookOutcomeReply =
+  | {
+      ok: true;
+      stop: boolean;
+      retry: boolean;
+      retryDelayMs: number | null;
+      suspended: boolean;
+    }
+  | { ok: false; error: string };
+
+type WebhookTerminateReply =
+  | {
+      ok: true;
+      delivery: {
+        subscriptionId: string;
+        url: string;
+        webhookId: string;
+        headers: Record<string, string>;
+        body: string;
+      } | null;
+    }
+  | { ok: false; error: string };
+
 const REJECTION_CODES: ReadonlySet<string> = new Set([
   "unknown_event",
   "invalid_payload",
@@ -527,7 +754,7 @@ const REJECTION_CODES: ReadonlySet<string> = new Set([
 
 const utf8Encoder = new TextEncoder();
 
-export class InMemoryStore implements LearyStore {
+export class InMemoryStore implements LearyStore, WebhookSubscriptionStore {
   private readonly tasks = new Map<string, TaskRecord>();
   private readonly events: Array<{
     seq: number;
@@ -537,6 +764,8 @@ export class InMemoryStore implements LearyStore {
   }> = [];
   private readonly seqByKey = new Map<string, number>();
   private nextSeq = 0;
+  private readonly subscriptions = new Map<string, WebhookSubscriptionRecord>();
+  private readonly verifications = new Map<string, number>();
 
   taskGet(taskId: string): TaskRecord | null {
     const found = this.tasks.get(taskId);
@@ -685,6 +914,118 @@ export class InMemoryStore implements LearyStore {
     const cursor = hasMore ? String(lastSeq) : String(Math.max(this.nextSeq, lastSeq));
     return { events: out, eventCursors, cursor, truncated, hasMore, invalidCursor: false };
   }
+
+  private pruneExpiredWebhooks(nowMs: number): void {
+    for (const [id, sub] of this.subscriptions) {
+      if (sub.expiresAtMs !== undefined && sub.expiresAtMs !== null && nowMs >= sub.expiresAtMs) {
+        this.subscriptions.delete(id);
+      }
+    }
+    for (const [key, until] of this.verifications) {
+      if (nowMs >= until) {
+        this.verifications.delete(key);
+      }
+    }
+  }
+
+  subscriptionGet(id: string): WebhookSubscriptionRecord | null {
+    const found = this.subscriptions.get(id);
+    return found ? structuredClone(found) : null;
+  }
+
+  subscriptionPutIfVersion(
+    expectedVersion: number,
+    record: WebhookSubscriptionRecord,
+    maxPerCaller: number,
+    nowMs: number,
+  ): SubscriptionPutStatus {
+    this.pruneExpiredWebhooks(nowMs);
+    if (expectedVersion === 0) {
+      if (this.subscriptions.has(record.id)) {
+        return "conflict";
+      }
+      let liveForCaller = 0;
+      for (const sub of this.subscriptions.values()) {
+        if (callersEqual(sub.caller, record.caller)) {
+          liveForCaller += 1;
+        }
+      }
+      if (liveForCaller >= maxPerCaller) {
+        return "quota_exceeded";
+      }
+      this.subscriptions.set(record.id, structuredClone(record));
+      return "ok";
+    }
+    const existing = this.subscriptions.get(record.id);
+    if (existing === undefined || existing.version !== expectedVersion) {
+      return "conflict";
+    }
+    this.subscriptions.set(record.id, structuredClone(record));
+    return "ok";
+  }
+
+  subscriptionDelete(id: string): boolean {
+    return this.subscriptions.delete(id);
+  }
+
+  subscriptionCount(caller: Caller, nowMs: number): number {
+    this.pruneExpiredWebhooks(nowMs);
+    let count = 0;
+    for (const sub of this.subscriptions.values()) {
+      if (callersEqual(sub.caller, caller)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  subscriptionFindMatching(
+    eventName: string,
+    scope: EventScope,
+    nowMs: number,
+    limit: number,
+    afterId: string | null,
+  ): WebhookSubscriptionPage {
+    if (!isValidScope(scope) || limit <= 0) {
+      return { subscriptions: [], hasMore: false };
+    }
+    this.pruneExpiredWebhooks(nowMs);
+    const matched: WebhookSubscriptionRecord[] = [];
+    for (const id of [...this.subscriptions.keys()].sort()) {
+      if (afterId !== null && id <= afterId) continue;
+      const sub = this.subscriptions.get(id);
+      if (sub === undefined) continue;
+      if (
+        sub.eventName !== eventName ||
+        !scopesEqual(sub.scope, scope) ||
+        !sub.active ||
+        !sub.verified
+      ) {
+        continue;
+      }
+      if (matched.length >= limit) {
+        return { subscriptions: matched, hasMore: true };
+      }
+      matched.push(structuredClone(sub));
+    }
+    return { subscriptions: matched, hasMore: false };
+  }
+
+  verificationGet(key: string, nowMs: number): boolean {
+    const until = this.verifications.get(key);
+    if (until === undefined) {
+      return false;
+    }
+    if (nowMs >= until) {
+      this.verifications.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  verificationPut(key: string, verifiedUntilMs: number): void {
+    this.verifications.set(key, verifiedUntilMs);
+  }
 }
 
 export async function createLeary<
@@ -754,7 +1095,446 @@ export async function createLeary<
     ...(options.maxStreamHeartbeatMs !== undefined
       ? { maxStreamHeartbeatMs: options.maxStreamHeartbeatMs }
       : {}),
+    ...(options.webhooks !== undefined ? { webhooks: options.webhooks } : {}),
   };
+
+  const store = options.store ?? new InMemoryStore();
+  const hasWebhookEvents = Object.values(options.events ?? {}).some(
+    (ev) => ev.delivery !== undefined && ev.delivery.includes("webhook"),
+  );
+  const subscriptionStore: WebhookSubscriptionStore | undefined =
+    options.subscriptionStore ?? (isWebhookSubscriptionStore(store) ? store : undefined);
+  if (hasWebhookEvents && subscriptionStore === undefined) {
+    throw new Error(
+      "events with webhook delivery require a WebhookSubscriptionStore (pass subscriptionStore or implement it on store)",
+    );
+  }
+  const webhookDeliverer: WebhookDeliverer | undefined = hasWebhookEvents
+    ? (options.deliverWebhook ?? createNodeWebhookDeliverer())
+    : options.deliverWebhook;
+
+  let webhooksClosed = false;
+  const webhooksAbort = new AbortController();
+  const webhookTimers = new Set<ReturnType<typeof setTimeout>>();
+  const webhookTasks = new Set<Promise<void>>();
+  const activeWebhookPumps = new Set<string>();
+  const dirtyWebhookPumps = new Set<string>();
+  const dirtyWebhookEpochs = new Map<string, number>();
+  let wakeEpochCounter = 0;
+  const pendingReplayOpts = new Map<string, { maxAgeMs?: number; nowMs: number }>();
+  const webhookSubAborts = new Map<string, AbortController>();
+  const deliverySlotPool = createFairSlotPool(MAX_CONCURRENT_WEBHOOK_DELIVERIES);
+  const verifySlotPool = createFairSlotPool(MAX_CONCURRENT_WEBHOOK_DELIVERIES, 64);
+
+  function trackWebhookTask(promise: Promise<void>): void {
+    webhookTasks.add(promise);
+    void promise.finally(() => {
+      webhookTasks.delete(promise);
+    });
+  }
+
+  function waitWebhookDelay(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (webhooksClosed || signal?.aborted || delayMs <= 0) {
+      return Promise.resolve(!webhooksClosed && !signal?.aborted);
+    }
+    return new Promise<boolean>((resolve) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        webhookTimers.delete(timer);
+        webhooksAbort.signal.removeEventListener("abort", onClose);
+        if (signal !== undefined) {
+          signal.removeEventListener("abort", onClose);
+        }
+      };
+      const onClose = () => {
+        cleanup();
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve(!webhooksClosed && !signal?.aborted);
+      }, delayMs);
+      if (typeof timer === "object" && "unref" in timer) {
+        timer.unref();
+      }
+      webhookTimers.add(timer);
+      webhooksAbort.signal.addEventListener("abort", onClose, { once: true });
+      if (signal !== undefined) {
+        signal.addEventListener("abort", onClose, { once: true });
+      }
+    });
+  }
+
+  async function reportWebhookError(
+    error: unknown,
+    context: { subscriptionId?: string; eventId?: string },
+  ): Promise<void> {
+    if (options.onWebhookError === undefined) {
+      return;
+    }
+    try {
+      await options.onWebhookError(error, context);
+    } catch {
+      // Never let a user error logger break delivery processing.
+    }
+  }
+
+  function cancelSubscriptionPump(
+    subId: string,
+    snapshot?: { abort: AbortController | undefined; epoch: number },
+  ): void {
+    if (snapshot !== undefined) {
+      snapshot.abort?.abort(new Error("subscription cancelled"));
+      const currentEpoch = dirtyWebhookEpochs.get(subId) ?? 0;
+      if (currentEpoch > snapshot.epoch) {
+        return;
+      }
+      if (snapshot.abort !== undefined && webhookSubAborts.get(subId) !== snapshot.abort) {
+        return;
+      }
+    }
+    dirtyWebhookPumps.delete(subId);
+    dirtyWebhookEpochs.delete(subId);
+    pendingReplayOpts.delete(subId);
+    const activeAbort = webhookSubAborts.get(subId);
+    if (activeAbort !== undefined) {
+      activeAbort.abort(new Error("subscription cancelled"));
+      webhookSubAborts.delete(subId);
+    }
+  }
+
+  function snapshotSubscriptionPump(subId: string): {
+    abort: AbortController | undefined;
+    epoch: number;
+  } {
+    return { abort: webhookSubAborts.get(subId), epoch: wakeEpochCounter };
+  }
+
+  function wakeSubscription(
+    subId: string,
+    replayOpts?: { maxAgeMs?: number; nowMs: number },
+  ): void {
+    if (!hasWebhookEvents || webhooksClosed || webhookDeliverer === undefined) {
+      return;
+    }
+    wakeEpochCounter += 1;
+    dirtyWebhookEpochs.set(subId, wakeEpochCounter);
+    if (replayOpts !== undefined) {
+      pendingReplayOpts.set(subId, replayOpts);
+    }
+    dirtyWebhookPumps.add(subId);
+    if (!activeWebhookPumps.has(subId)) {
+      activeWebhookPumps.add(subId);
+      trackWebhookTask(runSubscriptionPump(subId));
+    }
+  }
+
+  async function runSubscriptionPump(subId: string): Promise<void> {
+    const deliverer = webhookDeliverer;
+    if (deliverer === undefined) {
+      activeWebhookPumps.delete(subId);
+      return;
+    }
+    const subAbort = new AbortController();
+    const onGlobalClose = () => {
+      subAbort.abort(webhooksAbort.signal.reason);
+    };
+    if (webhooksAbort.signal.aborted) {
+      subAbort.abort(webhooksAbort.signal.reason);
+    } else {
+      webhooksAbort.signal.addEventListener("abort", onGlobalClose, { once: true });
+    }
+    webhookSubAborts.set(subId, subAbort);
+
+    let consecutiveStoreErrors = 0;
+
+    try {
+      while (!webhooksClosed && !subAbort.signal.aborted) {
+        dirtyWebhookPumps.delete(subId);
+        let replayOpts = pendingReplayOpts.get(subId);
+        pendingReplayOpts.delete(subId);
+
+        let skipAfterCursor: string | undefined;
+        let prevSkipCursor: string | undefined;
+
+        while (!webhooksClosed && !subAbort.signal.aborted) {
+          let page: WebhookReplayPage | null;
+          try {
+            const liveNow = now();
+            const effectiveMaxAgeMs =
+              replayOpts?.maxAgeMs !== undefined
+                ? replayOpts.maxAgeMs + Math.max(0, liveNow - replayOpts.nowMs)
+                : undefined;
+            const { response } = await drive({
+              cmd: "start_webhook_replay",
+              subscriptionId: subId,
+              ...(skipAfterCursor !== undefined ? { cursor: skipAfterCursor } : {}),
+              ...(effectiveMaxAgeMs !== undefined ? { maxAgeMs: effectiveMaxAgeMs } : {}),
+              nowMs: liveNow,
+            });
+            page = response as WebhookReplayPage | null;
+            replayOpts = undefined;
+          } catch (err) {
+            await reportWebhookError(err, { subscriptionId: subId });
+            consecutiveStoreErrors += 1;
+            if (consecutiveStoreErrors > MAX_PUMP_STORE_RETRIES) {
+              return;
+            }
+            const backoffMs = Math.min(5_000, 50 * 2 ** (consecutiveStoreErrors - 1));
+            const keepGoing = await waitWebhookDelay(backoffMs, subAbort.signal);
+            if (!keepGoing) {
+              return;
+            }
+            continue;
+          }
+
+          if (page === null || !page.ok) {
+            await reportWebhookError(new Error(page?.error ?? "webhook replay failed"), {
+              subscriptionId: subId,
+            });
+            return;
+          }
+          if (page.stop) {
+            return;
+          }
+
+          if (page.delivery === null) {
+            consecutiveStoreErrors = 0;
+            if (
+              page.hasMore &&
+              page.nextCursor !== null &&
+              page.nextCursor !== prevSkipCursor &&
+              page.nextCursor !== skipAfterCursor
+            ) {
+              prevSkipCursor = skipAfterCursor;
+              skipAfterCursor = page.nextCursor;
+              continue;
+            }
+            break;
+          }
+
+          skipAfterCursor = undefined;
+          prevSkipCursor = undefined;
+
+          const item = page.delivery;
+          let attempt = 1;
+          let currentUrl = item.url;
+          let currentHeaders = item.headers;
+
+          while (!webhooksClosed && !subAbort.signal.aborted) {
+            const postRes: WebhookDeliveryResponse = await deliverySlotPool
+              .run(item.fairKey ?? subId, subAbort.signal, () =>
+                safeDeliverWebhook(deliverer, {
+                  url: currentUrl,
+                  headers: currentHeaders,
+                  body: item.body,
+                  signal: subAbort.signal,
+                }),
+              )
+              .catch((): WebhookDeliveryResponse => ({ error: "timeout" }));
+
+            if (webhooksClosed || subAbort.signal.aborted) {
+              return;
+            }
+
+            // Retry only the outcome store write without ever re-POSTing the delivered event.
+            let outcome: WebhookOutcomeReply | null = null;
+            let outcomeErrors = 0;
+            while (!webhooksClosed && !subAbort.signal.aborted) {
+              try {
+                const { response: outcomeRaw } = await drive({
+                  cmd: "start_webhook_record_outcome",
+                  subscriptionId: subId,
+                  eventCursor: item.eventCursor,
+                  ...(item.generation !== undefined ? { expectedGeneration: item.generation } : {}),
+                  ...(item.resetCursor === true ? { resetCursor: true } : {}),
+                  ...(postRes.status !== undefined ? { status: postRes.status } : {}),
+                  ...(postRes.error !== undefined ? { error: postRes.error } : {}),
+                  attempt,
+                  nowMs: now(),
+                });
+                outcome = outcomeRaw as WebhookOutcomeReply | null;
+                consecutiveStoreErrors = 0;
+                break;
+              } catch (err) {
+                await reportWebhookError(err, { subscriptionId: subId });
+                outcomeErrors += 1;
+                if (outcomeErrors > MAX_PUMP_STORE_RETRIES) {
+                  return;
+                }
+                const backoffMs = Math.min(5_000, 50 * 2 ** (outcomeErrors - 1));
+                const keepGoing = await waitWebhookDelay(backoffMs, subAbort.signal);
+                if (!keepGoing) {
+                  return;
+                }
+              }
+            }
+
+            if (webhooksClosed || subAbort.signal.aborted) {
+              return;
+            }
+            if (outcome === null || !outcome.ok) {
+              await reportWebhookError(new Error(outcome?.error ?? "webhook outcome failed"), {
+                subscriptionId: subId,
+              });
+              return;
+            }
+            if (outcome.stop || outcome.suspended) {
+              return;
+            }
+            if (!outcome.retry) {
+              break;
+            }
+
+            const suggested = outcome.retryDelayMs ?? 1_000;
+            const delayMs =
+              options.webhookRetryDelayMs !== undefined
+                ? Math.max(0, options.webhookRetryDelayMs(attempt, suggested))
+                : suggested;
+            const keepGoing = await waitWebhookDelay(delayMs, subAbort.signal);
+            if (!keepGoing) {
+              return;
+            }
+
+            attempt += 1;
+            let resigned: WebhookResignReply | null = null;
+            let resignErrors = 0;
+            while (!webhooksClosed && !subAbort.signal.aborted) {
+              try {
+                const { response: resignRaw } = await drive({
+                  cmd: "start_webhook_resign",
+                  subscriptionId: subId,
+                  ...(item.generation !== undefined ? { expectedGeneration: item.generation } : {}),
+                  webhookId: item.webhookId,
+                  body: item.body,
+                  nowMs: now(),
+                });
+                resigned = resignRaw as WebhookResignReply | null;
+                break;
+              } catch (err) {
+                await reportWebhookError(err, { subscriptionId: subId });
+                resignErrors += 1;
+                if (resignErrors > MAX_PUMP_STORE_RETRIES) {
+                  return;
+                }
+                const backoffMs = Math.min(5_000, 50 * 2 ** (resignErrors - 1));
+                const keepResigning = await waitWebhookDelay(backoffMs, subAbort.signal);
+                if (!keepResigning) {
+                  return;
+                }
+              }
+            }
+            if (webhooksClosed || subAbort.signal.aborted) {
+              return;
+            }
+            if (resigned === null || !resigned.ok) {
+              await reportWebhookError(new Error(resigned?.error ?? "webhook resign failed"), {
+                subscriptionId: subId,
+              });
+              return;
+            }
+            if (resigned.stop) {
+              return;
+            }
+            currentUrl = resigned.url;
+            currentHeaders = resigned.headers;
+          }
+        }
+
+        if (!dirtyWebhookPumps.has(subId)) {
+          return;
+        }
+      }
+    } catch (err) {
+      await reportWebhookError(err, { subscriptionId: subId });
+    } finally {
+      webhooksAbort.signal.removeEventListener("abort", onGlobalClose);
+      if (webhookSubAborts.get(subId) === subAbort) {
+        webhookSubAborts.delete(subId);
+      }
+      activeWebhookPumps.delete(subId);
+      if (!webhooksClosed && dirtyWebhookPumps.has(subId)) {
+        activeWebhookPumps.add(subId);
+        trackWebhookTask(runSubscriptionPump(subId));
+      } else {
+        dirtyWebhookEpochs.delete(subId);
+      }
+    }
+  }
+
+  async function runWebhookDispatch(
+    scope: EventScope,
+    eventId: string,
+    signal?: AbortSignal,
+  ): Promise<WebhookDispatchResult> {
+    if (!hasWebhookEvents || webhooksClosed) {
+      return { queued: 0 };
+    }
+    let afterId: string | null = null;
+    let queued = 0;
+    for (let pages = 0; pages < 512; pages++) {
+      if (webhooksClosed || signal?.aborted) {
+        break;
+      }
+      let page: WebhookDispatchPage | null = null;
+      let dispatchErrors = 0;
+      while (!webhooksClosed && !signal?.aborted) {
+        try {
+          const { response } = await drive(
+            {
+              cmd: "start_webhook_dispatch",
+              scope,
+              eventId,
+              ...(afterId !== null ? { afterId } : {}),
+              nowMs: now(),
+            },
+            signal,
+          );
+          page = response as WebhookDispatchPage | null;
+          break;
+        } catch (err) {
+          dispatchErrors += 1;
+          if (dispatchErrors > 3 || signal?.aborted || webhooksClosed) {
+            throw err;
+          }
+          await waitWebhookDelay(50 * 2 ** (dispatchErrors - 1), signal);
+        }
+      }
+      if (webhooksClosed || signal?.aborted) {
+        break;
+      }
+      if (page === null || !page.ok) {
+        throw new Error(page?.error ?? "webhook dispatch failed");
+      }
+      for (const subId of page.subscriptionIds) {
+        wakeSubscription(subId);
+        queued += 1;
+      }
+      if (page.nextAfterId === null) {
+        break;
+      }
+      afterId = page.nextAfterId;
+    }
+    return { queued };
+  }
+
+  function scheduleWebhookEventDispatch(scope: EventScope, eventId: string): void {
+    if (!hasWebhookEvents || webhooksClosed) {
+      return;
+    }
+    const task = (async () => {
+      try {
+        if (options.onWebhookDispatch !== undefined) {
+          await options.onWebhookDispatch({ scope, eventId });
+        } else {
+          await runWebhookDispatch(scope, eventId);
+        }
+      } catch (err) {
+        await reportWebhookError(err, { eventId });
+      }
+    })();
+    trackWebhookTask(task);
+  }
 
   if (
     options.streamPollIntervalMs !== undefined &&
@@ -814,14 +1594,14 @@ export async function createLeary<
     }
   }
 
-  function notifyStreamListeners(scope: EventScope, eventName: string): void {
+  function notifyEventAppended(scope: EventScope, eventName: string, eventId: string): void {
     const listeners = streamListeners.get(eventStreamKey(scope, eventName));
-    if (listeners === undefined) {
-      return;
+    if (listeners !== undefined) {
+      for (const listener of listeners) {
+        listener();
+      }
     }
-    for (const listener of listeners) {
-      listener();
-    }
+    scheduleWebhookEventDispatch(scope, eventId);
   }
 
   let maxHostStepTurns = 1_024;
@@ -839,7 +1619,6 @@ export async function createLeary<
 
   let bridge = await bootBridge();
   let rebootPromise: Promise<WasmBridge> | null = null;
-  const store = options.store ?? new InMemoryStore();
   const now = options.now ?? (() => Date.now());
 
   async function recoverBridge(failedBridge: WasmBridge): Promise<WasmBridge> {
@@ -900,9 +1679,15 @@ export async function createLeary<
         const compResult = await executeEffect(
           reply.output.effect,
           store,
+          subscriptionStore,
+          webhookDeliverer,
           capabilities,
           undefined,
-          notifyStreamListeners,
+          notifyEventAppended,
+          snapshotSubscriptionPump,
+          cancelSubscriptionPump,
+          verifySlotPool,
+          "abort",
         );
         if (activeBridge.isPoisoned()) {
           return collectedWakes;
@@ -982,11 +1767,39 @@ export async function createLeary<
         }
 
         const awaitSettlement =
-          step.effect.kind === "event_append" || step.effect.kind === "task_put_if_version";
+          step.effect.kind === "event_append" ||
+          step.effect.kind === "task_put_if_version" ||
+          step.effect.kind === "subscription_put_if_version" ||
+          step.effect.kind === "subscription_delete";
+        const fairKey = extractCallerFairKey(initialCommand["caller"]);
         const result = awaitSettlement
-          ? await executeEffect(step.effect, store, capabilities, signal, notifyStreamListeners)
+          ? await executeEffect(
+              step.effect,
+              store,
+              subscriptionStore,
+              webhookDeliverer,
+              capabilities,
+              signal,
+              notifyEventAppended,
+              snapshotSubscriptionPump,
+              cancelSubscriptionPump,
+              verifySlotPool,
+              fairKey,
+            )
           : await raceWithAbort(
-              executeEffect(step.effect, store, capabilities, signal, notifyStreamListeners),
+              executeEffect(
+                step.effect,
+                store,
+                subscriptionStore,
+                webhookDeliverer,
+                capabilities,
+                signal,
+                notifyEventAppended,
+                snapshotSubscriptionPump,
+                cancelSubscriptionPump,
+                verifySlotPool,
+                fairKey,
+              ),
               signal,
             );
 
@@ -1132,11 +1945,23 @@ export async function createLeary<
 
   return {
     async handleRequest(caller, request, callOptions) {
+      const reqNowMs = now();
       const { response, wakes } = await drive(
-        { cmd: "start_request", caller, request, nowMs: now() },
+        { cmd: "start_request", caller, request, nowMs: reqNowMs },
         callOptions?.signal,
       );
       await dispatchWakes(wakes);
+      if (hasWebhookEvents && !webhooksClosed) {
+        const subWake = extractWebhookSubscribeWake(request, response);
+        if (subWake !== null) {
+          wakeSubscription(
+            subWake.subscriptionId,
+            subWake.maxAgeMs !== undefined
+              ? { maxAgeMs: subWake.maxAgeMs, nowMs: reqNowMs }
+              : undefined,
+          );
+        }
+      }
       return response;
     },
 
@@ -1270,7 +2095,7 @@ export async function createLeary<
         }
       };
       const terminate = (error: EventStreamTerminationError) => {
-        if (!closedByServer) {
+        if (terminationError === null) {
           terminationError = error;
           closedByServer = true;
           cleanup();
@@ -1539,6 +2364,64 @@ export async function createLeary<
       return drainWake(seed, maxWake, signal, wakes);
     },
 
+    async dispatchWebhooks(scope, eventId, callOptions) {
+      return runWebhookDispatch(scope, eventId, callOptions?.signal);
+    },
+
+    resumeWebhookSubscription(subscriptionId) {
+      if (subscriptionId.length > 0) {
+        wakeSubscription(subscriptionId);
+      }
+    },
+
+    async terminateWebhookSubscription(subscriptionId, error) {
+      if (!hasWebhookEvents) {
+        return false;
+      }
+      cancelSubscriptionPump(subscriptionId);
+      const { response } = await drive({
+        cmd: "start_webhook_terminate",
+        subscriptionId,
+        code: error.code,
+        message: error.message,
+        ...(error.data !== undefined ? { data: error.data } : {}),
+        nowMs: now(),
+      });
+      const reply = response as WebhookTerminateReply | null;
+      if (reply === null || !reply.ok || reply.delivery === null) {
+        return false;
+      }
+      if (webhookDeliverer !== undefined && !webhooksClosed) {
+        await safeDeliverWebhook(webhookDeliverer, {
+          url: reply.delivery.url,
+          headers: reply.delivery.headers,
+          body: reply.delivery.body,
+          signal: webhooksAbort.signal,
+        });
+      }
+      return true;
+    },
+
+    async flushWebhooks() {
+      while (webhookTasks.size > 0) {
+        await Promise.allSettled(webhookTasks);
+      }
+    },
+
+    closeWebhooks() {
+      if (webhooksClosed) {
+        return;
+      }
+      webhooksClosed = true;
+      webhooksAbort.abort(new Error("webhooks closed"));
+      for (const timer of webhookTimers) {
+        clearTimeout(timer);
+      }
+      webhookTimers.clear();
+      dirtyWebhookPumps.clear();
+      pendingReplayOpts.clear();
+    },
+
     activeSteps() {
       if (bridge.isPoisoned()) {
         return 0;
@@ -1554,7 +2437,123 @@ export async function createLeary<
 
 const MAX_INLINE_WAKE_DEPTH = 4;
 const MAX_CONCURRENT_STREAM_POLLS = 16;
+const MAX_CONCURRENT_WEBHOOK_DELIVERIES = 16;
+const MAX_PUMP_STORE_RETRIES = 5;
 const MAX_STREAM_TIMER_MS = 86_400_000;
+
+interface FairSlotPool {
+  run<T>(key: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Bounded concurrency pool with round-robin fairness across waiter keys so one tenant's
+ * slow endpoints cannot starve another tenant behind a deep FIFO burst.
+ */
+function createFairSlotPool(maxConcurrent: number, maxQueued?: number): FairSlotPool {
+  let inFlight = 0;
+  let queuedTotal = 0;
+  const queues = new Map<string, Array<() => void>>();
+  const queuedKeys = new Set<string>();
+  const keyOrder: string[] = [];
+
+  const removeKeyFromOrder = (key: string): void => {
+    queuedKeys.delete(key);
+    const idx = keyOrder.indexOf(key);
+    if (idx !== -1) {
+      keyOrder.splice(idx, 1);
+    }
+  };
+
+  const grantNext = (): boolean => {
+    while (keyOrder.length > 0) {
+      const key = keyOrder.shift();
+      if (key === undefined) {
+        break;
+      }
+      const bucket = queues.get(key);
+      if (bucket === undefined || bucket.length === 0) {
+        queues.delete(key);
+        queuedKeys.delete(key);
+        continue;
+      }
+      const next = bucket.shift();
+      queuedTotal -= 1;
+      if (bucket.length > 0) {
+        keyOrder.push(key);
+      } else {
+        queues.delete(key);
+        queuedKeys.delete(key);
+      }
+      if (next !== undefined) {
+        next();
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return {
+    async run<T>(key: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+      if (inFlight < maxConcurrent) {
+        inFlight += 1;
+      } else {
+        if (maxQueued !== undefined && queuedTotal >= maxQueued) {
+          throw new Error("slot pool busy");
+        }
+        queuedTotal += 1;
+        await new Promise<void>((resolve, reject) => {
+          const grant = () => {
+            if (signal !== undefined) {
+              signal.removeEventListener("abort", onAbort);
+            }
+            resolve();
+          };
+          const onAbort = () => {
+            const bucket = queues.get(key);
+            if (bucket !== undefined) {
+              const idx = bucket.indexOf(grant);
+              if (idx !== -1) {
+                bucket.splice(idx, 1);
+                queuedTotal -= 1;
+              }
+              if (bucket.length === 0) {
+                queues.delete(key);
+                removeKeyFromOrder(key);
+              }
+            }
+            reject(signal !== undefined ? abortError(signal) : new Error("aborted"));
+          };
+          let bucket = queues.get(key);
+          if (bucket === undefined) {
+            bucket = [];
+            queues.set(key, bucket);
+          }
+          if (!queuedKeys.has(key)) {
+            queuedKeys.add(key);
+            keyOrder.push(key);
+          }
+          bucket.push(grant);
+          if (signal !== undefined) {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+      }
+      try {
+        if (signal?.aborted) {
+          throw abortError(signal);
+        }
+        return await task();
+      } finally {
+        if (!grantNext()) {
+          inFlight -= 1;
+        }
+      }
+    },
+  };
+}
 
 async function reportWakeError(
   handler: ((error: unknown, token: string) => void | Promise<void>) | undefined,
@@ -1615,9 +2614,21 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
 async function executeEffect(
   effect: Effect,
   store: LearyStore,
+  subscriptionStore: WebhookSubscriptionStore | undefined,
+  webhookDeliverer: WebhookDeliverer | undefined,
   capabilities: Map<string, CapabilityDefinition>,
   signal?: AbortSignal,
-  onEventAppended?: (scope: EventScope, name: string) => void,
+  onEventAppended?: (scope: EventScope, name: string, eventId: string) => void,
+  onSubscriptionDeleteStart?: (subscriptionId: string) => {
+    abort: AbortController | undefined;
+    epoch: number;
+  },
+  onSubscriptionDeleted?: (
+    subscriptionId: string,
+    snapshot?: { abort: AbortController | undefined; epoch: number },
+  ) => void,
+  verifySlotPool?: FairSlotPool,
+  fairKey = "default",
 ): Promise<Record<string, unknown>> {
   switch (effect.kind) {
     case "task_get":
@@ -1638,7 +2649,7 @@ async function executeEffect(
       const { kind: _kind, ...input } = effect;
       const appended = await store.eventAppend(input);
       if (!appended.duplicate) {
-        onEventAppended?.(input.scope, input.name);
+        onEventAppended?.(input.scope, input.name, appended.record.eventId);
       }
       return {
         kind: "event_appended",
@@ -1692,7 +2703,198 @@ async function executeEffect(
         return { kind: "capability", ok: false, value: msg };
       }
     }
+    case "subscription_get": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      return {
+        kind: "subscription",
+        subscription: await subscriptionStore.subscriptionGet(effect.id),
+      };
+    }
+    case "subscription_put_if_version": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      return {
+        kind: "subscription_put",
+        putStatus: await subscriptionStore.subscriptionPutIfVersion(
+          effect.expectedVersion,
+          effect.subscription,
+          effect.maxPerCaller,
+          effect.nowMs,
+        ),
+      };
+    }
+    case "subscription_delete": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      const deleteSnapshot = onSubscriptionDeleteStart?.(effect.id);
+      const deleted = await subscriptionStore.subscriptionDelete(effect.id);
+      if (deleted && deleteSnapshot !== undefined) {
+        onSubscriptionDeleted?.(effect.id, deleteSnapshot);
+      }
+      return {
+        kind: "subscription_deleted",
+        deleted,
+      };
+    }
+    case "subscription_count": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      return {
+        kind: "subscription_count",
+        count: await subscriptionStore.subscriptionCount(effect.caller, effect.nowMs),
+      };
+    }
+    case "subscription_find_matching": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      const page = await subscriptionStore.subscriptionFindMatching(
+        effect.eventName,
+        effect.scope,
+        effect.nowMs,
+        effect.limit,
+        effect.afterId ?? null,
+      );
+      return { kind: "subscriptions", subscriptions: page.subscriptions, hasMore: page.hasMore };
+    }
+    case "verification_get": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      return {
+        kind: "verification",
+        verified: await subscriptionStore.verificationGet(effect.key, effect.nowMs),
+      };
+    }
+    case "verification_put": {
+      if (subscriptionStore === undefined) {
+        throw new Error("webhook subscription store not configured");
+      }
+      await subscriptionStore.verificationPut(effect.key, effect.verifiedUntilMs);
+      return { kind: "verification_stored" };
+    }
+    case "webhook_post": {
+      if (webhookDeliverer === undefined) {
+        return { kind: "webhook_response", error: "connection_refused" };
+      }
+      const runPost = () =>
+        safeDeliverWebhook(webhookDeliverer, {
+          url: effect.url,
+          headers: effect.headers,
+          body: effect.body,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+      const res =
+        verifySlotPool !== undefined
+          ? await verifySlotPool.run(fairKey, signal, runPost)
+          : await runPost();
+      return {
+        kind: "webhook_response",
+        ...(res.status !== undefined ? { status: res.status } : {}),
+        ...(res.body !== undefined ? { body: res.body } : {}),
+        ...(res.error !== undefined ? { error: res.error } : {}),
+      };
+    }
   }
+}
+
+async function safeDeliverWebhook(
+  deliverer: WebhookDeliverer,
+  req: {
+    url: string;
+    headers: Record<string, string>;
+    body: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ status?: number; body?: string; error?: WebhookErrorCategory }> {
+  try {
+    return await deliverer(req);
+  } catch {
+    return { error: "connection_refused" };
+  }
+}
+
+function isWebhookSubscriptionStore(value: unknown): value is WebhookSubscriptionStore {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj["subscriptionGet"] === "function" &&
+    typeof obj["subscriptionPutIfVersion"] === "function" &&
+    typeof obj["subscriptionDelete"] === "function" &&
+    typeof obj["subscriptionCount"] === "function" &&
+    typeof obj["subscriptionFindMatching"] === "function" &&
+    typeof obj["verificationGet"] === "function" &&
+    typeof obj["verificationPut"] === "function"
+  );
+}
+
+function callersEqual(a: Caller, b: Caller): boolean {
+  return a.subject === b.subject && (a.tenant ?? undefined) === (b.tenant ?? undefined);
+}
+
+function extractCallerFairKey(caller: unknown): string {
+  if (typeof caller !== "object" || caller === null) {
+    return "default";
+  }
+  const obj = caller as Record<string, unknown>;
+  if (typeof obj["tenant"] === "string" && obj["tenant"].length > 0) {
+    return `t:${obj["tenant"]}`;
+  }
+  if (typeof obj["subject"] === "string" && obj["subject"].length > 0) {
+    return `s:${obj["subject"]}`;
+  }
+  return "default";
+}
+
+function extractWebhookSubscribeWake(
+  request: unknown,
+  response: Record<string, unknown> | null,
+): { subscriptionId: string; maxAgeMs?: number } | null {
+  if (
+    response === null ||
+    typeof request !== "object" ||
+    request === null ||
+    Array.isArray(request)
+  ) {
+    return null;
+  }
+  const req = request as Record<string, unknown>;
+  if (req["method"] !== "events/subscribe") {
+    return null;
+  }
+  const result = response["result"];
+  if (typeof result !== "object" || result === null || Array.isArray(result)) {
+    return null;
+  }
+  const resObj = result as Record<string, unknown>;
+  const subId = resObj["id"];
+  if (typeof subId !== "string" || subId.length === 0) {
+    return null;
+  }
+  const isRefresh = resObj["deliveryStatus"] !== undefined;
+  const params = req["params"];
+  const paramsObj =
+    typeof params === "object" && params !== null && !Array.isArray(params)
+      ? (params as Record<string, unknown>)
+      : null;
+  const hasCursor = typeof paramsObj?.["cursor"] === "string";
+  const rawMaxAge = paramsObj?.["maxAgeMs"];
+  const maxAgeMs =
+    !isRefresh &&
+    hasCursor &&
+    typeof rawMaxAge === "number" &&
+    Number.isSafeInteger(rawMaxAge) &&
+    rawMaxAge >= 0
+      ? rawMaxAge
+      : undefined;
+  return maxAgeMs !== undefined ? { subscriptionId: subId, maxAgeMs } : { subscriptionId: subId };
 }
 
 async function loadBundledWasm(): Promise<Uint8Array<ArrayBuffer>> {

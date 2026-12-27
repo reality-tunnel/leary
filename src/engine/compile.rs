@@ -9,6 +9,7 @@ use crate::labels::LabelPolicy;
 use crate::mcp::{EventDeliveryMode, EventWire, ToolWire, build_validator};
 use crate::schema::Validator;
 use crate::vm::{PreparedWorkflow, prepare_workflow};
+use crate::webhook::{ParsedHttpsUrl, parse_https_url};
 
 const MAX_STEP_TURNS_LIMIT: u32 = 256;
 const MAX_STREAM_HEARTBEAT_CAP_MS: u64 = 86_400_000;
@@ -28,9 +29,26 @@ pub(super) struct CompiledEvent {
     pub(super) wire: EventWire,
     pub(super) supports_poll: bool,
     pub(super) supports_push: bool,
+    pub(super) supports_webhook: bool,
     pub(super) filter_validator: Validator,
     pub(super) poll_filter_validator: Validator,
     pub(super) payload_validator: Validator,
+}
+
+pub(super) struct CompiledWebhookConfig {
+    pub(super) default_ttl_ms: u64,
+    pub(super) min_ttl_ms: u64,
+    pub(super) max_ttl_ms: u64,
+    pub(super) allow_no_expiry: bool,
+    pub(super) max_subscriptions_per_caller: usize,
+    pub(super) verification_ttl_ms: u64,
+    pub(super) secret_rotation_grace_ms: u64,
+    pub(super) allowed_url_prefixes: Vec<ParsedHttpsUrl>,
+    pub(super) require_allowlist: bool,
+    pub(super) max_delivery_attempts: u32,
+    pub(super) suspend_after_failures: u32,
+    pub(super) max_body_bytes: usize,
+    pub(super) max_verifications_per_host_per_minute: u32,
 }
 
 pub(super) struct CompiledCapability {
@@ -78,6 +96,84 @@ impl Engine {
                     .to_owned(),
             ));
         }
+
+        let wh = &config.webhooks;
+        if wh.min_ttl_ms == 0 {
+            return Err(ConfigError("webhooks.minTtlMs must be >= 1".to_owned()));
+        }
+        if wh.default_ttl_ms < wh.min_ttl_ms || wh.default_ttl_ms > wh.max_ttl_ms {
+            return Err(ConfigError(
+                "webhooks.defaultTtlMs must lie within webhooks.minTtlMs..=webhooks.maxTtlMs"
+                    .to_owned(),
+            ));
+        }
+        if wh.max_subscriptions_per_caller == 0 {
+            return Err(ConfigError(
+                "webhooks.maxSubscriptionsPerCaller must be >= 1".to_owned(),
+            ));
+        }
+        if wh.verification_ttl_ms == 0 {
+            return Err(ConfigError(
+                "webhooks.verificationTtlMs must be >= 1".to_owned(),
+            ));
+        }
+        if wh.max_delivery_attempts == 0 || wh.max_delivery_attempts > 16 {
+            return Err(ConfigError(
+                "webhooks.maxDeliveryAttempts must be in 1..=16".to_owned(),
+            ));
+        }
+        if wh.suspend_after_failures == 0 {
+            return Err(ConfigError(
+                "webhooks.suspendAfterFailures must be >= 1".to_owned(),
+            ));
+        }
+        if wh.max_body_bytes < 1_024 || wh.max_body_bytes > 1_048_576 {
+            return Err(ConfigError(
+                "webhooks.maxBodyBytes must be in 1024..=1048576".to_owned(),
+            ));
+        }
+        if wh.max_verifications_per_host_per_minute == 0
+            || wh.max_verifications_per_host_per_minute > 1_000
+        {
+            return Err(ConfigError(
+                "webhooks.maxVerificationsPerHostPerMinute must be in 1..=1000".to_owned(),
+            ));
+        }
+        let mut allowed_url_prefixes = Vec::with_capacity(wh.allowed_url_prefixes.len());
+        for raw_prefix in &wh.allowed_url_prefixes {
+            if raw_prefix.contains('?') {
+                return Err(ConfigError(format!(
+                    "invalid webhooks.allowedUrlPrefixes entry `{raw_prefix}`: query strings are not permitted"
+                )));
+            }
+            let parsed = parse_https_url(raw_prefix).map_err(|err| {
+                ConfigError(format!(
+                    "invalid webhooks.allowedUrlPrefixes entry `{raw_prefix}`: {err}"
+                ))
+            })?;
+            allowed_url_prefixes.push(parsed);
+        }
+        if wh.require_allowlist && allowed_url_prefixes.is_empty() {
+            return Err(ConfigError(
+                "webhooks.requireAllowlist requires at least one webhooks.allowedUrlPrefixes entry"
+                    .to_owned(),
+            ));
+        }
+        let compiled_webhooks = CompiledWebhookConfig {
+            default_ttl_ms: wh.default_ttl_ms,
+            min_ttl_ms: wh.min_ttl_ms,
+            max_ttl_ms: wh.max_ttl_ms,
+            allow_no_expiry: wh.allow_no_expiry,
+            max_subscriptions_per_caller: wh.max_subscriptions_per_caller,
+            verification_ttl_ms: wh.verification_ttl_ms,
+            secret_rotation_grace_ms: wh.secret_rotation_grace_ms,
+            allowed_url_prefixes,
+            require_allowlist: wh.require_allowlist,
+            max_delivery_attempts: wh.max_delivery_attempts,
+            suspend_after_failures: wh.suspend_after_failures,
+            max_body_bytes: wh.max_body_bytes,
+            max_verifications_per_host_per_minute: wh.max_verifications_per_host_per_minute,
+        };
 
         let label_policy = Arc::new(
             LabelPolicy::compile(&config.labels, &config.capabilities, &config.events)
@@ -219,6 +315,7 @@ impl Engine {
             }
             let supports_poll = seen_modes.contains(&EventDeliveryMode::Poll);
             let supports_push = seen_modes.contains(&EventDeliveryMode::Push);
+            let supports_webhook = seen_modes.contains(&EventDeliveryMode::Webhook);
             let wire = EventWire {
                 name: ev.name.clone(),
                 title: ev.title,
@@ -233,6 +330,7 @@ impl Engine {
                     wire,
                     supports_poll,
                     supports_push,
+                    supports_webhook,
                     filter_validator,
                     poll_filter_validator,
                     payload_validator,
@@ -257,12 +355,15 @@ impl Engine {
             default_stream_heartbeat_ms: config.default_stream_heartbeat_ms,
             min_stream_heartbeat_ms: config.min_stream_heartbeat_ms,
             max_stream_heartbeat_ms: config.max_stream_heartbeat_ms,
+            webhooks: compiled_webhooks,
             tools,
             capabilities,
             events,
             last_now_ms: 0,
             next_step_id: 0,
             pending: HashMap::new(),
+            verify_rate: BTreeMap::new(),
+            verify_caller_rate: BTreeMap::new(),
         })
     }
 }

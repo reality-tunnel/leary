@@ -159,6 +159,27 @@ fn collect_abort_state(
         | PendingStep::EventStreamPoll { .. }
         | PendingStep::IngestAppend { .. }
         | PendingStep::ContinueGet { .. }
-        | PendingStep::IngestFindWaiters { .. } => (None, Vec::new(), Vec::new()),
+        | PendingStep::IngestFindWaiters { .. }
+        | PendingStep::WebhookSubscribeLoad(_)
+        | PendingStep::WebhookSubscribeVerifyCheck(_)
+        | PendingStep::WebhookSubscribeQuotaCheck(_)
+        | PendingStep::WebhookSubscribeVerifyPost { .. }
+        | PendingStep::WebhookSubscribeVerifyStored(_)
+        | PendingStep::WebhookSubscribeInitialPoll(_)
+        | PendingStep::WebhookSubscribeRefreshPoll { .. }
+        | PendingStep::WebhookSubscribeRefreshResetPoll { .. }
+        | PendingStep::WebhookSubscribePersist { .. }
+        | PendingStep::WebhookUnsubscribeLoad { .. }
+        | PendingStep::WebhookUnsubscribeDelete { .. }
+        | PendingStep::WebhookDispatchEvent { .. }
+        | PendingStep::WebhookDispatchSubs { .. }
+        | PendingStep::WebhookReplayLoad { .. }
+        | PendingStep::WebhookReplayPoll { .. }
+        | PendingStep::WebhookReplayResetPoll { .. }
+        | PendingStep::WebhookResignLoad { .. }
+        | PendingStep::WebhookOutcomeLoad(_)
+        | PendingStep::WebhookOutcomePersist { .. }
+        | PendingStep::WebhookTerminateLoad { .. }
+        | PendingStep::WebhookTerminateDelete { .. } => (None, Vec::new(), Vec::new()),
     }
 }

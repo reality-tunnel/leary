@@ -4,7 +4,9 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use leary::{Caller, EffectResult, Engine, EventScope, ServerConfig, StepOutput};
+use leary::{
+    Caller, EffectResult, Engine, EventScope, ServerConfig, StepOutput, WebhookErrorCategory,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -101,6 +103,30 @@ struct RawCommand {
     heartbeat_ms: Option<u64>,
     #[serde(default)]
     emit_heartbeat_if_empty: Option<bool>,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    after_id: Option<String>,
+    #[serde(default)]
+    webhook_id: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    event_cursor: Option<String>,
+    #[serde(default)]
+    expected_generation: Option<u64>,
+    #[serde(default)]
+    reset_cursor: Option<bool>,
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    error: Option<WebhookErrorCategory>,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    code: Option<i64>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 fn req_field<T>(opt: Option<T>, key: &str) -> Result<T, String> {
@@ -299,6 +325,130 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
                     emit_heartbeat_if_empty,
                     now_ms,
                 )
+            })
+        }
+        "start_webhook_dispatch" => {
+            let scope = match req_field(raw.scope, "scope") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let event_id = match req_field(raw.event_id, "eventId") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            with_engine_step(|engine| {
+                engine.start_webhook_dispatch(scope, event_id, raw.after_id, now_ms)
+            })
+        }
+        "start_webhook_replay" => {
+            let sub_id = match req_field(
+                raw.subscription_id
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+                "subscriptionId",
+            ) {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            with_engine_step(|engine| {
+                engine.start_webhook_replay(sub_id, raw.cursor, raw.max_age_ms, now_ms)
+            })
+        }
+        "start_webhook_resign" => {
+            let sub_id = match req_field(
+                raw.subscription_id
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+                "subscriptionId",
+            ) {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let webhook_id = match req_field(raw.webhook_id, "webhookId") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let body = match req_field(raw.body, "body") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            with_engine_step(|engine| {
+                engine.start_webhook_resign_with_generation(
+                    sub_id,
+                    raw.expected_generation,
+                    webhook_id,
+                    body,
+                    now_ms,
+                )
+            })
+        }
+        "start_webhook_record_outcome" => {
+            let sub_id = match req_field(
+                raw.subscription_id
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+                "subscriptionId",
+            ) {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let event_cursor = match req_field(raw.event_cursor, "eventCursor") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let attempt = match req_field(raw.attempt, "attempt") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            with_engine_step(|engine| {
+                engine.start_webhook_record_outcome_with_options(
+                    sub_id,
+                    event_cursor,
+                    raw.expected_generation,
+                    raw.reset_cursor.unwrap_or(false),
+                    raw.status,
+                    raw.error,
+                    attempt,
+                    now_ms,
+                )
+            })
+        }
+        "start_webhook_terminate" => {
+            let sub_id = match req_field(
+                raw.subscription_id
+                    .and_then(|v| v.as_str().map(str::to_owned)),
+                "subscriptionId",
+            ) {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let code = match req_field(raw.code, "code") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let message = match req_field(raw.message, "message") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            with_engine_step(|engine| {
+                engine.start_webhook_terminate(sub_id, code, message, raw.data, now_ms)
             })
         }
         "start_ingest_event" => {

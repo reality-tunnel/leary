@@ -127,6 +127,59 @@ pub struct EventConfig {
     pub accepts_labels: Vec<String>,
 }
 
+/// Policy and bounds for SEP-3415 webhook delivery (`events/subscribe`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookConfig {
+    #[serde(default = "default_webhook_ttl_ms")]
+    pub default_ttl_ms: u64,
+    #[serde(default = "default_min_webhook_ttl_ms")]
+    pub min_ttl_ms: u64,
+    #[serde(default = "default_max_webhook_ttl_ms")]
+    pub max_ttl_ms: u64,
+    #[serde(default)]
+    pub allow_no_expiry: bool,
+    #[serde(default = "default_max_subscriptions_per_caller")]
+    pub max_subscriptions_per_caller: usize,
+    #[serde(default = "default_verification_ttl_ms")]
+    pub verification_ttl_ms: u64,
+    #[serde(default = "default_secret_rotation_grace_ms")]
+    pub secret_rotation_grace_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_url_prefixes: Vec<String>,
+    #[serde(default)]
+    pub require_allowlist: bool,
+    #[serde(default = "default_webhook_max_attempts")]
+    pub max_delivery_attempts: u32,
+    #[serde(default = "default_webhook_suspend_after_failures")]
+    pub suspend_after_failures: u32,
+    #[serde(default = "default_webhook_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_webhook_max_verifications_per_host_per_minute")]
+    pub max_verifications_per_host_per_minute: u32,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            default_ttl_ms: default_webhook_ttl_ms(),
+            min_ttl_ms: default_min_webhook_ttl_ms(),
+            max_ttl_ms: default_max_webhook_ttl_ms(),
+            allow_no_expiry: false,
+            max_subscriptions_per_caller: default_max_subscriptions_per_caller(),
+            verification_ttl_ms: default_verification_ttl_ms(),
+            secret_rotation_grace_ms: default_secret_rotation_grace_ms(),
+            allowed_url_prefixes: Vec::new(),
+            require_allowlist: false,
+            max_delivery_attempts: default_webhook_max_attempts(),
+            suspend_after_failures: default_webhook_suspend_after_failures(),
+            max_body_bytes: default_webhook_max_body_bytes(),
+            max_verifications_per_host_per_minute:
+                default_webhook_max_verifications_per_host_per_minute(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
@@ -166,6 +219,8 @@ pub struct ServerConfig {
     pub min_stream_heartbeat_ms: u64,
     #[serde(default = "default_max_stream_heartbeat_ms")]
     pub max_stream_heartbeat_ms: u64,
+    #[serde(default)]
+    pub webhooks: WebhookConfig,
 }
 
 pub(super) fn default_object_schema() -> Value {
@@ -214,6 +269,46 @@ fn default_min_stream_heartbeat_ms() -> u64 {
 
 fn default_max_stream_heartbeat_ms() -> u64 {
     60_000
+}
+
+fn default_webhook_ttl_ms() -> u64 {
+    3_600_000
+}
+
+fn default_min_webhook_ttl_ms() -> u64 {
+    60_000
+}
+
+fn default_max_webhook_ttl_ms() -> u64 {
+    86_400_000
+}
+
+fn default_max_subscriptions_per_caller() -> usize {
+    64
+}
+
+fn default_verification_ttl_ms() -> u64 {
+    86_400_000
+}
+
+fn default_secret_rotation_grace_ms() -> u64 {
+    300_000
+}
+
+fn default_webhook_max_attempts() -> u32 {
+    4
+}
+
+fn default_webhook_suspend_after_failures() -> u32 {
+    10
+}
+
+fn default_webhook_max_body_bytes() -> usize {
+    256 * 1024
+}
+
+fn default_webhook_max_verifications_per_host_per_minute() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

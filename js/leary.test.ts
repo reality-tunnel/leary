@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -10,14 +11,19 @@ import {
   capability,
   createHttpHandler,
   createLeary,
+  createNodeWebhookDeliverer,
   defineEvents,
+  isGloballyRoutableIp,
   matchesFilter,
   workflow,
   type Caller,
+  type EventScope,
   type Guest,
   type Infer,
   type LearyGuestContext,
   type LearyOptions,
+  type WebhookDeliveryRequest,
+  type WebhookDeliveryResponse,
 } from "./index.js";
 import { createWasiImports } from "./wasi.js";
 
@@ -3880,4 +3886,1670 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
   await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 6 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(pollCalls, callsAfterThrow);
+
+  // 8) terminate() overrides a prior graceful close() so buffered events are not drained after revocation.
+  const closeThenTerm = await fanLeary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "close-then-term",
+    method: "events/stream",
+    params: { name: "fan.ev", cursor: "0", heartbeatMs: 10_000 },
+  });
+  assert.equal(closeThenTerm.ok, true);
+  closeThenTerm.close();
+  closeThenTerm.terminate({ code: -32024, message: "Forbidden" });
+  const cttFrames: Array<Record<string, unknown>> = [];
+  for await (const frame of closeThenTerm.events) {
+    cttFrames.push(frame);
+  }
+  assert.equal(cttFrames.length, 2);
+  assert.equal(cttFrames[0]?.["method"], "notifications/events/terminated");
+  assert.equal(cttFrames[1]?.["id"], "close-then-term");
+});
+
+test("SEP-3415 webhook SSRF IP classification and Node deliverer defenses", async () => {
+  const blockedIps = [
+    "0.0.0.0",
+    "0.1.2.3",
+    "10.0.0.1",
+    "100.64.0.1",
+    "100.127.255.254",
+    "127.0.0.1",
+    "127.255.255.254",
+    "169.254.169.254",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.0.0.1",
+    "192.0.2.1",
+    "192.88.99.1",
+    "192.168.1.1",
+    "198.18.0.1",
+    "198.19.255.254",
+    "198.51.100.1",
+    "203.0.113.1",
+    "224.0.0.1",
+    "240.0.0.1",
+    "255.255.255.255",
+    "::",
+    "::1",
+    "::ffff:127.0.0.1",
+    "::ffff:93.184.216.34",
+    "64:ff9b::127.0.0.1",
+    "100::1",
+    "fc00::1",
+    "fd12:3456::1",
+    "fe80::1",
+    "fe80::1%en0",
+    "ff02::1",
+    "2001::1",
+    "2001:2::1",
+    "2001:db8::1",
+    "2002:5db8::1",
+    "3fff::1",
+    "3fff:0fff::1",
+    "0177.0.0.1",
+    "2130706433",
+    "",
+    " 93.184.216.34",
+  ];
+  for (const ip of blockedIps) {
+    assert.equal(isGloballyRoutableIp(ip), false, `expected blocked: ${ip}`);
+  }
+  const publicIps = [
+    "1.1.1.1",
+    "8.8.8.8",
+    "93.184.216.34",
+    "100.63.255.255",
+    "100.128.0.1",
+    "172.15.255.255",
+    "172.32.0.1",
+    "2001:4860:4860::8888",
+    "2606:4700:4700::1111",
+    "3fff:1000::1",
+  ];
+  for (const ip of publicIps) {
+    assert.equal(isGloballyRoutableIp(ip), true, `expected routable: ${ip}`);
+  }
+
+  let lookupCalls = 0;
+  const blockedDeliverer = createNodeWebhookDeliverer({
+    timeoutMs: 1_000,
+    lookup: async (host) => {
+      lookupCalls += 1;
+      if (host === "metadata.attacker.test") {
+        return [{ address: "169.254.169.254", family: 4 }];
+      }
+      if (host === "rebind.attacker.test") {
+        return [
+          { address: "93.184.216.34", family: 4 },
+          { address: "127.0.0.1", family: 4 },
+        ];
+      }
+      if (host === "slow.attacker.test") {
+        return await new Promise(() => {});
+      }
+      throw new Error("internal ENOTFOUND secret details");
+    },
+  });
+
+  // Scheme, userinfo, fragment, trailing dot, and private IP literals rejected without DNS lookup.
+  for (const url of [
+    "http://hooks.example.com/cb",
+    "https://user:pass@hooks.example.com/cb",
+    "https://hooks.example.com/cb#frag",
+    "https://hooks.example.com./cb",
+    "https://127.0.0.1/cb",
+    "https://[::1]/cb",
+    "https://2130706433/cb",
+  ]) {
+    const res = await blockedDeliverer({ url, headers: {}, body: "{}" });
+    assert.deepEqual(res, { error: "connection_refused" }, `expected block for ${url}`);
+  }
+  assert.equal(lookupCalls, 0);
+
+  // Delivery-time DNS resolving to private IP or mixed public+private IPs is rejected.
+  assert.deepEqual(
+    await blockedDeliverer({
+      url: "https://metadata.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "connection_refused" },
+  );
+  assert.deepEqual(
+    await blockedDeliverer({
+      url: "https://rebind.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "connection_refused" },
+  );
+
+  // DNS error sanitization never exposes raw errors; timeout returns fixed "timeout".
+  assert.deepEqual(
+    await blockedDeliverer({
+      url: "https://missing.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "connection_refused" },
+  );
+  const fastTimeoutDeliverer = createNodeWebhookDeliverer({
+    timeoutMs: 25,
+    lookup: async () => await new Promise(() => {}),
+  });
+  assert.deepEqual(
+    await fastTimeoutDeliverer({
+      url: "https://slow.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "timeout" },
+  );
+
+  // Already-aborted AbortSignal returns { error: "timeout" } cleanly without uncaught socket hang up.
+  const preAborted = new AbortController();
+  preAborted.abort(new Error("caller disconnected"));
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  process.on("uncaughtException", onUncaught);
+  try {
+    const abortRes = await blockedDeliverer({
+      url: "https://93.184.216.34/hook",
+      headers: {},
+      body: "{}",
+      signal: preAborted.signal,
+    });
+    assert.deepEqual(abortRes, { error: "timeout" });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(uncaught.length, 0);
+  } finally {
+    process.off("uncaughtException", onUncaught);
+  }
+});
+
+test("SEP-3415 webhooks end-to-end over dist/leary.wasm and HTTP with HMAC, rotation, retry, suspension, and labels", async () => {
+  const wasm = await loadTestWasm();
+  const makeSecret = () => `whsec_${randomBytes(32).toString("base64")}`;
+  const verifyStandardWebhook = (req: WebhookDeliveryRequest, secret: string): boolean => {
+    const id = req.headers["webhook-id"];
+    const ts = req.headers["webhook-timestamp"];
+    const sigHeader = req.headers["webhook-signature"];
+    if (!id || !ts || !sigHeader) return false;
+    const key = Buffer.from(secret.slice("whsec_".length), "base64");
+    const expected = `v1,${createHmac("sha256", key).update(`${id}.${ts}.${req.body}`).digest("base64")}`;
+    return sigHeader.split(" ").includes(expected);
+  };
+
+  const events = defineEvents({
+    "incident.webhook": {
+      title: "Incident Webhooks",
+      description: "Incidents delivered by poll, push, or webhook",
+      delivery: ["poll", "push", "webhook"],
+      payload: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          severity: { type: "string" },
+          email: { type: "string" },
+          secret: { type: "string" },
+        },
+        required: ["id"],
+      },
+      payloadFieldLabels: {
+        email: ["pii"],
+        secret: ["secret"],
+      },
+    },
+  });
+
+  // Fail-fast when webhook events are configured with a store missing WebhookSubscriptionStore.
+  const baseStore = new InMemoryStore();
+  const sixMethodOnlyStore = {
+    taskGet: (id: string) => baseStore.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      baseStore.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => baseStore.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => baseStore.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) =>
+      baseStore.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => baseStore.eventPoll(q),
+  };
+  await assert.rejects(
+    createLeary({
+      name: "missing-sub-store",
+      version: "0.1.0",
+      wasm,
+      store: sixMethodOnlyStore,
+      events,
+      tools: {},
+    }),
+    /WebhookSubscriptionStore/,
+  );
+
+  const clock = { now: 1_700_000_000_000 };
+  const store = new InMemoryStore();
+  const received: Array<{ req: WebhookDeliveryRequest; parsed: Record<string, unknown> }> = [];
+  let nextResponses: WebhookDeliveryResponse[] = [];
+
+  const deliverWebhook = async (req: WebhookDeliveryRequest): Promise<WebhookDeliveryResponse> => {
+    const parsed = JSON.parse(req.body) as Record<string, unknown>;
+    received.push({ req, parsed });
+    if (parsed["type"] === "verification") {
+      return {
+        status: 200,
+        body: JSON.stringify({ challenge: parsed["challenge"] }),
+      };
+    }
+    const scripted = nextResponses.shift();
+    if (scripted !== undefined) {
+      return scripted;
+    }
+    return { status: 200, body: "ok" };
+  };
+
+  const leary = await createLeary({
+    name: "webhook-e2e",
+    version: "0.1.0",
+    wasm,
+    store,
+    now: () => clock.now,
+    deliverWebhook,
+    webhookRetryDelayMs: () => 5,
+    webhooks: {
+      defaultTtlMs: 300_000,
+      minTtlMs: 10_000,
+      maxTtlMs: 600_000,
+      secretRotationGraceMs: 60_000,
+      maxDeliveryAttempts: 3,
+      suspendAfterFailures: 3,
+    },
+    labels: {
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+        onEmitEvent: "deny",
+        onCapabilityCall: "deny",
+      },
+      secret: {},
+    },
+    events,
+    tools: {
+      emit_incident: workflow({
+        input: {
+          type: "object",
+          properties: { id: { type: "string" }, severity: { type: "string" } },
+          required: ["id", "severity"],
+        },
+        run: async (input, g: Guest<Record<string, never>, typeof events>) =>
+          await g.emitEvent("incident.webhook", {
+            id: input.id,
+            severity: input.severity,
+          }),
+      }),
+    },
+  });
+
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+  const handle = createHttpHandler(leary, {
+    authenticate: () => alice,
+  });
+  const postMcp = async (body: Record<string, unknown>, mcpName?: string) => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": String(body["method"]),
+    };
+    if (mcpName !== undefined) {
+      headers["Mcp-Name"] = mcpName;
+    }
+    return await handle(
+      new Request("https://api.example.com/mcp", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      }),
+    );
+  };
+
+  try {
+    const secret1 = makeSecret();
+    const secret2 = makeSecret();
+    const cbUrl = "https://receiver.example.com/hooks/mcp";
+
+    // Missing or mismatched Mcp-Name on events/subscribe & events/unsubscribe -> HTTP 400 -32020.
+    const noHdr = await postMcp({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "incident.webhook",
+        delivery: { mode: "webhook", url: cbUrl, secret: secret1 },
+      },
+    });
+    assert.equal(noHdr.status, 400);
+    assert.equal(
+      ((await noHdr.json()) as Record<string, Record<string, unknown>>)["error"]?.["code"],
+      -32020,
+    );
+
+    const badHdrUnsub = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "events/unsubscribe",
+        params: {
+          name: "incident.webhook",
+          delivery: { url: cbUrl },
+        },
+      },
+      "wrong.event",
+    );
+    assert.equal(badHdrUnsub.status, 400);
+    assert.equal(
+      ((await badHdrUnsub.json()) as Record<string, Record<string, unknown>>)["error"]?.["code"],
+      -32020,
+    );
+
+    // 1. Subscribe via HTTP triggers signed verification challenge & verifies with node:crypto HMAC-SHA256.
+    const subHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret1 },
+        },
+      },
+      "incident.webhook",
+    );
+    assert.equal(subHttp.status, 200);
+    const subJson = (await subHttp.json()) as {
+      result: { id: string; cursor: string; refreshBefore: string; truncated: boolean };
+    };
+    const subId = subJson.result.id;
+    assert.ok(subId.startsWith("sub_"));
+    assert.equal(received.length, 1);
+    const verifyMsg = received[0];
+    assert.ok(verifyMsg);
+    assert.equal(verifyMsg.parsed["type"], "verification");
+    assert.equal(verifyMsg.req.headers["X-MCP-Subscription-Id"], subId);
+    assert.equal(verifyStandardWebhook(verifyMsg.req, secret1), true);
+
+    // 2. Live ingestEvent + workflow emitEvent deliver signed POSTs; PII redacted; secret denied.
+    received.length = 0;
+    clock.now += 1_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-1",
+      severity: "P1",
+      email: "oncall@acme.test",
+    });
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-secret",
+      severity: "P1",
+      secret: "top-secret-token",
+    });
+    await leary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "emit_incident",
+        arguments: { id: "inc-wf", severity: "P1" },
+        _meta: TASKS_META,
+      },
+    });
+    await leary.flushWebhooks();
+
+    assert.equal(received.length, 2);
+    const live0 = received[0];
+    const live1 = received[1];
+    assert.ok(live0 && live1);
+    assert.deepEqual(live0.parsed["data"], {
+      id: "inc-1",
+      severity: "P1",
+      email: "[REDACTED]",
+    });
+    assert.equal(verifyStandardWebhook(live0.req, secret1), true);
+    assert.deepEqual(live1.parsed["data"], {
+      id: "inc-wf",
+      severity: "P1",
+    });
+    assert.equal(verifyStandardWebhook(live1.req, secret1), true);
+
+    // 3. Refresh active subscription with persisted cursor & rotated secret: NO duplicate replay, dual-signed deliveries.
+    received.length = 0;
+    clock.now += 2_000;
+    const refreshHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret2 },
+          cursor: "0",
+        },
+      },
+      "incident.webhook",
+    );
+    assert.equal(refreshHttp.status, 200);
+    const refreshJson = (await refreshHttp.json()) as {
+      result: { id: string; deliveryStatus: { active: boolean; lastError: string | null } };
+    };
+    assert.equal(refreshJson.result.id, subId);
+    assert.equal(refreshJson.result.deliveryStatus.active, true);
+    assert.equal(refreshJson.result.deliveryStatus.lastError, null);
+    await leary.flushWebhooks();
+    assert.equal(received.length, 0, "active refresh must not re-replay old events");
+
+    // Next delivery verifies under BOTH secret2 (new) and secret1 (old) during grace window.
+    clock.now += 1_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-rot",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 1);
+    const rot0 = received[0];
+    assert.ok(rot0);
+    assert.equal(verifyStandardWebhook(rot0.req, secret2), true);
+    assert.equal(verifyStandardWebhook(rot0.req, secret1), true);
+
+    // 4. Retry on 503 preserves webhook-id, updates timestamp/signature; 410 & 413 do not retry or suspend.
+    received.length = 0;
+    nextResponses = [
+      { status: 503, body: "busy" },
+      { status: 200, body: "ok" },
+    ];
+    clock.now += 1_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-retry",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 2);
+    const ret0 = received[0];
+    const ret1 = received[1];
+    assert.ok(ret0 && ret1);
+    assert.equal(ret0.req.headers["webhook-id"], ret1.req.headers["webhook-id"]);
+    assert.equal(verifyStandardWebhook(ret1.req, secret2), true);
+
+    received.length = 0;
+    nextResponses = [
+      { status: 410, body: "gone" },
+      { status: 413, body: "too big" },
+    ];
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-410",
+      severity: "P1",
+    });
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-413",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 2);
+
+    // 5. Three 500s suspend subscription; refresh reports active: false and auto-replays missed event.
+    received.length = 0;
+    nextResponses = [{ status: 500 }, { status: 500 }, { status: 500 }];
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-fail",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 3);
+
+    // While suspended, refresh reactivates and replays inc-fail automatically!
+    received.length = 0;
+    const reactHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret2 },
+        },
+      },
+      "incident.webhook",
+    );
+    const reactJson = (await reactHttp.json()) as {
+      result: { deliveryStatus: { active: boolean; lastError: string | null } };
+    };
+    assert.equal(reactJson.result.deliveryStatus.active, false);
+    assert.equal(reactJson.result.deliveryStatus.lastError, "http_5xx");
+    await leary.flushWebhooks();
+    assert.equal(received.length, 1);
+    const reactMsg = received[0];
+    assert.ok(reactMsg);
+    assert.equal((reactMsg.parsed["data"] as Record<string, unknown>)["id"], "inc-fail");
+
+    // 6. Unsubscribe + resubscribe with cursor + maxAgeMs replays only recent events without duplicate gap.
+    const unsubHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "events/unsubscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { url: cbUrl },
+        },
+      },
+      "incident.webhook",
+    );
+    assert.equal(unsubHttp.status, 200);
+
+    clock.now += 10_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-recent",
+      severity: "P1",
+    });
+    received.length = 0;
+    const resubHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret2 },
+          cursor: "0",
+          maxAgeMs: 2_000,
+        },
+      },
+      "incident.webhook",
+    );
+    const resubJson = (await resubHttp.json()) as { result: { truncated: boolean } };
+    assert.equal(resubJson.result.truncated, true);
+    await leary.flushWebhooks();
+    assert.equal(received.length, 1);
+    const resubMsg = received[0];
+    assert.ok(resubMsg);
+    assert.equal(resubMsg.parsed["type"], undefined);
+    assert.equal((resubMsg.parsed["data"] as Record<string, unknown>)["id"], "inc-recent");
+
+    // 7. terminateWebhookSubscription posts signed terminated envelope and deletes subscription.
+    received.length = 0;
+    const terminated = await leary.terminateWebhookSubscription(subId, {
+      code: -32024,
+      message: "Forbidden",
+      data: { reason: "Access revoked" },
+    });
+    assert.equal(terminated, true);
+    assert.equal(received.length, 1);
+    const termMsg = received[0];
+    assert.ok(termMsg);
+    assert.equal(termMsg.parsed["type"], "terminated");
+    assert.equal((termMsg.parsed["error"] as Record<string, unknown>)["code"], -32024);
+    assert.equal(verifyStandardWebhook(termMsg.req, secret2), true);
+    assert.equal(leary.activeSteps(), 0);
+  } finally {
+    leary.closeWebhooks();
+  }
+
+  // 8. onWebhookDispatch offload hook + manual dispatchWebhooks.
+  const offloaded: Array<{ scope: { tenant?: string; subject?: string }; eventId: string }> = [];
+  const offloadedPosts: WebhookDeliveryRequest[] = [];
+  const offloadLeary = await createLeary({
+    name: "webhook-offload",
+    version: "0.1.0",
+    wasm,
+    labels: {
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+        onEmitEvent: "deny",
+        onCapabilityCall: "deny",
+      },
+      secret: {},
+    },
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      offloadedPosts.push(req);
+      return { status: 200, body: "ok" };
+    },
+    onWebhookDispatch: (ev) => {
+      offloaded.push(ev);
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    await offloadLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "incident.webhook",
+        delivery: { mode: "webhook", url: "https://offload.example.com/cb", secret: s },
+      },
+    });
+    await offloadLeary.flushWebhooks();
+    await offloadLeary.ingestEvent({ tenant: "acme" }, "incident.webhook", { id: "off-1" });
+    await offloadLeary.flushWebhooks();
+    assert.equal(offloaded.length, 1);
+    assert.equal(offloadedPosts.length, 0);
+    const firstOffload = offloaded[0];
+    assert.ok(firstOffload);
+
+    const dispatched = await offloadLeary.dispatchWebhooks(
+      firstOffload.scope,
+      firstOffload.eventId,
+    );
+    assert.equal(dispatched.queued, 1);
+    await offloadLeary.flushWebhooks();
+    assert.equal(offloadedPosts.length, 1);
+    const firstPost = offloadedPosts[0];
+    assert.ok(firstPost);
+    assert.equal(verifyStandardWebhook(firstPost, s), true);
+  } finally {
+    offloadLeary.closeWebhooks();
+  }
+});
+
+test("SEP-3415 webhook resilience: CAS races, 400-event replay, unsubscribe/expiry stop, ABI bounds, and v1->v2 label tightening", async () => {
+  const wasm = await loadTestWasm();
+  const makeSecret = () => `whsec_${randomBytes(32).toString("base64")}`;
+  const verifyStandardWebhook = (req: WebhookDeliveryRequest, secret: string): boolean => {
+    const id = req.headers["webhook-id"];
+    const ts = req.headers["webhook-timestamp"];
+    const sigHeader = req.headers["webhook-signature"];
+    if (!id || !ts || !sigHeader) return false;
+    const key = Buffer.from(secret.slice("whsec_".length), "base64");
+    const expected = `v1,${createHmac("sha256", key).update(`${id}.${ts}.${req.body}`).digest("base64")}`;
+    return sigHeader.split(" ").includes(expected);
+  };
+
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+  const bob: Caller = { subject: "bob", tenant: "other" };
+  const events = defineEvents({
+    "work.ev": {
+      delivery: ["poll", "webhook"],
+      payload: {
+        type: "object",
+        properties: {
+          n: { type: "number" },
+          tag: { type: "string" },
+          email: { type: "string" },
+          blob: { type: "string" },
+        },
+        required: ["n"],
+      },
+    },
+  });
+
+  // 1. 400-event replay delivers all 400 in exact order with zero drops or watermark skips.
+  const store400 = new InMemoryStore();
+  const delivered400: number[] = [];
+  const leary400 = await createLeary({
+    name: "replay-400",
+    version: "0.1.0",
+    wasm,
+    store: store400,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      delivered400.push((parsed["data"] as { n: number }).n);
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    for (let i = 1; i <= 400; i++) {
+      await leary400.ingestEvent({ tenant: "acme" }, "work.ev", { n: i });
+    }
+    await leary400.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://replay.example.com/cb", secret: makeSecret() },
+        cursor: "0",
+      },
+    });
+    await leary400.flushWebhooks();
+    assert.equal(delivered400.length, 400);
+    assert.equal(delivered400[0], 1);
+    assert.equal(delivered400[399], 400);
+  } finally {
+    leary400.closeWebhooks();
+  }
+
+  // 2. Async-store CAS races: unsubscribe, terminate, and secret rotation interleaved during outcome write.
+  const innerCas = new InMemoryStore();
+  let holdNextPut = false;
+  const heldPut: { release: (() => void) | null } = { release: null };
+  let putEntered: (() => void) | null = null;
+  const asyncCasStore = {
+    taskGet: (id: string) => innerCas.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      innerCas.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => innerCas.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => innerCas.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => innerCas.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => innerCas.eventPoll(q),
+    subscriptionGet: (id: string) => Promise.resolve(innerCas.subscriptionGet(id)),
+    subscriptionPutIfVersion: async (
+      expectedVersion: number,
+      record: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      maxPerCaller: number,
+      nowMs: number,
+    ) => {
+      if (expectedVersion > 0 && holdNextPut) {
+        holdNextPut = false;
+        const release = new Promise<void>((resolve) => {
+          heldPut.release = resolve;
+        });
+        putEntered?.();
+        putEntered = null;
+        await release;
+        heldPut.release = null;
+      }
+      return innerCas.subscriptionPutIfVersion(expectedVersion, record, maxPerCaller, nowMs);
+    },
+    subscriptionDelete: (id: string) => Promise.resolve(innerCas.subscriptionDelete(id)),
+    subscriptionCount: (caller: Caller, nowMs: number) =>
+      Promise.resolve(innerCas.subscriptionCount(caller, nowMs)),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      Promise.resolve(innerCas.subscriptionFindMatching(e, s, n, l, a)),
+    verificationGet: (k: string, n: number) => Promise.resolve(innerCas.verificationGet(k, n)),
+    verificationPut: (k: string, u: number) => Promise.resolve(innerCas.verificationPut(k, u)),
+  };
+
+  const casPosts: WebhookDeliveryRequest[] = [];
+  const casClock = { now: 1_700_000_000_000 };
+  const casLeary = await createLeary({
+    name: "cas-race",
+    version: "0.1.0",
+    wasm,
+    store: asyncCasStore,
+    subscriptionStore: asyncCasStore,
+    now: () => casClock.now,
+    webhooks: { secretRotationGraceMs: 0 },
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      casPosts.push(req);
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s1 = makeSecret();
+    const s2 = makeSecret();
+    const cb = "https://cas.example.com/cb";
+    const subRes = await casLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s1 } },
+    });
+    assert.ok(subRes);
+    const subId = (subRes["result"] as { id: string }).id;
+
+    // 2a) Interleave secret rotation during outcome write -> rotated secret & extended TTL survive!
+    let waitPut = new Promise<void>((resolve) => {
+      putEntered = resolve;
+    });
+    holdNextPut = true;
+    await casLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1 });
+    await waitPut;
+    const rotRes = await casLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: cb, secret: s2 },
+        ttlMs: 600_000,
+      },
+    });
+    assert.ok(rotRes?.["result"]);
+    heldPut.release?.();
+    await casLeary.flushWebhooks();
+
+    casPosts.length = 0;
+    await casLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 2 });
+    await casLeary.flushWebhooks();
+    assert.equal(casPosts.length, 1);
+    const rotPost = casPosts[0];
+    assert.ok(rotPost);
+    assert.equal(verifyStandardWebhook(rotPost, s2), true, "rotated secret must not be clobbered");
+    assert.equal(verifyStandardWebhook(rotPost, s1), false);
+
+    // 2b) Interleave unsubscribe during outcome write -> deleted row is NOT resurrected!
+    waitPut = new Promise<void>((resolve) => {
+      putEntered = resolve;
+    });
+    holdNextPut = true;
+    await casLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 3 });
+    await waitPut;
+    const unsubRes = await casLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "events/unsubscribe",
+      params: { name: "work.ev", delivery: { url: cb } },
+    });
+    assert.ok(unsubRes?.["result"]);
+    heldPut.release?.();
+    await casLeary.flushWebhooks();
+    assert.equal(
+      innerCas.subscriptionGet(subId),
+      null,
+      "outcome must never resurrect unsubscribed row",
+    );
+
+    casPosts.length = 0;
+    await casLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 4 });
+    await casLeary.flushWebhooks();
+    assert.equal(casPosts.length, 0);
+  } finally {
+    casLeary.closeWebhooks();
+  }
+
+  // 3. Unsubscribe & expiry stop pending events immediately; restart + refresh / resumeWebhookSubscription drains pending events.
+  const stopStore = new InMemoryStore();
+  const stopClock = { now: 1_700_000_000_000 };
+  const stopDelivered: number[] = [];
+  let releaseFirstPost: (() => void) | null = null;
+  let firstPostEntered: (() => void) | null = null;
+  const stopLeary = await createLeary({
+    name: "stop-test",
+    version: "0.1.0",
+    wasm,
+    store: stopStore,
+    now: () => stopClock.now,
+    webhooks: { defaultTtlMs: 60_000, minTtlMs: 10_000, maxTtlMs: 600_000, allowNoExpiry: true },
+    deliverWebhook: async (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      stopDelivered.push((parsed["data"] as { n: number }).n);
+      if (releaseFirstPost !== null) {
+        const wait = new Promise<void>((resolve) => {
+          releaseFirstPost = resolve;
+        });
+        firstPostEntered?.();
+        firstPostEntered = null;
+        await wait;
+        releaseFirstPost = null;
+      }
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    const cb = "https://stop.example.com/cb";
+    await stopLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    const firstEntered = new Promise<void>((resolve) => {
+      firstPostEntered = resolve;
+    });
+    releaseFirstPost = () => {};
+    await stopLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1 });
+    await firstEntered;
+    await stopLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 2 });
+    await stopLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 3 });
+    await stopLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/unsubscribe",
+      params: { name: "work.ev", delivery: { url: cb } },
+    });
+    releaseFirstPost();
+    await stopLeary.flushWebhooks();
+    assert.deepEqual(stopDelivered, [1], "unsubscribe must stop pending events immediately");
+
+    // Restart with a fresh instance sharing stopStore: refresh and resumeWebhookSubscription drain pending events!
+    const noExpRes = await stopLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: cb, secret: s },
+        ttlMs: null,
+      },
+    });
+    assert.ok(noExpRes);
+    const noExpId = (noExpRes["result"] as { id: string }).id;
+    stopLeary.closeWebhooks();
+
+    // Events appended while previous process was stopped.
+    stopStore.eventAppend({
+      scope: { tenant: "acme" },
+      name: "work.ev",
+      timestamp: new Date(stopClock.now + 1_000).toISOString(),
+      createdAtMs: stopClock.now + 1_000,
+      data: { n: 10 },
+    });
+    stopStore.eventAppend({
+      scope: { tenant: "acme" },
+      name: "work.ev",
+      timestamp: new Date(stopClock.now + 2_000).toISOString(),
+      createdAtMs: stopClock.now + 2_000,
+      data: { n: 11 },
+    });
+
+    const restartedDelivered: number[] = [];
+    const restarted = await createLeary({
+      name: "stop-test-restarted",
+      version: "0.1.0",
+      wasm,
+      store: stopStore,
+      now: () => stopClock.now + 3_000,
+      deliverWebhook: (req) => {
+        const parsed = JSON.parse(req.body) as Record<string, unknown>;
+        restartedDelivered.push((parsed["data"] as { n: number }).n);
+        return { status: 200, body: "ok" };
+      },
+      events,
+      tools: {},
+    });
+    try {
+      restarted.resumeWebhookSubscription(noExpId);
+      await restarted.flushWebhooks();
+      assert.deepEqual(restartedDelivered, [10, 11]);
+    } finally {
+      restarted.closeWebhooks();
+    }
+  } finally {
+    stopLeary.closeWebhooks();
+  }
+
+  // 4. ABI safety (16 KiB args cap, 16 subscribers x 250 KiB event) & verify tarpit does not starve maxActiveSteps.
+  const abiStore = new InMemoryStore();
+  let bigDeliveries = 0;
+  let releaseTarpit!: () => void;
+  const tarpitWait = new Promise<void>((resolve) => {
+    releaseTarpit = resolve;
+  });
+  let tarpitCount = 0;
+  let tarpitsReady!: () => void;
+  const waitTarpits = new Promise<void>((resolve) => {
+    tarpitsReady = resolve;
+  });
+  const abiLeary = await createLeary({
+    name: "abi-and-tarpit",
+    version: "0.1.0",
+    wasm,
+    store: abiStore,
+    maxActiveSteps: 4,
+    webhooks: {
+      maxSubscriptionsPerCaller: 20,
+      maxVerificationsPerHostPerMinute: 100,
+      allowedUrlPrefixes: ["https://allowed.example.com/"],
+    },
+    deliverWebhook: async (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        tarpitCount += 1;
+        if (tarpitCount === 8) tarpitsReady();
+        await tarpitWait;
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      bigDeliveries += 1;
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    // Oversized arguments (> 16 KiB) rejected with -32602.
+    const bigArgsRes = await abiLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        arguments: { tag: "a".repeat(20_000) },
+        delivery: {
+          mode: "webhook",
+          url: "https://allowed.example.com/big",
+          secret: makeSecret(),
+        },
+      },
+    });
+    assert.ok(bigArgsRes);
+    assert.equal((bigArgsRes["error"] as Record<string, unknown>)["code"], -32602);
+
+    // 16 allowlisted subscribers + 250 KiB event delivers cleanly to all 16 without hitting 4 MiB ABI cap.
+    for (let i = 0; i < 16; i++) {
+      const r = await abiLeary.handleRequest(alice, {
+        jsonrpc: "2.0",
+        id: 10 + i,
+        method: "events/subscribe",
+        params: {
+          name: "work.ev",
+          delivery: {
+            mode: "webhook",
+            url: `https://allowed.example.com/sub/${i}`,
+            secret: makeSecret(),
+          },
+        },
+      });
+      assert.ok(r?.["result"]);
+    }
+    await abiLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1, blob: "x".repeat(250_000) });
+    await abiLeary.flushWebhooks();
+    assert.equal(bigDeliveries, 16);
+
+    // 8 hanging verification subscribes (> maxActiveSteps=4) from Alice do NOT block Bob's events/poll.
+    const hanging = Array.from({ length: 8 }, (_, i) =>
+      abiLeary.handleRequest(
+        { subject: `atk-${i}`, tenant: "atk" },
+        {
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "events/subscribe",
+          params: {
+            name: "work.ev",
+            delivery: {
+              mode: "webhook",
+              url: `https://tarpit-${i}.example.com/cb`,
+              secret: makeSecret(),
+            },
+          },
+        },
+      ),
+    );
+    await waitTarpits;
+    const bobPoll = await abiLeary.handleRequest(bob, {
+      jsonrpc: "2.0",
+      id: 200,
+      method: "events/poll",
+      params: { name: "work.ev" },
+    });
+    assert.ok(
+      bobPoll?.["result"],
+      "tarpit verification must not starve other tenants' events/poll",
+    );
+    releaseTarpit();
+    await Promise.all(hanging);
+  } finally {
+    abiLeary.closeWebhooks();
+  }
+
+  // 5. v1 -> v2 confidentiality label tightening blocks persisted subscription filter oracle.
+  const migrateStore = new InMemoryStore();
+  const v1 = await createLeary({
+    name: "v1",
+    version: "0.1.0",
+    wasm,
+    store: migrateStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      return parsed["type"] === "verification"
+        ? { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) }
+        : { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  await v1.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "events/subscribe",
+    params: {
+      name: "work.ev",
+      arguments: { email: "target@secret.corp" },
+      delivery: { mode: "webhook", url: "https://oracle.example.com/cb", secret: makeSecret() },
+    },
+  });
+  v1.closeWebhooks();
+
+  const v2Posts: WebhookDeliveryRequest[] = [];
+  const v2 = await createLeary({
+    name: "v2",
+    version: "0.2.0",
+    wasm,
+    store: migrateStore,
+    labels: {
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+        onEmitEvent: "deny",
+        onCapabilityCall: "deny",
+      },
+    },
+    deliverWebhook: (req) => {
+      v2Posts.push(req);
+      return { status: 200, body: "ok" };
+    },
+    events: defineEvents({
+      "work.ev": {
+        delivery: ["poll", "webhook"],
+        payload: {
+          type: "object",
+          properties: { n: { type: "number" }, email: { type: "string" } },
+          required: ["n"],
+        },
+        payloadFieldLabels: { email: ["pii"] },
+      },
+    }),
+    tools: {},
+  });
+  try {
+    await v2.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1, email: "target@secret.corp" });
+    await v2.flushWebhooks();
+    assert.equal(
+      v2Posts.length,
+      0,
+      "persisted filter on newly labeled field must not leak presence",
+    );
+  } finally {
+    v2.closeWebhooks();
+  }
+
+  // 6. Write-failing outcome store must NOT endlessly re-POST (Opus R2 B1).
+  const roInner = new InMemoryStore();
+  let roPostCount = 0;
+  let roErrors = 0;
+  const roStore = {
+    taskGet: (id: string) => roInner.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      roInner.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => roInner.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => roInner.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => roInner.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => roInner.eventPoll(q),
+    subscriptionGet: (id: string) => roInner.subscriptionGet(id),
+    subscriptionPutIfVersion: (
+      expectedVersion: number,
+      record: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      maxPerCaller: number,
+      nowMs: number,
+    ) => {
+      if (expectedVersion > 0) {
+        throw new Error("read-only replica: writes disabled");
+      }
+      return roInner.subscriptionPutIfVersion(expectedVersion, record, maxPerCaller, nowMs);
+    },
+    subscriptionDelete: (id: string) => roInner.subscriptionDelete(id),
+    subscriptionCount: (caller: Caller, nowMs: number) => roInner.subscriptionCount(caller, nowMs),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      roInner.subscriptionFindMatching(e, s, n, l, a),
+    verificationGet: (k: string, n: number) => roInner.verificationGet(k, n),
+    verificationPut: (k: string, u: number) => roInner.verificationPut(k, u),
+  };
+  const roLeary = await createLeary({
+    name: "ro-outcome",
+    version: "0.1.0",
+    wasm,
+    store: roStore,
+    subscriptionStore: roStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      roPostCount += 1;
+      return { status: 200, body: "ok" };
+    },
+    onWebhookError: () => {
+      roErrors += 1;
+    },
+    events,
+    tools: {},
+  });
+  try {
+    await roLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://ro.example.com/cb", secret: makeSecret() },
+      },
+    });
+    await roLeary.flushWebhooks();
+    await roLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1 });
+    await roLeary.flushWebhooks();
+    assert.equal(roPostCount, 1, "write-failing outcome store must never re-POST the event");
+    assert.ok(roErrors >= 1);
+  } finally {
+    roLeary.closeWebhooks();
+  }
+
+  // 7. Stale outcome CAS retry cannot corrupt a recreated subscription's cursor or status (Neon R2 B3).
+  const genInner = new InMemoryStore();
+  let holdGenPut = false;
+  const genHeld: { release: (() => void) | null } = { release: null };
+  let genPutEntered: (() => void) | null = null;
+  const genStore = {
+    taskGet: (id: string) => genInner.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      genInner.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => genInner.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => genInner.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => genInner.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => genInner.eventPoll(q),
+    subscriptionGet: (id: string) => Promise.resolve(genInner.subscriptionGet(id)),
+    subscriptionPutIfVersion: async (
+      expectedVersion: number,
+      record: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      maxPerCaller: number,
+      nowMs: number,
+    ) => {
+      if (expectedVersion > 0 && holdGenPut) {
+        holdGenPut = false;
+        const wait = new Promise<void>((resolve) => {
+          genHeld.release = resolve;
+        });
+        genPutEntered?.();
+        genPutEntered = null;
+        await wait;
+        genHeld.release = null;
+      }
+      return genInner.subscriptionPutIfVersion(expectedVersion, record, maxPerCaller, nowMs);
+    },
+    subscriptionDelete: (id: string) => Promise.resolve(genInner.subscriptionDelete(id)),
+    subscriptionCount: (caller: Caller, nowMs: number) =>
+      Promise.resolve(genInner.subscriptionCount(caller, nowMs)),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      Promise.resolve(genInner.subscriptionFindMatching(e, s, n, l, a)),
+    verificationGet: (k: string, n: number) => Promise.resolve(genInner.verificationGet(k, n)),
+    verificationPut: (k: string, u: number) => Promise.resolve(genInner.verificationPut(k, u)),
+  };
+  const genDelivered: number[] = [];
+  const genLeary = await createLeary({
+    name: "gen-guard",
+    version: "0.1.0",
+    wasm,
+    store: genStore,
+    subscriptionStore: genStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      genDelivered.push((parsed["data"] as { n: number }).n);
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    const cb = "https://gen.example.com/cb";
+    await genLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1 });
+    await genLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 2 });
+    await genLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    await genLeary.flushWebhooks();
+
+    const waitPut = new Promise<void>((resolve) => {
+      genPutEntered = resolve;
+    });
+    holdGenPut = true;
+    await genLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 3 });
+    await waitPut;
+
+    // Unsubscribe & recreate with cursor "0" while old outcome for event 3 is paused!
+    await genLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/unsubscribe",
+      params: { name: "work.ev", delivery: { url: cb } },
+    });
+    genDelivered.length = 0;
+    await genLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s }, cursor: "0" },
+    });
+    genHeld.release?.();
+    await genLeary.flushWebhooks();
+    assert.deepEqual(
+      genDelivered,
+      [1, 2, 3],
+      "stale outcome from previous subscription generation must not advance recreated cursor",
+    );
+  } finally {
+    genLeary.closeWebhooks();
+  }
+
+  // 8. Custom store omitting eventCursors does not infinite-loop gap envelopes (Neon R2 B4),
+  //    invalid stored cursor recovers via gap/reset (Opus R2 SF1), query strings are preserved in
+  //    verification cache (Neon R2 SF2), and verify_rate cannot be evicted by decoys (Neon R2 B1).
+  const noCursorsInner = new InMemoryStore();
+  let forceInvalidCursorOnce = false;
+  const customStore = {
+    taskGet: (id: string) => noCursorsInner.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      noCursorsInner.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => noCursorsInner.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => noCursorsInner.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) =>
+      noCursorsInner.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => {
+      if (forceInvalidCursorOnce && q.afterCursor !== null && q.afterCursor !== undefined) {
+        forceInvalidCursorOnce = false;
+        return { events: [], cursor: "", truncated: false, hasMore: false, invalidCursor: true };
+      }
+      const res = noCursorsInner.eventPoll(q);
+      return {
+        events: res.events,
+        cursor: res.cursor,
+        truncated: res.truncated ?? false,
+        hasMore: res.hasMore ?? false,
+        invalidCursor: res.invalidCursor ?? false,
+      };
+    },
+    subscriptionGet: (id: string) => noCursorsInner.subscriptionGet(id),
+    subscriptionPutIfVersion: (
+      v: number,
+      r: Parameters<InMemoryStore["subscriptionPutIfVersion"]>[1],
+      m: number,
+      n: number,
+    ) => noCursorsInner.subscriptionPutIfVersion(v, r, m, n),
+    subscriptionDelete: (id: string) => noCursorsInner.subscriptionDelete(id),
+    subscriptionCount: (c: Caller, n: number) => noCursorsInner.subscriptionCount(c, n),
+    subscriptionFindMatching: (e: string, s: EventScope, n: number, l: number, a: string | null) =>
+      noCursorsInner.subscriptionFindMatching(e, s, n, l, a),
+    verificationGet: (k: string, n: number) => noCursorsInner.verificationGet(k, n),
+    verificationPut: (k: string, u: number) => noCursorsInner.verificationPut(k, u),
+  };
+  const gapMsgs: Array<Record<string, unknown>> = [];
+  let verifyAttemptsVictim = 0;
+  let verifyAttemptsQueryB = 0;
+  const edgeClock = { now: 1_700_000_000_000 };
+  const edgeLeary = await createLeary({
+    name: "edge-r2",
+    version: "0.1.0",
+    wasm,
+    store: customStore,
+    subscriptionStore: customStore,
+    now: () => edgeClock.now,
+    maxEventPollBytes: 1_024,
+    webhooks: {
+      maxVerificationsPerHostPerMinute: 2,
+      maxSubscriptionsPerCaller: 10,
+    },
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        if (req.url.includes("victim.example.com")) {
+          verifyAttemptsVictim += 1;
+          return { status: 403 };
+        }
+        if (req.url.includes("dest=b")) {
+          verifyAttemptsQueryB += 1;
+          return { status: 403 };
+        }
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      gapMsgs.push(parsed);
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    await edgeLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 1, blob: "x".repeat(2_000) });
+    await edgeLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 2 });
+    const s = makeSecret();
+    await edgeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://gap.example.com/cb", secret: s },
+        cursor: "0",
+      },
+    });
+    await edgeLeary.flushWebhooks();
+    assert.ok(gapMsgs.length <= 2, `expected bounded deliveries, got ${gapMsgs.length}`);
+
+    gapMsgs.length = 0;
+    forceInvalidCursorOnce = true;
+    await edgeLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 3 });
+    await edgeLeary.flushWebhooks();
+    assert.equal(gapMsgs[0]?.["type"], "gap");
+
+    const qa = await edgeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://router.example.com/hook?dest=a", secret: s },
+      },
+    });
+    assert.ok(qa?.["result"]);
+    const qb = await edgeLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "events/subscribe",
+      params: {
+        name: "work.ev",
+        delivery: { mode: "webhook", url: "https://router.example.com/hook?dest=b", secret: s },
+      },
+    });
+    assert.ok(qb);
+    assert.equal(verifyAttemptsQueryB, 1);
+    assert.equal((qb["error"] as Record<string, unknown>)["code"], -32027);
+
+    for (let i = 0; i < 3; i++) {
+      await edgeLeary.handleRequest(
+        { subject: `v-${i}`, tenant: "t-v" },
+        {
+          jsonrpc: "2.0",
+          id: 10 + i,
+          method: "events/subscribe",
+          params: {
+            name: "work.ev",
+            delivery: { mode: "webhook", url: "https://victim.example.com/cb", secret: s },
+          },
+        },
+      );
+    }
+    assert.equal(verifyAttemptsVictim, 2);
+    for (let d = 0; d < 260; d++) {
+      await edgeLeary.handleRequest(
+        { subject: `decoy-${d}`, tenant: `td-${d}` },
+        {
+          jsonrpc: "2.0",
+          id: 100 + d,
+          method: "events/subscribe",
+          params: {
+            name: "work.ev",
+            delivery: {
+              mode: "webhook",
+              url: `https://zz${String(d).padStart(3, "0")}.decoy.example/cb`,
+              secret: s,
+            },
+          },
+        },
+      );
+    }
+    const postDecoy = await edgeLeary.handleRequest(
+      { subject: "v-after", tenant: "t-v-after" },
+      {
+        jsonrpc: "2.0",
+        id: 999,
+        method: "events/subscribe",
+        params: {
+          name: "work.ev",
+          delivery: { mode: "webhook", url: "https://victim.example.com/cb", secret: s },
+        },
+      },
+    );
+    assert.ok(postDecoy);
+    assert.equal(verifyAttemptsVictim, 2, "decoy hosts must never evict active victim rate bucket");
+    assert.equal((postDecoy["error"] as Record<string, unknown>)["code"], -32025);
+  } finally {
+    edgeLeary.closeWebhooks();
+  }
+
+  // 9. Event-store reset with persistent subscriptionStore bumps generation so post-reset events
+  //    never reuse pre-reset webhook-ids on either pump recovery or refresh recovery (Opus R3 B1).
+  const persistSubStore = new InMemoryStore();
+  let currentEventStore = new InMemoryStore();
+  const seenPreResetIds = new Set<string>();
+  const seenPostResetIds = new Set<string>();
+  let phase: "pre" | "post" = "pre";
+  const resetSplitStore = {
+    taskGet: (id: string) => currentEventStore.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      currentEventStore.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => currentEventStore.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) =>
+      currentEventStore.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) =>
+      currentEventStore.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => currentEventStore.eventPoll(q),
+  };
+  const resetLeary = await createLeary({
+    name: "reset-wid",
+    version: "0.1.0",
+    wasm,
+    store: resetSplitStore,
+    subscriptionStore: persistSubStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      const wid = req.headers["webhook-id"] ?? "";
+      if (phase === "pre") {
+        seenPreResetIds.add(wid);
+      } else {
+        seenPostResetIds.add(wid);
+      }
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    const cb = "https://reset.example.com/cb";
+    await resetLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    await resetLeary.flushWebhooks();
+    for (let i = 1; i <= 5; i++) {
+      await resetLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: i });
+    }
+    await resetLeary.flushWebhooks();
+    assert.equal(seenPreResetIds.size, 5);
+
+    // Reset the event store while keeping the subscription store intact (cursor is at "5").
+    currentEventStore = new InMemoryStore();
+    phase = "post";
+    for (let i = 1; i <= 5; i++) {
+      await resetLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 100 + i });
+    }
+    await resetLeary.flushWebhooks();
+    assert.ok(seenPostResetIds.size >= 4);
+    for (const wid of seenPostResetIds) {
+      assert.equal(
+        seenPreResetIds.has(wid),
+        false,
+        `post-reset webhook-id ${wid} must not collide with pre-reset webhook-id`,
+      );
+    }
+
+    // Refresh recovery path also bumps generation and avoids webhook-id collisions.
+    const prevIds = new Set([...seenPreResetIds, ...seenPostResetIds]);
+    seenPostResetIds.clear();
+    currentEventStore = new InMemoryStore();
+    const refReset = await resetLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    assert.ok(refReset);
+    assert.equal((refReset["result"] as Record<string, unknown>)["truncated"], true);
+    for (let i = 1; i <= 3; i++) {
+      await resetLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 200 + i });
+    }
+    await resetLeary.flushWebhooks();
+    assert.equal(seenPostResetIds.size, 3);
+    for (const wid of seenPostResetIds) {
+      assert.equal(
+        prevIds.has(wid),
+        false,
+        `post-refresh-reset webhook-id ${wid} must not collide with earlier webhook-ids`,
+      );
+    }
+  } finally {
+    resetLeary.closeWebhooks();
+  }
 });

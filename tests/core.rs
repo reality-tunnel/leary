@@ -3,8 +3,9 @@ use std::cell::RefCell;
 use leary::{
     Caller, CapabilityConfig, CapabilityError, Effect, EffectResult, Engine, EventAppended,
     EventConfig, EventDeliveryMode, EventRecord, EventScope, InMemoryStore, ServerConfig,
-    StepOutput, Store, TaskStatus, ToolConfig, ToolKind, VmLimits, WaiterPage,
-    execute_store_effect, matches_filter, run_in_memory,
+    StepOutput, Store, TaskStatus, ToolConfig, ToolKind, VmLimits, WaiterPage, WebhookConfig,
+    WebhookErrorCategory, execute_store_effect, execute_subscription_effect, matches_filter,
+    run_in_memory,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -147,6 +148,7 @@ fn test_config(workflow_source: &str) -> ServerConfig {
         default_stream_heartbeat_ms: 30_000,
         min_stream_heartbeat_ms: 1_000,
         max_stream_heartbeat_ms: 60_000,
+        webhooks: Default::default(),
     }
 }
 
@@ -2182,6 +2184,7 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         default_stream_heartbeat_ms: 30_000,
         min_stream_heartbeat_ms: 1_000,
         max_stream_heartbeat_ms: 60_000,
+        webhooks: Default::default(),
     };
     defs_cfg.max_step_turns = 64;
     let mut b_engine = Engine::new(defs_cfg)?;
@@ -2655,6 +2658,7 @@ fn confidentiality_labels_enforce_workflows_direct_tools_and_events()
             default_stream_heartbeat_ms: 30_000,
             min_stream_heartbeat_ms: 1_000,
             max_stream_heartbeat_ms: 60_000,
+            webhooks: Default::default(),
         }
     };
 
@@ -3028,6 +3032,7 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         default_stream_heartbeat_ms: 30_000,
         min_stream_heartbeat_ms: 1_000,
         max_stream_heartbeat_ms: 60_000,
+        webhooks: Default::default(),
     };
 
     let mut engine = Engine::new(cfg)?;
@@ -3260,6 +3265,7 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
                 default_stream_heartbeat_ms: 30_000,
                 min_stream_heartbeat_ms: 1_000,
                 max_stream_heartbeat_ms: 60_000,
+                webhooks: Default::default(),
             }
         }
     })?;
@@ -3422,6 +3428,7 @@ fn sep3415_delivery_modes_error_codes_and_push_stream() -> Result<(), Box<dyn st
         default_stream_heartbeat_ms: 15_000,
         min_stream_heartbeat_ms: 1_000,
         max_stream_heartbeat_ms: 30_000,
+        webhooks: Default::default(),
     };
 
     // Config validation rejects empty/duplicate delivery modes and inverted heartbeat bounds.
@@ -3967,6 +3974,804 @@ fn sep3415_delivery_modes_error_codes_and_push_stream() -> Result<(), Box<dyn st
     cap_engine.cancel_step(stream_s2);
     cap_engine.cancel_step(general_s);
     assert_eq!(cap_engine.active_steps(), 0);
+
+    Ok(())
+}
+
+type WebhookPostHandler<'a> = dyn FnMut(
+        &str,
+        &std::collections::BTreeMap<String, String>,
+        &str,
+    ) -> (Option<u16>, Option<String>, Option<WebhookErrorCategory>)
+    + 'a;
+
+fn run_with_webhooks(
+    engine: &mut Engine,
+    mut step: StepOutput,
+    store: &InMemoryStore,
+    post: &mut WebhookPostHandler<'_>,
+) -> Value {
+    for _ in 0..64 {
+        match step {
+            StepOutput::Done { response, .. } => return response,
+            StepOutput::NeedEffect { step_id, effect } => {
+                let res = match effect {
+                    Effect::WebhookPost { url, headers, body } => {
+                        let (status, resp_body, error) = post(&url, &headers, &body);
+                        EffectResult::WebhookResponse {
+                            status,
+                            body: resp_body,
+                            error,
+                        }
+                    }
+                    other => match execute_subscription_effect(store, other) {
+                        Ok(r) => r,
+                        Err(e) => match execute_store_effect(store, *e) {
+                            Ok(r) => r,
+                            Err(_) => EffectResult::Capability {
+                                ok: false,
+                                value: json!("unexpected capability"),
+                            },
+                        },
+                    },
+                };
+                step = engine.resume_step(step_id, res);
+            }
+        }
+    }
+    json!({ "error": "step loop exhausted" })
+}
+
+#[test]
+fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let sec1 = format!("whsec_{}", B64.encode([0x11u8; 32]));
+    let sec2 = format!("whsec_{}", B64.encode([0x22u8; 32]));
+    let mut cfg = test_config("return {};");
+    cfg.labels = [
+        (
+            "pii".to_owned(),
+            leary::LabelConfig {
+                control_flow: leary::ControlFlowPolicy::Allow,
+                on_tool_return: leary::OutputLabelAction::Redact,
+                on_elicit: leary::OutputLabelAction::Redact,
+                on_emit_event: leary::SinkLabelAction::Deny,
+                on_capability_call: leary::SinkLabelAction::Deny,
+            },
+        ),
+        ("secret".to_owned(), leary::LabelConfig::default()),
+    ]
+    .into_iter()
+    .collect();
+    cfg.events = vec![
+        EventConfig {
+            name: "alert.hook".to_owned(),
+            title: Some("Webhook Alerts".to_owned()),
+            description: Some("Alerts supporting poll, push, and webhook".to_owned()),
+            delivery: Some(vec![
+                EventDeliveryMode::Poll,
+                EventDeliveryMode::Push,
+                EventDeliveryMode::Webhook,
+            ]),
+            filterable: None,
+            payload_field_labels: [
+                ("email".to_owned(), vec!["pii".to_owned()]),
+                ("secret".to_owned(), vec!["secret".to_owned()]),
+            ]
+            .into_iter()
+            .collect(),
+            accepts_labels: Vec::new(),
+            payload_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "severity": { "type": "string" },
+                    "email": { "type": "string" },
+                    "secret": { "type": "string" },
+                },
+                "required": ["id"],
+            }),
+        },
+        EventConfig {
+            name: "poll.only".to_owned(),
+            title: None,
+            description: Some("Poll only".to_owned()),
+            delivery: Some(vec![EventDeliveryMode::Poll]),
+            filterable: None,
+            payload_field_labels: Default::default(),
+            accepts_labels: Vec::new(),
+            payload_schema: json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+            }),
+        },
+    ];
+    cfg.webhooks = WebhookConfig {
+        default_ttl_ms: 300_000,
+        min_ttl_ms: 10_000,
+        max_ttl_ms: 600_000,
+        allow_no_expiry: false,
+        max_subscriptions_per_caller: 2,
+        verification_ttl_ms: 600_000,
+        secret_rotation_grace_ms: 60_000,
+        allowed_url_prefixes: vec!["https://trusted.example.com/hooks".to_owned()],
+        require_allowlist: false,
+        max_delivery_attempts: 3,
+        suspend_after_failures: 3,
+        max_body_bytes: 1024,
+        max_verifications_per_host_per_minute: 10,
+    };
+
+    // allowedUrlPrefixes rejects query strings at config compile time.
+    let mut bad_prefix_cfg = cfg.clone();
+    bad_prefix_cfg.webhooks.allowed_url_prefixes =
+        vec!["https://trusted.example.com/hooks?tenant=allowed".to_owned()];
+    assert!(Engine::new(bad_prefix_cfg).is_err());
+
+    let mut engine = Engine::new(cfg.clone())?;
+    let store = InMemoryStore::new();
+    let t0 = 1_700_000_000_000u64;
+    let alice = Caller {
+        subject: "alice".to_owned(),
+        tenant: Some("acme".to_owned()),
+    };
+    let bob = Caller {
+        subject: "bob".to_owned(),
+        tenant: Some("other".to_owned()),
+    };
+    let mut no_post = |_: &str, _: &std::collections::BTreeMap<String, String>, _: &str| {
+        (None, None, Some(WebhookErrorCategory::ConnectionRefused))
+    };
+
+    // 1. events/list advertises webhook delivery mode.
+    let step = engine.start_request(alice.clone(), rpc(1, "events/list", json!({})), t0);
+    let list_res = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(
+        list_res["result"]["events"][0]["delivery"],
+        json!(["poll", "push", "webhook"])
+    );
+
+    // 2. Validation errors: unknown event, unsupported mode, invalid URLs/SSRF, bad secret, ttlMs: 0, restricted filter.
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            2,
+            "events/subscribe",
+            json!({
+                "name": "missing.ev",
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/a", "secret": sec1 },
+            }),
+        ),
+        t0,
+    );
+    let res = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(res["error"]["code"], -32023);
+    assert_eq!(res["error"]["data"]["kind"], "event");
+
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            3,
+            "events/subscribe",
+            json!({
+                "name": "poll.only",
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/a", "secret": sec1 },
+            }),
+        ),
+        t0,
+    );
+    let res = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(res["error"]["code"], -32026);
+    assert_eq!(res["error"]["data"]["value"], "webhook");
+
+    for bad_url in [
+        "http://hooks.example.com/a",
+        "https://user:pass@hooks.example.com/a",
+        "https://127.0.0.1/a",
+        "https://127.0x.0x.1/a",
+        "https://0x/a",
+        "https://169.254.0x.1/a",
+        "https://169.254.169.254/latest",
+        "https://[::1]/a",
+        "https://[::ffff:127.0.0.1]/a",
+        "https://[3fff::1]/a",
+        "https://localhost/a",
+        "https://metadata/computeMetadata/v1/",
+        "https://hooks.example.com./a",
+        "https://hooks.example.com/../a",
+    ] {
+        let step = engine.start_request(
+            alice.clone(),
+            rpc(
+                4,
+                "events/subscribe",
+                json!({
+                    "name": "alert.hook",
+                    "delivery": { "mode": "webhook", "url": bad_url, "secret": sec1 },
+                }),
+            ),
+            t0,
+        );
+        let res = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+        assert_eq!(
+            res["error"]["code"], -32602,
+            "expected -32602 for {bad_url}"
+        );
+    }
+
+    // Bad secret, ttlMs: 0, and filtering on labeled field rejected with -32602.
+    for bad_params in [
+        json!({
+            "name": "alert.hook",
+            "delivery": { "mode": "webhook", "url": "https://hooks.example.com/a", "secret": "whsec_short" },
+        }),
+        json!({
+            "name": "alert.hook",
+            "delivery": { "mode": "webhook", "url": "https://hooks.example.com/a", "secret": sec1 },
+            "ttlMs": 0,
+        }),
+        json!({
+            "name": "alert.hook",
+            "arguments": { "email": "alice@acme.test" },
+            "delivery": { "mode": "webhook", "url": "https://hooks.example.com/a", "secret": sec1 },
+        }),
+    ] {
+        let step = engine.start_request(alice.clone(), rpc(5, "events/subscribe", bad_params), t0);
+        let res = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+        assert_eq!(res["error"]["code"], -32602);
+    }
+
+    // require_allowlist rejects non-allowlisted URL with -32024 Forbidden.
+    let mut strict_cfg = cfg.clone();
+    strict_cfg.webhooks.require_allowlist = true;
+    strict_cfg.webhooks.allow_no_expiry = true;
+    let mut strict_engine = Engine::new(strict_cfg)?;
+    let step = strict_engine.start_request(
+        alice.clone(),
+        rpc(
+            6,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/a", "secret": sec1 },
+            }),
+        ),
+        t0,
+    );
+    let res = run_with_webhooks(&mut strict_engine, step, &store, &mut no_post);
+    assert_eq!(res["error"]["code"], -32024);
+
+    // Allowlisted URL skips challenge AND ttlMs: null grants refreshBefore: null when allow_no_expiry: true.
+    let mut allow_posts = 0usize;
+    let mut count_post = |_: &str, _: &std::collections::BTreeMap<String, String>, _: &str| {
+        allow_posts += 1;
+        (Some(200), Some("{}".to_owned()), None)
+    };
+    let step = strict_engine.start_request(
+        alice.clone(),
+        rpc(
+            7,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "delivery": { "mode": "webhook", "url": "https://trusted.example.com/hooks/a", "secret": sec1 },
+                "ttlMs": null,
+            }),
+        ),
+        t0,
+    );
+    let allow_store = InMemoryStore::new();
+    let res = run_with_webhooks(&mut strict_engine, step, &allow_store, &mut count_post);
+    assert_eq!(allow_posts, 0);
+    assert_eq!(res["result"]["refreshBefore"], Value::Null);
+
+    // 3. Verification handshake failure modes (wrong challenge, 500, 302 redirect, timeout).
+    for (mode, expected_reason) in [
+        ("wrong", "challenge_failed"),
+        ("500", "http_5xx"),
+        ("302", "challenge_failed"),
+        ("timeout", "timeout"),
+    ] {
+        let mut failing_post =
+            |_: &str, _: &std::collections::BTreeMap<String, String>, _: &str| match mode {
+                "wrong" => (Some(200), Some(r#"{"challenge":"nope"}"#.to_owned()), None),
+                "500" => (Some(500), Some("err".to_owned()), None),
+                "302" => (Some(302), Some(String::new()), None),
+                _ => (None, None, Some(WebhookErrorCategory::Timeout)),
+            };
+        let step = engine.start_request(
+            alice.clone(),
+            rpc(
+                8,
+                "events/subscribe",
+                json!({
+                    "name": "alert.hook",
+                    "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec1 },
+                }),
+            ),
+            t0,
+        );
+        let res = run_with_webhooks(&mut engine, step, &store, &mut failing_post);
+        assert_eq!(res["error"]["code"], -32027);
+        assert_eq!(res["error"]["data"]["reason"], expected_reason);
+    }
+
+    // 4. Valid verification handshake succeeds; ttlMs: null clamps when allow_no_expiry: false.
+    let verify_calls = std::cell::Cell::new(0usize);
+    let mut echo_challenge =
+        |_url: &str, headers: &std::collections::BTreeMap<String, String>, body: &str| {
+            verify_calls.set(verify_calls.get() + 1);
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            assert_eq!(parsed["type"], "verification");
+            assert!(
+                headers
+                    .get("webhook-id")
+                    .is_some_and(|v| v.starts_with("msg_verification_"))
+            );
+            assert!(
+                headers
+                    .get("webhook-signature")
+                    .is_some_and(|v| v.starts_with("v1,"))
+            );
+            let challenge = parsed["challenge"].as_str().unwrap_or_default();
+            (
+                Some(200),
+                Some(json!({ "challenge": challenge }).to_string()),
+                None,
+            )
+        };
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            10,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P1" },
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec1 },
+                "ttlMs": null,
+            }),
+        ),
+        t0,
+    );
+    let sub_res = run_with_webhooks(&mut engine, step, &store, &mut echo_challenge);
+    assert_eq!(verify_calls.get(), 1);
+    let sub_id = sub_res["result"]["id"]
+        .as_str()
+        .ok_or("missing sub id")?
+        .to_owned();
+    assert!(sub_id.starts_with("sub_"));
+    assert!(sub_res["result"]["refreshBefore"].is_string());
+    assert!(sub_res["result"].get("deliveryStatus").is_none());
+
+    // Verification cache hit for same principal + same URL with different arguments; cross-principal still challenged.
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            11,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P2" },
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec1 },
+            }),
+        ),
+        t0 + 1_000,
+    );
+    let sub2_res = run_with_webhooks(&mut engine, step, &store, &mut echo_challenge);
+    assert_eq!(verify_calls.get(), 1);
+    assert_ne!(sub2_res["result"]["id"], sub_id);
+
+    // Quota: 3rd subscription for Alice (even to a brand-new unverified URL) fails with -32025 BEFORE sending any outbound verification POST.
+    let calls_before_quota = verify_calls.get();
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            12,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P3" },
+                "delivery": { "mode": "webhook", "url": "https://unverified-victim.example.com/cb", "secret": sec1 },
+            }),
+        ),
+        t0 + 1_000,
+    );
+    let quota_res = run_with_webhooks(&mut engine, step, &store, &mut echo_challenge);
+    assert_eq!(quota_res["error"]["code"], -32025);
+    assert_eq!(quota_res["error"]["data"]["limit"], "subscriptions");
+    assert_eq!(quota_res["error"]["data"]["max"], 2);
+    assert_eq!(verify_calls.get(), calls_before_quota);
+
+    // Per-host verification rate limit stops flooding a non-consenting host with -32025.
+    let mut flood_cfg = cfg.clone();
+    flood_cfg.webhooks.max_verifications_per_host_per_minute = 2;
+    let mut flood_engine = Engine::new(flood_cfg)?;
+    let flood_store = InMemoryStore::new();
+    let mut flood_posts = 0usize;
+    let mut reject_challenge =
+        |_: &str, _: &std::collections::BTreeMap<String, String>, _: &str| {
+            flood_posts += 1;
+            (Some(200), Some(r#"{"challenge":"wrong"}"#.to_owned()), None)
+        };
+    for i in 0..4u64 {
+        let step = flood_engine.start_request(
+            alice.clone(),
+            rpc(
+                90 + i,
+                "events/subscribe",
+                json!({
+                    "name": "alert.hook",
+                    "delivery": {
+                        "mode": "webhook",
+                        "url": format!("https://victim.example.com/cb?n={i}"),
+                        "secret": sec1
+                    },
+                }),
+            ),
+            t0 + 1_000,
+        );
+        let r = run_with_webhooks(&mut flood_engine, step, &flood_store, &mut reject_challenge);
+        if i < 2 {
+            assert_eq!(r["error"]["code"], -32027);
+        } else {
+            assert_eq!(r["error"]["code"], -32025);
+            assert_eq!(r["error"]["data"]["limit"], "verifications");
+        }
+    }
+    assert_eq!(flood_posts, 2);
+
+    // Different caller (Bob) subscribing to the SAME URL is NOT covered by Alice's verification cache.
+    let step = engine.start_request(
+        bob.clone(),
+        rpc(
+            13,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec1 },
+            }),
+        ),
+        t0 + 1_000,
+    );
+    let _ = run_with_webhooks(&mut engine, step, &store, &mut echo_challenge);
+    assert_eq!(verify_calls.get(), 2);
+
+    // 5. Idempotent refresh advances cursor over quiet periods, returns deliveryStatus, and rotates secret with dual-sign.
+    let mut no_cap = |_: &str, _: &Caller, _: Value, _: &str| Ok(Value::Null);
+    let step = engine.start_ingest_event(
+        acme(),
+        "poll.only".to_owned(),
+        json!({ "id": "quiet-1" }),
+        None,
+        None,
+        t0 + 2_000,
+    );
+    let _ = run_in_memory(&mut engine, step, &store, &mut no_cap);
+
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            14,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P1" },
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec2 },
+                "cursor": "0",
+            }),
+        ),
+        t0 + 3_000,
+    );
+    let refresh_res = run_with_webhooks(&mut engine, step, &store, &mut echo_challenge);
+    assert_eq!(verify_calls.get(), 2);
+    assert_eq!(refresh_res["result"]["id"], sub_id);
+    assert_eq!(refresh_res["result"]["cursor"], "1");
+    assert_eq!(refresh_res["result"]["deliveryStatus"]["active"], true);
+    assert_eq!(
+        refresh_res["result"]["deliveryStatus"]["lastError"],
+        Value::Null
+    );
+
+    // 6. Dispatch returns matching subscriptionIds; replay enforces confidentiality labels (pii redacted, secret denied), dual-signs during grace, and sends gap when > max_body_bytes.
+    let step = engine.start_ingest_event(
+        acme(),
+        "alert.hook".to_owned(),
+        json!({ "id": "e-pii", "severity": "P1", "email": "alice@acme.test" }),
+        None,
+        None,
+        t0 + 4_000,
+    );
+    let ing_pii = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    let ev_pii_id = ing_pii["event"]["eventId"]
+        .as_str()
+        .ok_or("missing eventId")?
+        .to_owned();
+    let step = engine.start_webhook_dispatch(acme(), ev_pii_id, None, t0 + 4_100);
+    let disp_pii = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(disp_pii["subscriptionIds"], json!([sub_id]));
+
+    let step = engine.start_webhook_replay(sub_id.clone(), None, None, t0 + 4_100);
+    let rep_pii = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(rep_pii["stop"], false);
+    let pii_d = &rep_pii["delivery"];
+    assert_eq!(pii_d["subscriptionId"], sub_id);
+    assert_eq!(pii_d["isGap"], false);
+    let sig_header = pii_d["headers"]["webhook-signature"]
+        .as_str()
+        .ok_or("missing sig")?;
+    // Dual-signed with new + old secret inside the 60s grace window!
+    assert_eq!(sig_header.split(' ').count(), 2);
+    let payload_body: Value = serde_json::from_str(pii_d["body"].as_str().ok_or("missing body")?)?;
+    assert_eq!(payload_body["data"]["email"], "[REDACTED]");
+    assert_eq!(payload_body["cursor"], "2");
+
+    // Record 200 OK advancing watermark to "2".
+    let step = engine.start_webhook_record_outcome(
+        sub_id.clone(),
+        "2".to_owned(),
+        Some(200),
+        None,
+        1,
+        t0 + 4_150,
+    );
+    let out_ok = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(out_ok["retry"], false);
+    assert_eq!(out_ok["stop"], false);
+    assert_eq!(out_ok["suspended"], false);
+
+    // Denied secret event produces 0 matching subscriptionIds on dispatch and null delivery on replay.
+    let step = engine.start_ingest_event(
+        acme(),
+        "alert.hook".to_owned(),
+        json!({ "id": "e-sec", "severity": "P1", "secret": "sk_live_secret" }),
+        None,
+        None,
+        t0 + 4_200,
+    );
+    let ing_sec = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    let ev_sec_id = ing_sec["event"]["eventId"]
+        .as_str()
+        .ok_or("missing eventId")?
+        .to_owned();
+    let step = engine.start_webhook_dispatch(acme(), ev_sec_id, None, t0 + 4_300);
+    let disp_sec = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(disp_sec["subscriptionIds"], json!([]));
+
+    let step = engine.start_webhook_replay(sub_id.clone(), None, None, t0 + 4_300);
+    let rep_sec = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(rep_sec["delivery"], Value::Null);
+    assert_eq!(rep_sec["nextCursor"], "3");
+
+    // Oversized event (> 1024 bytes) produces a signed gap envelope; after grace window only single signature.
+    let step = engine.start_ingest_event(
+        acme(),
+        "alert.hook".to_owned(),
+        json!({ "id": "x".repeat(1200), "severity": "P1" }),
+        None,
+        None,
+        t0 + 70_000,
+    );
+    let ing_big = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    let ev_big_id = ing_big["event"]["eventId"]
+        .as_str()
+        .ok_or("missing eventId")?
+        .to_owned();
+    let step = engine.start_webhook_dispatch(acme(), ev_big_id, None, t0 + 70_100);
+    let disp_big = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(disp_big["subscriptionIds"], json!([sub_id]));
+
+    let step = engine.start_webhook_replay(sub_id.clone(), Some("3".to_owned()), None, t0 + 70_100);
+    let rep_big = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    let big_d = &rep_big["delivery"];
+    assert_eq!(big_d["isGap"], true);
+    let gap_body: Value = serde_json::from_str(big_d["body"].as_str().ok_or("missing body")?)?;
+    assert_eq!(gap_body["type"], "gap");
+    assert_eq!(
+        big_d["headers"]["webhook-signature"]
+            .as_str()
+            .ok_or("missing sig")?
+            .split(' ')
+            .count(),
+        1
+    );
+
+    // 7. Outcomes: 410/413 abandon without penalizing, 3x 503 suspends, refresh reactivates.
+    for code in [410u16, 413u16] {
+        let step = engine.start_webhook_record_outcome(
+            sub_id.clone(),
+            "3".to_owned(),
+            Some(code),
+            None,
+            1,
+            t0 + 72_000,
+        );
+        let out_drop = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+        assert_eq!(out_drop["retry"], false);
+        assert_eq!(out_drop["stop"], false);
+        assert_eq!(out_drop["suspended"], false);
+    }
+
+    // Resign rejects invalid webhookId containing `.` or CRLF header injection.
+    for bad_wid in ["msg_1.injected", "msg_1\r\nX-Evil: 1", ""] {
+        let step = engine.start_webhook_resign(
+            sub_id.clone(),
+            bad_wid.to_owned(),
+            "{}".to_owned(),
+            t0 + 72_500,
+        );
+        let bad_resign = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+        assert_eq!(bad_resign["ok"], false);
+    }
+
+    // 3 consecutive 503s suspend the subscription (suspend_after_failures: 3).
+    for attempt in 1..=2u32 {
+        let step = engine.start_webhook_record_outcome(
+            sub_id.clone(),
+            "4".to_owned(),
+            Some(503),
+            None,
+            attempt,
+            t0 + 73_000 + u64::from(attempt) * 1_000,
+        );
+        let out_retry = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+        assert_eq!(out_retry["retry"], true);
+        assert_eq!(out_retry["suspended"], false);
+    }
+    let step = engine.start_webhook_record_outcome(
+        sub_id.clone(),
+        "4".to_owned(),
+        Some(503),
+        None,
+        3,
+        t0 + 76_000,
+    );
+    let out_susp = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(out_susp["retry"], false);
+    assert_eq!(out_susp["suspended"], true);
+
+    // Resigning a suspended subscription returns stop: true.
+    let step = engine.start_webhook_resign(
+        sub_id.clone(),
+        "msg_abc".to_owned(),
+        "{}".to_owned(),
+        t0 + 77_000,
+    );
+    let resign_stop = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(resign_stop["stop"], true);
+
+    // Refreshing reports prior suspended status and reactivates delivery.
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            15,
+            "events/subscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P1" },
+                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec2 },
+            }),
+        ),
+        t0 + 78_000,
+    );
+    let reactivated = run_with_webhooks(&mut engine, step, &store, &mut echo_challenge);
+    assert_eq!(reactivated["result"]["deliveryStatus"]["active"], false);
+    assert_eq!(
+        reactivated["result"]["deliveryStatus"]["lastError"],
+        "http_5xx"
+    );
+    assert!(
+        reactivated["result"]["deliveryStatus"]["failedSince"].is_string(),
+        "expected failedSince timestamp"
+    );
+
+    // 8. Unsubscribe isolates callers; terminate deletes and signs terminated envelope.
+    let step = engine.start_request(
+        bob.clone(),
+        rpc(
+            16,
+            "events/unsubscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P1" },
+                "delivery": { "url": "https://hooks.example.com/cb" },
+            }),
+        ),
+        t0 + 79_000,
+    );
+    let wrong_unsub = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(wrong_unsub["error"]["code"], -32023);
+    assert_eq!(wrong_unsub["error"]["data"]["kind"], "subscription");
+
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            17,
+            "events/unsubscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P1" },
+                "delivery": { "url": "https://hooks.example.com/cb" },
+            }),
+        ),
+        t0 + 79_000,
+    );
+    let ok_unsub = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(ok_unsub["result"]["resultType"], "complete");
+
+    // Second unsubscribe returns -32023 NotFound.
+    let step = engine.start_request(
+        alice.clone(),
+        rpc(
+            18,
+            "events/unsubscribe",
+            json!({
+                "name": "alert.hook",
+                "arguments": { "severity": "P1" },
+                "delivery": { "url": "https://hooks.example.com/cb" },
+            }),
+        ),
+        t0 + 79_100,
+    );
+    let dup_unsub = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(dup_unsub["error"]["code"], -32023);
+
+    // Terminate Alice's P2 subscription returns signed terminated envelope and deletes it.
+    let sub2_id = sub2_res["result"]["id"]
+        .as_str()
+        .ok_or("missing sub2 id")?
+        .to_owned();
+    let step = engine.start_webhook_terminate(
+        sub2_id.clone(),
+        -32024,
+        "Forbidden".to_owned(),
+        Some(json!({ "reason": "Access revoked" })),
+        t0 + 80_000,
+    );
+    let term_res = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    let term_body: Value = serde_json::from_str(
+        term_res["delivery"]["body"]
+            .as_str()
+            .ok_or("missing term body")?,
+    )?;
+    assert_eq!(term_body["type"], "terminated");
+    assert_eq!(term_body["error"]["code"], -32024);
+    assert!(
+        term_res["delivery"]["headers"]["webhook-id"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("msg_terminated_"))
+    );
+
+    // Background webhook steps do not starve general max_active_steps budget.
+    let mut small_cfg = cfg;
+    small_cfg.max_active_steps = 1;
+    let mut cap_engine = Engine::new(small_cfg)?;
+    let StepOutput::NeedEffect { step_id: bg1, .. } =
+        cap_engine.start_webhook_dispatch(acme(), "evt_1".to_owned(), None, t0 + 81_000)
+    else {
+        return Err("expected bg1".into());
+    };
+    let StepOutput::NeedEffect { step_id: bg2, .. } =
+        cap_engine.start_webhook_replay(sub_id, None, None, t0 + 81_000)
+    else {
+        return Err("expected bg2".into());
+    };
+    let StepOutput::NeedEffect { step_id: gen1, .. } = cap_engine.start_request(
+        alice,
+        rpc(19, "tasks/get", json!({ "taskId": "t1" })),
+        t0 + 81_000,
+    ) else {
+        return Err("expected general step".into());
+    };
+    cap_engine.cancel_step(bg1);
+    cap_engine.cancel_step(bg2);
+    cap_engine.cancel_step(gen1);
+    assert_eq!(cap_engine.active_steps(), 0);
+    assert_eq!(engine.active_steps(), 0);
 
     Ok(())
 }

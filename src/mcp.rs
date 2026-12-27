@@ -13,7 +13,10 @@ pub(crate) const SUBSCRIPTION_ID_META_KEY: &str = "io.modelcontextprotocol/subsc
 
 pub(crate) const ERR_MISSING_CLIENT_CAPABILITY: i64 = -32021;
 pub(crate) const ERR_NOT_FOUND: i64 = -32023;
+pub(crate) const ERR_FORBIDDEN: i64 = -32024;
+pub(crate) const ERR_RESOURCE_EXHAUSTED: i64 = -32025;
 pub(crate) const ERR_UNSUPPORTED: i64 = -32026;
+pub(crate) const ERR_CALLBACK_ENDPOINT_ERROR: i64 = -32027;
 pub(crate) const ERR_INVALID_REQUEST: i64 = -32600;
 pub(crate) const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const ERR_INVALID_PARAMS: i64 = -32602;
@@ -166,6 +169,33 @@ pub(crate) struct ToolWire {
 pub enum EventDeliveryMode {
     Poll,
     Push,
+    Webhook,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookErrorCategory {
+    ConnectionRefused,
+    Timeout,
+    TlsError,
+    #[serde(rename = "http_4xx")]
+    Http4xx,
+    #[serde(rename = "http_5xx")]
+    Http5xx,
+    ChallengeFailed,
+}
+
+impl WebhookErrorCategory {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectionRefused => "connection_refused",
+            Self::Timeout => "timeout",
+            Self::TlsError => "tls_error",
+            Self::Http4xx => "http_4xx",
+            Self::Http5xx => "http_5xx",
+            Self::ChallengeFailed => "challenge_failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,6 +269,44 @@ pub(crate) struct StreamEventsParams {
     pub(crate) max_age_ms: Option<u64>,
     #[serde(default, deserialize_with = "de_some")]
     pub(crate) heartbeat_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WebhookDeliveryParams {
+    pub(crate) mode: String,
+    pub(crate) url: String,
+    pub(crate) secret: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubscribeEventsParams {
+    pub(crate) name: String,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) arguments: Option<Value>,
+    pub(crate) delivery: WebhookDeliveryParams,
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) max_age_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) ttl_ms: Option<Option<u64>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnsubscribeDeliveryParams {
+    pub(crate) url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnsubscribeEventsParams {
+    pub(crate) name: String,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) arguments: Option<Value>,
+    pub(crate) delivery: UnsubscribeDeliveryParams,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

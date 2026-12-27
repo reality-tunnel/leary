@@ -6,17 +6,27 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use regex::{Regex, RegexBuilder};
+use regex_automata::{
+    Input,
+    hybrid::dfa::{self as hybrid_dfa, DFA as HybridDfa},
+    nfa::thompson::{
+        self, WhichCaptures,
+        pikevm::{self, PikeVM},
+    },
+    util::syntax,
+};
 use serde_json::{Map, Number, Value};
 
 const MAX_REGEX_PATTERN_BYTES: usize = 2_048;
 const MAX_REGEX_REPEAT: u64 = 256;
 const MAX_REGEX_COMPLEXITY: u64 = 512;
-const UNICODE_PROP_WEIGHT: u64 = 32;
 const MAX_REGEXES_PER_SCHEMA: usize = 128;
-const MAX_TOTAL_REGEX_COMPLEXITY: u64 = 4_096;
 const MAX_REGEX_NFA_BYTES: usize = 512 * 1024;
+const MAX_TOTAL_REGEX_NFA_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_REGEX_DFA_BYTES: usize = 64 * 1024;
 const MAX_REGEX_DFA_BYTES: usize = 256 * 1024;
+const MAX_TOTAL_EVAL_DFA_BYTES: usize = 1024 * 1024;
+const MAX_DFA_CACHES_PER_EVAL: usize = 32;
 const MAX_COMPILE_DEPTH: usize = 96;
 const MAX_EVAL_DEPTH: usize = 128;
 const MAX_NODES: usize = 4_096;
@@ -71,21 +81,156 @@ enum Node {
 }
 
 struct CompiledRegex {
-    regex: Regex,
-    /// Base complexity (`>= 1`) charged proportionally to input bytes.
-    complexity: usize,
-    /// True when high suffix complexity (`> 140`) follows an unbounded/unanchored prefix and can
-    /// spill the lazy DFA into PikeVM across batches of strings.
-    tail_risk: bool,
+    id: usize,
+    dfa: Option<HybridDfa>,
+    dfa_capacity: usize,
+    stride: usize,
+    pikevm: PikeVM,
+    nfa_bytes: usize,
+    nfa_states: usize,
 }
 
 impl CompiledRegex {
-    fn is_match(&self, text: &str, budget: &mut usize) -> Result<bool, EvalLimit> {
-        let len = text.len();
-        let divisor = if self.tail_risk { 4 } else { 32 };
-        let byte_cost = len.saturating_mul(self.complexity) / divisor;
-        charge(budget, 1usize.saturating_add(byte_cost))?;
-        Ok(self.regex.is_match(text))
+    fn is_match(&self, text: &str, ctx: &mut EvalCtx) -> Result<bool, EvalLimit> {
+        charge(&mut ctx.budget, string_cost(text.len()))?;
+
+        if let Some(dfa) = &self.dfa
+            && !ctx.regex_caches.gave_up_ids.contains(&self.id)
+        {
+            let cache = ctx.regex_caches.get_or_create_dfa(
+                self.id,
+                dfa,
+                self.dfa_capacity,
+                self.nfa_states,
+                &mut ctx.budget,
+            )?;
+            let mem_before = cache.memory_usage();
+            let clears_before = cache.clear_count();
+            let input = Input::new(text).earliest(true);
+            let res = dfa.try_search_fwd(cache, &input);
+            let mem_after = cache.memory_usage();
+            let clears_after = cache.clear_count();
+
+            let new_clears = clears_after.saturating_sub(clears_before);
+            let dfa_alloc_bytes = if new_clears == 0 {
+                mem_after.saturating_sub(mem_before)
+            } else {
+                self.dfa_capacity
+                    .saturating_sub(mem_before)
+                    .saturating_add(
+                        new_clears
+                            .saturating_sub(1)
+                            .saturating_mul(self.dfa_capacity),
+                    )
+                    .saturating_add(mem_after)
+            };
+            if dfa_alloc_bytes > 0 {
+                let state_bytes_floor = self.stride.saturating_mul(4).saturating_add(32);
+                let approx_states = dfa_alloc_bytes.div_ceil(state_bytes_floor);
+                let per_state_cost = (self.nfa_states.max(self.stride) / 2).max(16);
+                charge(
+                    &mut ctx.budget,
+                    approx_states.saturating_mul(per_state_cost),
+                )?;
+            }
+
+            match res {
+                Ok(matched) => return Ok(matched.is_some()),
+                Err(_) => {
+                    ctx.regex_caches.retire_dfa(self.id);
+                }
+            }
+        }
+
+        // PikeVM fallback: charge O(len * nfa_states) before executing.
+        let pike_cost = 1usize.saturating_add(
+            text.len()
+                .max(1)
+                .saturating_mul(self.nfa_states.max(32))
+                .saturating_mul(2),
+        );
+        charge(&mut ctx.budget, pike_cost)?;
+        let cache = ctx.regex_caches.get_or_reset_pikevm(self.id, &self.pikevm);
+        Ok(self.pikevm.is_match(cache, text))
+    }
+}
+
+struct DfaCacheSlot {
+    regex_id: usize,
+    cache: hybrid_dfa::Cache,
+    dfa_capacity: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct RegexCaches {
+    dfa_slots: Vec<DfaCacheSlot>,
+    total_dfa_capacity: usize,
+    use_clock: u64,
+    gave_up_ids: HashSet<usize>,
+    pikevm_cache: Option<(usize, pikevm::Cache)>,
+}
+
+impl RegexCaches {
+    fn get_or_create_dfa(
+        &mut self,
+        regex_id: usize,
+        dfa: &HybridDfa,
+        dfa_capacity: usize,
+        nfa_states: usize,
+        budget: &mut usize,
+    ) -> Result<&mut hybrid_dfa::Cache, EvalLimit> {
+        self.use_clock = self.use_clock.wrapping_add(1);
+        let now = self.use_clock;
+        if let Some(pos) = self.dfa_slots.iter().position(|s| s.regex_id == regex_id) {
+            let slot = &mut self.dfa_slots[pos];
+            slot.last_used = now;
+            return Ok(&mut slot.cache);
+        }
+        charge(budget, (nfa_states / 2).max(128))?;
+        while !self.dfa_slots.is_empty()
+            && (self.dfa_slots.len() >= MAX_DFA_CACHES_PER_EVAL
+                || self.total_dfa_capacity.saturating_add(dfa_capacity) > MAX_TOTAL_EVAL_DFA_BYTES)
+        {
+            let mut lru_idx = 0usize;
+            for (idx, slot) in self.dfa_slots.iter().enumerate().skip(1) {
+                if slot.last_used < self.dfa_slots[lru_idx].last_used {
+                    lru_idx = idx;
+                }
+            }
+            let evicted = self.dfa_slots.swap_remove(lru_idx);
+            self.total_dfa_capacity = self.total_dfa_capacity.saturating_sub(evicted.dfa_capacity);
+        }
+        self.dfa_slots.push(DfaCacheSlot {
+            regex_id,
+            cache: hybrid_dfa::Cache::new(dfa),
+            dfa_capacity,
+            last_used: now,
+        });
+        self.total_dfa_capacity = self.total_dfa_capacity.saturating_add(dfa_capacity);
+        let last = self.dfa_slots.len().saturating_sub(1);
+        Ok(&mut self.dfa_slots[last].cache)
+    }
+
+    fn retire_dfa(&mut self, regex_id: usize) {
+        self.gave_up_ids.insert(regex_id);
+        if let Some(pos) = self.dfa_slots.iter().position(|s| s.regex_id == regex_id) {
+            let removed = self.dfa_slots.swap_remove(pos);
+            self.total_dfa_capacity = self.total_dfa_capacity.saturating_sub(removed.dfa_capacity);
+        }
+    }
+
+    fn get_or_reset_pikevm(&mut self, regex_id: usize, vm: &PikeVM) -> &mut pikevm::Cache {
+        match &mut self.pikevm_cache {
+            Some((cached_id, cache)) => {
+                if *cached_id != regex_id {
+                    cache.reset(vm);
+                    *cached_id = regex_id;
+                }
+                cache
+            }
+            slot @ None => &mut slot.insert((regex_id, vm.create_cache())).1,
+        }
     }
 }
 
@@ -263,6 +408,7 @@ struct EvalCtx {
     budget: usize,
     memo: HashMap<(usize, usize), MemoEntry>,
     hash_builder: RandomState,
+    regex_caches: RegexCaches,
 }
 
 impl EvalCtx {
@@ -271,6 +417,7 @@ impl EvalCtx {
             budget: MAX_EVAL_STEPS,
             memo: HashMap::new(),
             hash_builder: RandomState::new(),
+            regex_caches: RegexCaches::default(),
         }
     }
 }
@@ -345,7 +492,7 @@ impl Validator {
             refs: HashMap::new(),
             regex_cache: HashMap::new(),
             regex_count: 0,
-            regex_complexity_total: 0,
+            regex_nfa_bytes_total: 0,
         };
         let root = compiler.compile_node(schema, 0)?;
         flatten_ref_chains(&mut compiler.nodes);
@@ -499,7 +646,7 @@ impl Validator {
                     }
                 }
                 if let Some(re) = &obj.pattern
-                    && !re.is_match(s, &mut ctx.budget)?
+                    && !re.is_match(s, ctx)?
                 {
                     return Ok((false, None));
                 }
@@ -795,7 +942,7 @@ impl Validator {
                     }
                 }
                 for (re, sub_id) in &obj.pattern_properties {
-                    if re.is_match(k, &mut ctx.budget)? {
+                    if re.is_match(k, ctx)? {
                         matched_known = true;
                         if !self.eval(*sub_id, v, depth + 1, true, None, ctx)? {
                             return Ok(false);
@@ -939,7 +1086,7 @@ struct Compiler<'a> {
     /// (e.g. UUIDs) share a single compiled `Regex` and count once against regex caps.
     regex_cache: HashMap<&'a str, Arc<CompiledRegex>>,
     regex_count: usize,
-    regex_complexity_total: u64,
+    regex_nfa_bytes_total: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -955,17 +1102,24 @@ impl<'a> Compiler<'a> {
                 "schema exceeds maximum compiled regex count".to_owned(),
             ));
         }
-        let compiled = Arc::new(compile_regex(pattern)?);
-        let next_total = self
-            .regex_complexity_total
-            .saturating_add(compiled.complexity as u64);
-        if next_total > MAX_TOTAL_REGEX_COMPLEXITY {
+        let remaining_nfa = MAX_TOTAL_REGEX_NFA_BYTES.saturating_sub(self.regex_nfa_bytes_total);
+        if remaining_nfa == 0 {
             return Err(SchemaError(
-                "schema exceeds maximum aggregate regex complexity".to_owned(),
+                "schema exceeds maximum aggregate regex NFA memory".to_owned(),
+            ));
+        }
+        let per_regex_limit = MAX_REGEX_NFA_BYTES.min(remaining_nfa);
+        let compiled = Arc::new(compile_regex(pattern, self.regex_count, per_regex_limit)?);
+        let next_total = self
+            .regex_nfa_bytes_total
+            .saturating_add(compiled.nfa_bytes);
+        if next_total > MAX_TOTAL_REGEX_NFA_BYTES {
+            return Err(SchemaError(
+                "schema exceeds maximum aggregate regex NFA memory".to_owned(),
             ));
         }
         self.regex_count += 1;
-        self.regex_complexity_total = next_total;
+        self.regex_nfa_bytes_total = next_total;
         self.regex_cache.insert(pattern, Arc::clone(&compiled));
         Ok(compiled)
     }
@@ -1670,38 +1824,30 @@ fn copy_braced_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out:
     }
 }
 
-fn copy_fixed_hex(
+fn take_hex_u16(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     count: usize,
-    out: &mut String,
-) {
+) -> Option<(u16, [char; 4])> {
     let mut ahead = chars.clone();
-    let mut buf = [0u8; 4];
-    for slot in buf.iter_mut().take(count) {
-        let Some(ch) = ahead.next() else {
-            return;
-        };
-        if !ch.is_ascii_hexdigit() {
-            return;
-        }
-        *slot = ch as u8;
+    let mut raw = ['\0'; 4];
+    let mut val: u16 = 0;
+    for slot in raw.iter_mut().take(count) {
+        let ch = ahead.next()?;
+        let d = ch.to_digit(16)?;
+        *slot = ch;
+        val = (val << 4) | (d as u16);
     }
-    for &b in buf.iter().take(count) {
+    for _ in 0..count {
         let _ = chars.next();
-        out.push(b as char);
     }
+    Some((val, raw))
 }
 
-struct TranslatedPattern {
-    source: String,
-    complexity: u64,
-    post_unbounded: u64,
-}
-
-/// Translates ECMA-262 regex constructs (`.`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\b`/`\B`, empty
-/// classes `[]`/`[^]`, character-class range hyphens, and Rust-only class operators) while
-/// rejecting Rust-only inline flag groups/escapes and bounding quantifier/pattern complexity.
-fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaError> {
+/// Translates ECMA-262 regex constructs (`.`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\b`/`\B`, `\0`,
+/// `\cX`, UTF-16 surrogate pairs, empty classes `[]`/`[^]`, character-class range hyphens, and
+/// Rust-only class operators) while rejecting Rust-only inline flags/escapes and bounding
+/// quantifier/pattern complexity.
+fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err(SchemaError(
             "regex pattern exceeds maximum byte length".to_owned(),
@@ -1711,14 +1857,10 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
     let mut class_state = ClassState::Start;
-    let mut class_weight: u64 = 1;
     let mut group_weights: Vec<u64> = Vec::new();
     let mut last_atom_weight: u64 = 1;
     let mut last_was_assertion = false;
     let mut total_complexity: u64 = 0;
-    let mut has_unbounded_repeat = false;
-    let mut complexity_at_first_unbounded: u64 = 0;
-    let mut has_top_level_alt = false;
 
     let bump_weight =
         |total: &mut u64, groups: &mut [u64], weight: u64| -> Result<(), SchemaError> {
@@ -1736,7 +1878,6 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
 
     while let Some(c) = chars.next() {
         if c == '\\' {
-            let mut atom_weight: u64 = 1;
             let mut is_assertion = false;
             match chars.next() {
                 Some('d') => {
@@ -1805,6 +1946,32 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                         ClassState::Atom
                     };
                 }
+                Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => {
+                    out.push_str(r"\x00");
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
+                }
+                Some('c') => {
+                    let Some(ctrl) = chars.next() else {
+                        return Err(SchemaError("invalid regex control escape `\\c`".to_owned()));
+                    };
+                    if !ctrl.is_ascii_alphabetic() {
+                        return Err(SchemaError("invalid regex control escape `\\c`".to_owned()));
+                    }
+                    let byte = (ctrl as u8) & 0x1F;
+                    let _ = fmt::Write::write_fmt(&mut out, format_args!(r"\x{byte:02X}"));
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
+                }
+                Some('a') => {
+                    return Err(SchemaError("unsupported regex escape `\\a`".to_owned()));
+                }
                 Some('x') => {
                     if chars.peek() == Some(&'{') {
                         return Err(SchemaError(
@@ -1812,7 +1979,11 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                         ));
                     }
                     out.push_str(r"\x");
-                    copy_fixed_hex(&mut chars, 2, &mut out);
+                    if let Some((_, raw)) = take_hex_u16(&mut chars, 2) {
+                        for &ch in raw.iter().take(2) {
+                            out.push(ch);
+                        }
+                    }
                     class_state = if class_state == ClassState::RangeDash {
                         ClassState::AfterRange
                     } else {
@@ -1820,11 +1991,35 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                     };
                 }
                 Some('u') => {
-                    out.push_str(r"\u");
                     if chars.peek() == Some(&'{') {
+                        out.push_str(r"\u");
                         copy_braced_escape(&mut chars, &mut out);
+                    } else if let Some((hi, hi_raw)) = take_hex_u16(&mut chars, 4) {
+                        let mut combined = None;
+                        if (0xD800..=0xDBFF).contains(&hi) {
+                            let mut ahead = chars.clone();
+                            if ahead.next() == Some('\\')
+                                && ahead.next() == Some('u')
+                                && let Some((lo, _)) = take_hex_u16(&mut ahead, 4)
+                                && (0xDC00..=0xDFFF).contains(&lo)
+                            {
+                                chars = ahead;
+                                let cp = 0x10000
+                                    + (u32::from(hi - 0xD800) << 10)
+                                    + u32::from(lo - 0xDC00);
+                                combined = Some(cp);
+                            }
+                        }
+                        if let Some(cp) = combined {
+                            let _ = fmt::Write::write_fmt(&mut out, format_args!(r"\u{{{cp:X}}}"));
+                        } else {
+                            out.push_str(r"\u");
+                            for ch in hi_raw {
+                                out.push(ch);
+                            }
+                        }
                     } else {
-                        copy_fixed_hex(&mut chars, 4, &mut out);
+                        out.push_str(r"\u");
                     }
                     class_state = if class_state == ClassState::RangeDash {
                         ClassState::AfterRange
@@ -1844,10 +2039,6 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                     out.push('\\');
                     out.push(esc);
                     copy_braced_escape(&mut chars, &mut out);
-                    atom_weight = UNICODE_PROP_WEIGHT;
-                    if in_class {
-                        class_weight = class_weight.saturating_add(UNICODE_PROP_WEIGHT);
-                    }
                     class_state = if class_state == ClassState::RangeDash {
                         ClassState::AfterRange
                     } else {
@@ -1870,8 +2061,8 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             }
             if !in_class {
                 last_was_assertion = is_assertion;
-                last_atom_weight = atom_weight;
-                bump_weight(&mut total_complexity, &mut group_weights, atom_weight)?;
+                last_atom_weight = 1;
+                bump_weight(&mut total_complexity, &mut group_weights, 1)?;
             }
             continue;
         }
@@ -1880,11 +2071,9 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             if c == ']' {
                 in_class = false;
                 class_state = ClassState::Start;
-                let w = class_weight.max(1);
-                class_weight = 1;
                 last_was_assertion = false;
-                last_atom_weight = w;
-                bump_weight(&mut total_complexity, &mut group_weights, w)?;
+                last_atom_weight = 1;
+                bump_weight(&mut total_complexity, &mut group_weights, 1)?;
                 out.push(']');
                 continue;
             }
@@ -1956,7 +2145,6 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                 } else {
                     in_class = true;
                     class_state = ClassState::Start;
-                    class_weight = 1;
                     out.push('[');
                     if negated {
                         out.push('^');
@@ -2029,10 +2217,6 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                             "regex quantifier cannot follow assertion".to_owned(),
                         ));
                     }
-                    if max_opt.is_none() && !has_unbounded_repeat {
-                        has_unbounded_repeat = true;
-                        complexity_at_first_unbounded = total_complexity;
-                    }
                     let upper = max_opt.unwrap_or(min);
                     if min > MAX_REGEX_REPEAT || upper > MAX_REGEX_REPEAT {
                         return Err(SchemaError(
@@ -2057,24 +2241,12 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                     last_was_assertion = false;
                     last_atom_weight = 1;
                     bump_weight(&mut total_complexity, &mut group_weights, 1)?;
-                    // Escape literal `{` so Rust `regex` never interprets spaces like `a{257 }`
+                    // Escape literal `{` so Rust regex never interprets spaces like `a{257 }`
                     // or `a{ 2 }` as repetition quantifiers.
                     out.push_str(r"\{");
                 }
             }
-            '*' | '+' => {
-                if last_was_assertion {
-                    return Err(SchemaError(
-                        "regex quantifier cannot follow assertion".to_owned(),
-                    ));
-                }
-                if !has_unbounded_repeat {
-                    has_unbounded_repeat = true;
-                    complexity_at_first_unbounded = total_complexity;
-                }
-                out.push(c);
-            }
-            '?' => {
+            '*' | '+' | '?' => {
                 if last_was_assertion {
                     return Err(SchemaError(
                         "regex quantifier cannot follow assertion".to_owned(),
@@ -2088,9 +2260,6 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
                 out.push(c);
             }
             '|' => {
-                if group_weights.is_empty() {
-                    has_top_level_alt = true;
-                }
                 last_was_assertion = false;
                 last_atom_weight = 1;
                 out.push(c);
@@ -2103,34 +2272,64 @@ fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaErro
             }
         }
     }
-    let is_start_anchored = pattern.starts_with('^') && !has_top_level_alt;
-    let post_unbounded = if !is_start_anchored {
-        total_complexity
-    } else if has_unbounded_repeat {
-        total_complexity.saturating_sub(complexity_at_first_unbounded)
-    } else {
-        0
-    };
-    Ok(TranslatedPattern {
-        source: out,
-        complexity: total_complexity,
-        post_unbounded,
-    })
+    Ok(out)
 }
 
-fn compile_regex(pattern: &str) -> Result<CompiledRegex, SchemaError> {
+fn compile_regex(
+    pattern: &str,
+    id: usize,
+    max_nfa_bytes: usize,
+) -> Result<CompiledRegex, SchemaError> {
     let translated = translate_ecma_pattern(pattern)?;
-    let regex = RegexBuilder::new(&translated.source)
-        .size_limit(MAX_REGEX_NFA_BYTES)
-        .dfa_size_limit(MAX_REGEX_DFA_BYTES)
-        .build()
+    let nfa = thompson::NFA::compiler()
+        .configure(
+            thompson::Config::new()
+                .nfa_size_limit(Some(max_nfa_bytes))
+                .which_captures(WhichCaptures::None),
+        )
+        .syntax(syntax::Config::new().nest_limit(128))
+        .build(&translated)
         .map_err(|err| SchemaError(format!("invalid or oversized regex pattern: {err}")))?;
-    let complexity = usize::try_from(translated.complexity.max(1)).unwrap_or(usize::MAX);
-    let tail_risk = translated.post_unbounded > 140;
+    let nfa_bytes = nfa.memory_usage();
+    let nfa_states = nfa.states().len();
+    let base_dfa_cfg = hybrid_dfa::Config::new()
+        .skip_cache_capacity_check(false)
+        .minimum_cache_clear_count(Some(1))
+        .minimum_bytes_per_state(Some(16));
+    let min_cache = base_dfa_cfg
+        .get_minimum_cache_capacity(&nfa)
+        .unwrap_or(usize::MAX);
+    let (dfa, dfa_capacity, stride) = if min_cache <= MAX_REGEX_DFA_BYTES {
+        let cap = if min_cache <= DEFAULT_REGEX_DFA_BYTES / 2 {
+            DEFAULT_REGEX_DFA_BYTES
+        } else {
+            min_cache
+                .saturating_add(DEFAULT_REGEX_DFA_BYTES / 2)
+                .min(MAX_REGEX_DFA_BYTES)
+        };
+        match HybridDfa::builder()
+            .configure(base_dfa_cfg.cache_capacity(cap))
+            .build_from_nfa(nfa.clone())
+        {
+            Ok(built) => {
+                let s = 1usize << built.byte_classes().stride2();
+                (Some(built), cap, s)
+            }
+            Err(_) => (None, 0, 0),
+        }
+    } else {
+        (None, 0, 0)
+    };
+    let pikevm = PikeVM::new_from_nfa(nfa)
+        .map_err(|err| SchemaError(format!("invalid or oversized regex pattern: {err}")))?;
     Ok(CompiledRegex {
-        regex,
-        complexity,
-        tail_risk,
+        id,
+        dfa,
+        dfa_capacity,
+        stride,
+        pikevm,
+        nfa_bytes,
+        nfa_states,
     })
 }
 
@@ -2751,10 +2950,29 @@ mod tests {
         assert!(Validator::compile(&json!({ "pattern": r"\x{3000}" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^\U00000041$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^\pL$" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^\a$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^{0}abc" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^?abc" })).is_err());
-        assert!(Validator::compile(&json!({ "pattern": r"^\p{L}{22}$" })).is_err());
-        // Valid 1 MB base64 data URI passes comfortably under the uniform regex budget.
+        // Standard ECMA-262 escapes (\0, \cA, surrogate pairs) and Unicode property classes.
+        let nul_v = Validator::compile(&json!({ "type": "string", "pattern": r"^[^\0]*$" })).ok();
+        assert!(nul_v.as_ref().is_some_and(|v| v.is_valid(&json!("ok"))));
+        assert!(nul_v.as_ref().is_some_and(|v| !v.is_valid(&json!("a\0b"))));
+        let ctrl_v = Validator::compile(&json!({ "type": "string", "pattern": r"^\cA$" })).ok();
+        assert!(ctrl_v.as_ref().is_some_and(|v| v.is_valid(&json!("\x01"))));
+        let surr_v =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^\uD83D\uDE00$" })).ok();
+        assert!(surr_v.as_ref().is_some_and(|v| v.is_valid(&json!("😀"))));
+        assert!(Validator::compile(&json!({ "pattern": r"^\p{Nd}{1,20}$" })).is_ok());
+        // Aggregate NFA byte cap rejects schemas stacking many large multi-byte UTF-8 classes.
+        let big_utf8_class: String = (0x0800u32..0x0800 + 600 * 65)
+            .step_by(65)
+            .filter_map(char::from_u32)
+            .collect();
+        let many_big_nfa: Vec<Value> = (0..10)
+            .map(|i| json!({ "pattern": format!("^{i}[{big_utf8_class}]{{32}}$") }))
+            .collect();
+        assert!(Validator::compile(&json!({ "allOf": many_big_nfa })).is_err());
+        // Valid 1 MB base64 data URI and large short-string batches pass cleanly.
         let data_uri_v = Validator::compile(&json!({
             "type": "string",
             "pattern": r"^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$"
@@ -2765,6 +2983,37 @@ mod tests {
             data_uri_v
                 .as_ref()
                 .is_some_and(|v| v.is_valid(&json!(data_uri)))
+        );
+        let opus_email_v = Validator::compile(&json!({
+            "type": "array",
+            "items": { "type": "string", "pattern": r"^[\w.+-]+@[\w.-]{1,253}\.[a-z]{2,63}$" }
+        }))
+        .ok();
+        let opus_emails: Vec<Value> = (0..5_000)
+            .map(|i| json!(format!("user{i}@example.com")))
+            .collect();
+        assert!(
+            opus_email_v
+                .as_ref()
+                .is_some_and(|v| v.is_valid(&Value::Array(opus_emails)))
+        );
+        // Lazy-DFA thrashing patterns (both flat and group-wrapped) fail closed fast without
+        // unbounded PikeVM fallback.
+        let thrash_pat = format!("^(?:[01]|1{})*2$", "(?:[01]{0,20})".repeat(12));
+        let thrash_v = Validator::compile(&json!({ "type": "string", "pattern": thrash_pat })).ok();
+        let mut x: u32 = 1;
+        let thrash_input: String = (0..100_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if x & 1 != 0 { '1' } else { '0' }
+            })
+            .collect();
+        assert!(
+            thrash_v
+                .as_ref()
+                .is_some_and(|v| !v.is_valid(&json!(thrash_input)))
         );
         // Repeated identical patterns (e.g. 50 UUID fields) deduplicate cleanly.
         let mut uuid_props = serde_json::Map::new();

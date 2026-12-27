@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 base64 = "0.23.1"
 hex = "0.4.3"
-regex = { version = "1.13.2", default-features = false, features = ["std", "unicode", "perf-dfa", "perf-literal", "perf-cache"] }
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "hybrid", "nfa-pikevm", "unicode"] }
 oxc_allocator = "=0.159.0"
 oxc_ast = "=0.159.0"
 oxc_parser = { version = "=0.159.0", default-features = false }

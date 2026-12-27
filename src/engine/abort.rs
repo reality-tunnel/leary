@@ -155,6 +155,8 @@ fn collect_abort_state(
         | PendingStep::TaskCancelLoad { .. }
         | PendingStep::TaskCancelPersist { .. }
         | PendingStep::EventPoll { .. }
+        | PendingStep::EventStreamOpen { .. }
+        | PendingStep::EventStreamPoll { .. }
         | PendingStep::IngestAppend { .. }
         | PendingStep::ContinueGet { .. }
         | PendingStep::IngestFindWaiters { .. } => (None, Vec::new(), Vec::new()),

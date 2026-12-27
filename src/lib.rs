@@ -11,7 +11,7 @@ pub use engine::{
     ServerConfig, StepOutput, ToolConfig, ToolKind, execute_store_effect, run_in_memory,
 };
 pub use labels::{ControlFlowPolicy, LabelConfig, OutputLabelAction, SinkLabelAction};
-pub use mcp::TaskStatus;
+pub use mcp::{EventDeliveryMode, TaskStatus};
 pub use store::{
     Caller, EventAppendInput, EventAppended, EventPollQuery, EventRecord, EventScope,
     InMemoryStore, PollPage, Store, StoredEvent, TaskRecord, WaitCondition, WaiterPage,

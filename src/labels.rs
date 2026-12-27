@@ -1349,7 +1349,9 @@ mod tests {
         // Event acceptsLabels without matching payloadFieldLabels fails fast.
         let unguarded_ev = EventConfig {
             name: "ev".to_owned(),
+            title: None,
             description: None,
+            delivery: None,
             payload_schema: json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
             filterable: None,
             payload_field_labels: BTreeMap::new(),
@@ -1366,7 +1368,9 @@ mod tests {
         typo_fields.insert("emial".to_owned(), vec!["pii".to_owned()]);
         let typo_ev = EventConfig {
             name: "ev".to_owned(),
+            title: None,
             description: None,
+            delivery: None,
             payload_schema: json!({ "type": "object", "properties": { "email": { "type": "string" } } }),
             filterable: None,
             payload_field_labels: typo_fields,

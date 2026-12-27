@@ -907,6 +907,8 @@ void test("PagerDuty server enforces webhook signatures, path validation, error 
           Authorization: "Bearer ok",
           "Content-Type": "application/json",
           "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "events/poll",
+          "Mcp-Name": "pagerduty.incident.annotated",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -950,6 +952,8 @@ void test("PagerDuty server enforces webhook signatures, path validation, error 
           Authorization: "Bearer ok",
           "Content-Type": "application/json",
           "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "events/poll",
+          "Mcp-Name": "pagerduty.incident.annotated",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",

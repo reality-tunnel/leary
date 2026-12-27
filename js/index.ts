@@ -1,12 +1,13 @@
 import type { EventDefinition, Infer, Schema } from "./guest.js";
 import { WasmBridge } from "./wasm.js";
 
-export { createHttpHandler, type HttpHandlerOptions } from "./http.js";
+export { createHttpHandler, type HttpEventStreamInfo, type HttpHandlerOptions } from "./http.js";
 export { defineEvents } from "./guest.js";
 export type {
   ElicitResult,
   EmittedEventReceipt,
   EventDefinition,
+  EventDeliveryMode,
   EventOccurrence,
   Guest,
   GuestCapability,
@@ -342,6 +343,15 @@ export interface LearyOptions<
   maxStepTurns?: number;
   maxWakeBatch?: number;
   maxActiveSteps?: number;
+  defaultStreamHeartbeatMs?: number;
+  minStreamHeartbeatMs?: number;
+  maxStreamHeartbeatMs?: number;
+  /**
+   * Optional store-polling interval (ms) for open `events/stream` push subscriptions when events
+   * may be appended by another process sharing the same store. In-process events still wake
+   * immediately without waiting for this interval.
+   */
+  streamPollIntervalMs?: number;
   store?: LearyStore;
   wasm?: BufferSource | WebAssembly.Module;
   now?: () => number;
@@ -395,12 +405,42 @@ type EventData<E, K extends keyof E> = E[K] extends { readonly payload: infer S 
   ? Infer<S>
   : Record<string, unknown>;
 
+export interface EventStreamTerminationError {
+  readonly code: number;
+  readonly message: string;
+  readonly data?: Record<string, unknown>;
+}
+
+export interface EventStreamOpenError {
+  readonly ok: false;
+  readonly response: Record<string, unknown>;
+}
+
+export interface EventStreamHandle {
+  readonly ok: true;
+  readonly subscriptionId: string | number;
+  readonly heartbeatMs: number;
+  readonly events: AsyncIterable<Record<string, unknown>>;
+  /** Gracefully ends the stream and emits the final `StreamEventsResult` frame. */
+  close(): void;
+  /** Ends the stream with `notifications/events/terminated` followed by `StreamEventsResult`. */
+  terminate(error: EventStreamTerminationError): void;
+}
+
+export type EventStreamOpenResult = EventStreamHandle | EventStreamOpenError;
+
 export interface LearyInstance<E = Record<string, EventDefinition>> {
   handleRequest(
     caller: Caller,
     request: unknown,
     options?: CallOptions,
   ): Promise<Record<string, unknown> | null>;
+  /** Validates and opens a push `events/stream` subscription, returning JSON-RPC notification frames. */
+  openEventStream(
+    caller: Caller,
+    request: unknown,
+    options?: CallOptions,
+  ): Promise<EventStreamOpenResult>;
   /** Appends a host event and wakes matching waiters; throws `EventRejectedError` on rejection. */
   ingestEvent<K extends keyof E & string>(
     scope: EventScope,
@@ -451,6 +491,30 @@ type WakePage =
       event?: EventRecord;
       cursor?: string;
       duplicate?: boolean;
+    }
+  | { ok: false; code?: string; error: string };
+
+type StreamOpenReply =
+  | {
+      ok: true;
+      subscriptionId: string | number;
+      scope: EventScope;
+      name: string;
+      arguments?: unknown;
+      heartbeatMs: number;
+      cursor: string;
+      hasMore: boolean;
+      frames: Array<Record<string, unknown>>;
+    }
+  | { ok: false; error: Record<string, unknown> };
+
+type StreamPollReply =
+  | {
+      ok: true;
+      cursor: string;
+      hasMore: boolean;
+      closed: boolean;
+      frames: Array<Record<string, unknown>>;
     }
   | { ok: false; code?: string; error: string };
 
@@ -660,7 +724,9 @@ export async function createLeary<
     })),
     events: Object.entries(options.events ?? {}).map(([name, ev]) => ({
       name,
+      ...(ev.title !== undefined ? { title: ev.title } : {}),
       ...(ev.description !== undefined ? { description: ev.description } : {}),
+      ...(ev.delivery !== undefined ? { delivery: ev.delivery } : {}),
       ...(ev.payload !== undefined ? { payloadSchema: ev.payload } : {}),
       ...(ev.filterable !== undefined ? { filterable: ev.filterable } : {}),
       ...(ev.payloadFieldLabels !== undefined ? { payloadFieldLabels: ev.payloadFieldLabels } : {}),
@@ -679,7 +745,84 @@ export async function createLeary<
     ...(options.maxStepTurns !== undefined ? { maxStepTurns: options.maxStepTurns } : {}),
     ...(options.maxWakeBatch !== undefined ? { maxWakeBatch: options.maxWakeBatch } : {}),
     ...(options.maxActiveSteps !== undefined ? { maxActiveSteps: options.maxActiveSteps } : {}),
+    ...(options.defaultStreamHeartbeatMs !== undefined
+      ? { defaultStreamHeartbeatMs: options.defaultStreamHeartbeatMs }
+      : {}),
+    ...(options.minStreamHeartbeatMs !== undefined
+      ? { minStreamHeartbeatMs: options.minStreamHeartbeatMs }
+      : {}),
+    ...(options.maxStreamHeartbeatMs !== undefined
+      ? { maxStreamHeartbeatMs: options.maxStreamHeartbeatMs }
+      : {}),
   };
+
+  if (
+    options.streamPollIntervalMs !== undefined &&
+    (!Number.isSafeInteger(options.streamPollIntervalMs) ||
+      options.streamPollIntervalMs < 1 ||
+      options.streamPollIntervalMs > MAX_STREAM_TIMER_MS)
+  ) {
+    throw new TypeError(`streamPollIntervalMs must be an integer in 1..=${MAX_STREAM_TIMER_MS}`);
+  }
+  const streamPollIntervalMs = options.streamPollIntervalMs;
+  const streamListeners = new Map<string, Set<() => void>>();
+  let inFlightStreamPolls = 0;
+  const streamPollWaiters: Array<() => void> = [];
+
+  async function withStreamPollSlot<T>(
+    signal: AbortSignal | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw abortError(signal);
+    }
+    if (inFlightStreamPolls < MAX_CONCURRENT_STREAM_POLLS) {
+      inFlightStreamPolls += 1;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const grant = () => {
+          if (signal !== undefined) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = streamPollWaiters.indexOf(grant);
+          if (idx !== -1) {
+            streamPollWaiters.splice(idx, 1);
+          }
+          reject(signal !== undefined ? abortError(signal) : new Error("aborted"));
+        };
+        streamPollWaiters.push(grant);
+        if (signal !== undefined) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      });
+    }
+    try {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
+      return await run();
+    } finally {
+      const next = streamPollWaiters.shift();
+      if (next !== undefined) {
+        next();
+      } else {
+        inFlightStreamPolls -= 1;
+      }
+    }
+  }
+
+  function notifyStreamListeners(scope: EventScope, eventName: string): void {
+    const listeners = streamListeners.get(eventStreamKey(scope, eventName));
+    if (listeners === undefined) {
+      return;
+    }
+    for (const listener of listeners) {
+      listener();
+    }
+  }
 
   let maxHostStepTurns = 1_024;
   async function bootBridge(): Promise<WasmBridge> {
@@ -754,7 +897,13 @@ export async function createLeary<
       }
       const compStepId = reply.output.stepId;
       try {
-        const compResult = await executeEffect(reply.output.effect, store, capabilities);
+        const compResult = await executeEffect(
+          reply.output.effect,
+          store,
+          capabilities,
+          undefined,
+          notifyStreamListeners,
+        );
         if (activeBridge.isPoisoned()) {
           return collectedWakes;
         }
@@ -835,8 +984,11 @@ export async function createLeary<
         const awaitSettlement =
           step.effect.kind === "event_append" || step.effect.kind === "task_put_if_version";
         const result = awaitSettlement
-          ? await executeEffect(step.effect, store, capabilities, signal)
-          : await raceWithAbort(executeEffect(step.effect, store, capabilities, signal), signal);
+          ? await executeEffect(step.effect, store, capabilities, signal, notifyStreamListeners)
+          : await raceWithAbort(
+              executeEffect(step.effect, store, capabilities, signal, notifyStreamListeners),
+              signal,
+            );
 
         if (step.effect.kind !== "event_append" && signal?.aborted) {
           throw abortError(signal);
@@ -988,6 +1140,356 @@ export async function createLeary<
       return response;
     },
 
+    async openEventStream(caller, request, callOptions) {
+      const signal = callOptions?.signal;
+      const initialNowMs = now();
+
+      let closedByServer = false;
+      let terminationError: EventStreamTerminationError | null = null;
+      let consumed = false;
+      let cleanedUp = false;
+      let dirty = false;
+      let wakeup: (() => void) | null = null;
+      let registeredKey: string | null = null;
+
+      const triggerWake = () => {
+        const fn = wakeup;
+        wakeup = null;
+        fn?.();
+      };
+      const onEvent = () => {
+        dirty = true;
+        triggerWake();
+      };
+      const unregisterListener = () => {
+        if (registeredKey === null) {
+          return;
+        }
+        const set = streamListeners.get(registeredKey);
+        if (set !== undefined) {
+          set.delete(onEvent);
+          if (set.size === 0) {
+            streamListeners.delete(registeredKey);
+          }
+        }
+        registeredKey = null;
+      };
+      const registerListener = (key: string) => {
+        if (registeredKey === key) {
+          return;
+        }
+        unregisterListener();
+        let listeners = streamListeners.get(key);
+        if (listeners === undefined) {
+          listeners = new Set();
+          streamListeners.set(key, listeners);
+        }
+        listeners.add(onEvent);
+        registeredKey = key;
+      };
+
+      // Subscribe before the opening poll so events appended mid-open mark `dirty` immediately.
+      const preOpenName = extractStreamEventName(request);
+      if (preOpenName !== null && isValidCallerIdentity(caller) && !signal?.aborted) {
+        registerListener(eventStreamKey(callerEventScope(caller), preOpenName));
+      }
+
+      let opened: StreamOpenReply | null;
+      try {
+        const { response } = await withStreamPollSlot(signal, () =>
+          drive({ cmd: "start_event_stream", caller, request, nowMs: initialNowMs }, signal),
+        );
+        opened = response as StreamOpenReply | null;
+      } catch (err) {
+        unregisterListener();
+        throw err;
+      }
+
+      if (opened === null || !opened.ok) {
+        unregisterListener();
+        return {
+          ok: false,
+          response: opened?.error ?? {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32603, message: "internal error" },
+          },
+        };
+      }
+
+      const subscriptionId = opened.subscriptionId;
+      const heartbeatMs = opened.heartbeatMs;
+      const eventName = opened.name;
+      const subArgs = opened.arguments;
+      const hasSubArgs = subArgs !== undefined && subArgs !== null;
+      const initialFrames = opened.frames;
+      const listenerKey = eventStreamKey(opened.scope, eventName);
+      let replayMaxAgeMs = extractReplayMaxAgeMs(request);
+      let cursor = opened.cursor;
+      let hasMore = opened.hasMore;
+      if (!hasMore) {
+        replayMaxAgeMs = undefined;
+      }
+
+      const pollAbort = new AbortController();
+
+      const onAbort = () => {
+        cleanup();
+        pollAbort.abort(signal?.reason);
+        triggerWake();
+      };
+      const cleanup = () => {
+        if (cleanedUp) {
+          return;
+        }
+        cleanedUp = true;
+        unregisterListener();
+        if (signal !== undefined) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      if (signal?.aborted) {
+        cleanup();
+        pollAbort.abort(signal.reason);
+      } else {
+        if (registeredKey !== listenerKey) {
+          registerListener(listenerKey);
+          dirty = true;
+        }
+        if (signal !== undefined) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
+
+      const close = () => {
+        if (!closedByServer) {
+          closedByServer = true;
+          cleanup();
+          triggerWake();
+        }
+      };
+      const terminate = (error: EventStreamTerminationError) => {
+        if (!closedByServer) {
+          terminationError = error;
+          closedByServer = true;
+          cleanup();
+          pollAbort.abort(new Error("stream terminated"));
+          triggerWake();
+        }
+      };
+
+      async function* streamFrames(): AsyncGenerator<Record<string, unknown>, void, void> {
+        let lastActivityAt = Date.now();
+        let consecutiveErrors = 0;
+        let nextRetryAt = 0;
+        try {
+          for (const frame of initialFrames) {
+            if (signal?.aborted) {
+              return;
+            }
+            if (terminationError !== null) {
+              yield streamTerminatedNotification(subscriptionId, terminationError);
+              yield streamCloseResult(subscriptionId);
+              return;
+            }
+            lastActivityAt = Date.now();
+            yield frame;
+          }
+
+          while (!signal?.aborted) {
+            if (closedByServer) {
+              if (terminationError !== null) {
+                yield streamTerminatedNotification(subscriptionId, terminationError);
+              }
+              yield streamCloseResult(subscriptionId);
+              return;
+            }
+
+            const nowWall = Date.now();
+            const retryPending = nextRetryAt > 0;
+            const retryDue = retryPending && nowWall >= nextRetryAt;
+            let pollTimerFired = false;
+
+            if (!hasMore && !dirty && !retryDue) {
+              const heartbeatRemaining = Math.max(0, heartbeatMs - (nowWall - lastActivityAt));
+              let waitMs =
+                streamPollIntervalMs !== undefined
+                  ? Math.min(heartbeatRemaining, streamPollIntervalMs)
+                  : heartbeatRemaining;
+              if (retryPending) {
+                waitMs = Math.min(waitMs, Math.max(0, nextRetryAt - nowWall));
+              }
+              if (waitMs > 0) {
+                pollTimerFired = await new Promise<boolean>((resolve) => {
+                  const timer = setTimeout(() => {
+                    wakeup = null;
+                    resolve(true);
+                  }, waitMs);
+                  wakeup = () => {
+                    clearTimeout(timer);
+                    resolve(false);
+                  };
+                });
+              } else {
+                pollTimerFired = true;
+              }
+            }
+
+            if (signal?.aborted) {
+              return;
+            }
+            if (closedByServer) {
+              if (terminationError !== null) {
+                yield streamTerminatedNotification(subscriptionId, terminationError);
+              }
+              yield streamCloseResult(subscriptionId);
+              return;
+            }
+
+            const afterWaitWall = Date.now();
+            const heartbeatDue = afterWaitWall - lastActivityAt >= heartbeatMs;
+            const retryReady = nextRetryAt > 0 && afterWaitWall >= nextRetryAt;
+            const shouldPoll =
+              dirty ||
+              hasMore ||
+              heartbeatDue ||
+              retryReady ||
+              (streamPollIntervalMs !== undefined && pollTimerFired);
+            if (!shouldPoll) {
+              continue;
+            }
+            dirty = false;
+            nextRetryAt = 0;
+            const prevCursor = cursor;
+
+            try {
+              const { response: pollRes } = await withStreamPollSlot(pollAbort.signal, () =>
+                drive(
+                  {
+                    cmd: "start_event_stream_poll",
+                    caller,
+                    subscriptionId,
+                    name: eventName,
+                    ...(hasSubArgs ? { arguments: subArgs } : {}),
+                    cursor,
+                    ...(replayMaxAgeMs !== undefined ? { maxAgeMs: replayMaxAgeMs } : {}),
+                    heartbeatMs,
+                    emitHeartbeatIfEmpty: heartbeatDue,
+                    nowMs: replayMaxAgeMs !== undefined ? initialNowMs : now(),
+                  },
+                  pollAbort.signal,
+                ),
+              );
+              if (signal?.aborted) {
+                return;
+              }
+              if (terminationError !== null) {
+                yield streamTerminatedNotification(subscriptionId, terminationError);
+                yield streamCloseResult(subscriptionId);
+                return;
+              }
+              const polled = pollRes as StreamPollReply | null;
+              if (polled === null || !polled.ok) {
+                throw new Error(polled?.error ?? "missing stream poll response");
+              }
+              consecutiveErrors = 0;
+              cursor = polled.cursor;
+              // Guard against a misbehaving store reporting `hasMore: true` without advancing.
+              if (polled.hasMore && polled.cursor === prevCursor) {
+                hasMore = false;
+                if (polled.frames.length === 0) {
+                  consecutiveErrors = 1;
+                  nextRetryAt = Date.now() + Math.min(heartbeatMs, 50);
+                }
+              } else {
+                hasMore = polled.hasMore;
+              }
+              if (!hasMore) {
+                replayMaxAgeMs = undefined;
+              }
+              for (const frame of polled.frames) {
+                if (signal?.aborted) {
+                  return;
+                }
+                if (terminationError !== null) {
+                  yield streamTerminatedNotification(subscriptionId, terminationError);
+                  yield streamCloseResult(subscriptionId);
+                  return;
+                }
+                lastActivityAt = Date.now();
+                yield frame;
+              }
+              if (polled.closed) {
+                return;
+              }
+            } catch {
+              if (signal?.aborted) {
+                return;
+              }
+              if (closedByServer) {
+                if (terminationError !== null) {
+                  yield streamTerminatedNotification(subscriptionId, terminationError);
+                }
+                yield streamCloseResult(subscriptionId);
+                return;
+              }
+              hasMore = false;
+              consecutiveErrors += 1;
+              const backoffMs = Math.min(heartbeatMs, 50 * 2 ** Math.min(consecutiveErrors - 1, 6));
+              nextRetryAt = Date.now() + backoffMs;
+              lastActivityAt = Date.now();
+              yield {
+                jsonrpc: "2.0",
+                method: "notifications/events/error",
+                params: {
+                  error: { code: -32603, message: "InternalError" },
+                  _meta: { "io.modelcontextprotocol/subscriptionId": subscriptionId },
+                },
+              };
+            }
+          }
+        } finally {
+          cleanup();
+        }
+      }
+
+      const events: AsyncIterable<Record<string, unknown>> = {
+        [Symbol.asyncIterator]() {
+          if (consumed) {
+            throw new Error("event stream already consumed");
+          }
+          consumed = true;
+          const gen = streamFrames();
+          return {
+            next: () => gen.next(),
+            return: async () => {
+              cleanup();
+              triggerWake();
+              return gen.return();
+            },
+            throw: async (err: unknown) => {
+              cleanup();
+              triggerWake();
+              return gen.throw(err);
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        },
+      };
+
+      return {
+        ok: true,
+        subscriptionId,
+        heartbeatMs,
+        events,
+        close,
+        terminate,
+      };
+    },
+
     async ingestEvent(scope, name, data, ingestOptions) {
       const maxWake = checkMaxWake(ingestOptions?.maxWake);
       const signal = ingestOptions?.signal;
@@ -1051,6 +1553,8 @@ export async function createLeary<
 }
 
 const MAX_INLINE_WAKE_DEPTH = 4;
+const MAX_CONCURRENT_STREAM_POLLS = 16;
+const MAX_STREAM_TIMER_MS = 86_400_000;
 
 async function reportWakeError(
   handler: ((error: unknown, token: string) => void | Promise<void>) | undefined,
@@ -1113,6 +1617,7 @@ async function executeEffect(
   store: LearyStore,
   capabilities: Map<string, CapabilityDefinition>,
   signal?: AbortSignal,
+  onEventAppended?: (scope: EventScope, name: string) => void,
 ): Promise<Record<string, unknown>> {
   switch (effect.kind) {
     case "task_get":
@@ -1132,6 +1637,9 @@ async function executeEffect(
     case "event_append": {
       const { kind: _kind, ...input } = effect;
       const appended = await store.eventAppend(input);
+      if (!appended.duplicate) {
+        onEventAppended?.(input.scope, input.name);
+      }
       return {
         kind: "event_appended",
         record: appended.record,
@@ -1191,6 +1699,77 @@ async function loadBundledWasm(): Promise<Uint8Array<ArrayBuffer>> {
   const { readFile } = await import("node:fs/promises");
   const bytes = await readFile(new URL("./leary.wasm", import.meta.url));
   return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+}
+
+function eventStreamKey(scope: EventScope, eventName: string): string {
+  return JSON.stringify([scope.tenant ?? null, scope.subject ?? null, eventName]);
+}
+
+function extractReplayMaxAgeMs(request: unknown): number | undefined {
+  if (typeof request !== "object" || request === null || Array.isArray(request)) {
+    return undefined;
+  }
+  const params = (request as Record<string, unknown>)["params"];
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return undefined;
+  }
+  const obj = params as Record<string, unknown>;
+  if (typeof obj["cursor"] !== "string") {
+    return undefined;
+  }
+  const maxAgeMs = obj["maxAgeMs"];
+  return typeof maxAgeMs === "number" && Number.isSafeInteger(maxAgeMs) && maxAgeMs >= 0
+    ? maxAgeMs
+    : undefined;
+}
+
+function extractStreamEventName(request: unknown): string | null {
+  if (typeof request !== "object" || request === null || Array.isArray(request)) {
+    return null;
+  }
+  const params = (request as Record<string, unknown>)["params"];
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return null;
+  }
+  const name = (params as Record<string, unknown>)["name"];
+  return typeof name === "string" && name.length > 0 ? name : null;
+}
+
+function isValidCallerIdentity(caller: Caller): boolean {
+  return (
+    typeof caller.subject === "string" &&
+    caller.subject.length > 0 &&
+    (caller.tenant === undefined || (typeof caller.tenant === "string" && caller.tenant.length > 0))
+  );
+}
+
+function streamTerminatedNotification(
+  subscriptionId: string | number,
+  error: EventStreamTerminationError,
+): Record<string, unknown> {
+  return {
+    jsonrpc: "2.0",
+    method: "notifications/events/terminated",
+    params: {
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.data !== undefined ? { data: error.data } : {}),
+      },
+      _meta: { "io.modelcontextprotocol/subscriptionId": subscriptionId },
+    },
+  };
+}
+
+function streamCloseResult(subscriptionId: string | number): Record<string, unknown> {
+  return {
+    jsonrpc: "2.0",
+    id: subscriptionId,
+    result: {
+      resultType: "complete",
+      _meta: { "io.modelcontextprotocol/subscriptionId": subscriptionId },
+    },
+  };
 }
 
 function isValidScope(scope: EventScope): boolean {

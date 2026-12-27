@@ -1,8 +1,9 @@
-import type { Caller, LearyInstance } from "./index.js";
+import type { Caller, EventStreamTerminationError, LearyInstance } from "./index.js";
 
 const SUPPORTED_PROTOCOL_VERSION = "2026-07-28";
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const JSON_CONTENT_TYPE = "application/json";
+const EVENT_STREAM_CONTENT_TYPE = "text/event-stream";
 const CORS_ALLOW_HEADERS =
   "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name";
 const CORS_EXPOSE_HEADERS = "WWW-Authenticate";
@@ -10,6 +11,15 @@ const BASE64_HEADER_PREFIX = "=?base64?";
 const BASE64_HEADER_SUFFIX = "?=";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Encoder = new TextEncoder();
+
+/** Handle passed to `HttpHandlerOptions.onStreamOpen` for graceful shutdown or access revocation. */
+export interface HttpEventStreamInfo {
+  readonly caller: Caller;
+  readonly subscriptionId: string | number;
+  close(): void;
+  terminate(error: EventStreamTerminationError): void;
+}
 
 /** Options for the Web-standard Fetch (`Request -> Response`) MCP HTTP handler. */
 export interface HttpHandlerOptions {
@@ -28,6 +38,11 @@ export interface HttpHandlerOptions {
   maxBodyBytes?: number;
   /** Optional `WWW-Authenticate` header sent on default `401` responses. */
   wwwAuthenticate?: string;
+  /**
+   * Called when an `events/stream` SSE stream opens so the host can gracefully `close()` it on
+   * shutdown or `terminate(...)` it on access revocation.
+   */
+  onStreamOpen?: (stream: HttpEventStreamInfo) => void;
 }
 
 /**
@@ -132,7 +147,11 @@ export function createHttpHandler(
       }
 
       const accept = request.headers.get("accept");
-      if (accept !== null && !acceptsJson(accept)) {
+      if (
+        accept !== null &&
+        !acceptsMediaType(accept, JSON_CONTENT_TYPE) &&
+        !acceptsMediaType(accept, EVENT_STREAM_CONTENT_TYPE)
+      ) {
         return textResponse(406, "Accept must allow application/json", corsHeaders(corsOrigin));
       }
 
@@ -182,15 +201,95 @@ export function createHttpHandler(
         return jsonRpcHttpError(400, -32600, "invalid JSON-RPC request", corsOrigin);
       }
 
-      const headerMismatch = validateMcpRoutingHeaders(
-        request.headers,
-        parsed as Record<string, unknown>,
-      );
+      const bodyObj = parsed as Record<string, unknown>;
+      const headerMismatch = validateMcpRoutingHeaders(request.headers, bodyObj);
       if (headerMismatch !== null) {
-        return textResponse(400, headerMismatch, corsHeaders(corsOrigin));
+        return headerMismatchResponse(bodyObj, headerMismatch, corsOrigin);
       }
 
-      const reply = await leary.handleRequest(caller, parsed, { signal: request.signal });
+      if (bodyObj["method"] === "events/stream") {
+        if (accept !== null && !acceptsMediaType(accept, EVENT_STREAM_CONTENT_TYPE)) {
+          return textResponse(406, "Accept must allow text/event-stream", corsHeaders(corsOrigin));
+        }
+        const streamController = new AbortController();
+        const onReqAbort = () => {
+          streamController.abort(request.signal.reason);
+        };
+        if (request.signal.aborted) {
+          streamController.abort(request.signal.reason);
+        } else {
+          request.signal.addEventListener("abort", onReqAbort, { once: true });
+        }
+        let opened;
+        try {
+          opened = await leary.openEventStream(caller, bodyObj, {
+            signal: streamController.signal,
+          });
+        } catch (err) {
+          request.signal.removeEventListener("abort", onReqAbort);
+          throw err;
+        }
+        if (!opened.ok) {
+          request.signal.removeEventListener("abort", onReqAbort);
+          const status = opened.response["id"] === null && "error" in opened.response ? 400 : 200;
+          return new Response(JSON.stringify(opened.response), {
+            status,
+            headers: {
+              "Content-Type": JSON_CONTENT_TYPE,
+              "Cache-Control": "no-store",
+              ...corsHeaders(corsOrigin),
+            },
+          });
+        }
+        try {
+          options.onStreamOpen?.({
+            caller,
+            subscriptionId: opened.subscriptionId,
+            close: () => opened.close(),
+            terminate: (error) => opened.terminate(error),
+          });
+        } catch (err) {
+          opened.close();
+          request.signal.removeEventListener("abort", onReqAbort);
+          throw err;
+        }
+        const iterator = opened.events[Symbol.asyncIterator]();
+        const sse = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const next = await iterator.next();
+              if (next.done) {
+                request.signal.removeEventListener("abort", onReqAbort);
+                controller.close();
+                return;
+              }
+              controller.enqueue(utf8Encoder.encode(`data: ${JSON.stringify(next.value)}\n\n`));
+            } catch {
+              request.signal.removeEventListener("abort", onReqAbort);
+              controller.close();
+            }
+          },
+          async cancel() {
+            streamController.abort(new Error("stream cancelled"));
+            request.signal.removeEventListener("abort", onReqAbort);
+            await iterator.return?.().catch(() => {});
+          },
+        });
+        return new Response(sse, {
+          status: 200,
+          headers: {
+            "Content-Type": EVENT_STREAM_CONTENT_TYPE,
+            "Cache-Control": "no-store",
+            ...corsHeaders(corsOrigin),
+          },
+        });
+      }
+
+      if (accept !== null && !acceptsMediaType(accept, JSON_CONTENT_TYPE)) {
+        return textResponse(406, "Accept must allow application/json", corsHeaders(corsOrigin));
+      }
+
+      const reply = await leary.handleRequest(caller, bodyObj, { signal: request.signal });
       if (reply === null) {
         return new Response(null, {
           status: 202,
@@ -255,33 +354,39 @@ function validateMcpRoutingHeaders(headers: Headers, body: Record<string, unknow
     return "Mcp-Method header does not match body method";
   }
 
+  const params =
+    typeof body["params"] === "object" && body["params"] !== null && !Array.isArray(body["params"])
+      ? (body["params"] as Record<string, unknown>)
+      : null;
+
   const rawMcpName = headers.get("mcp-name");
-  if (rawMcpName !== null) {
-    const decoded = decodeHeaderValue(rawMcpName);
-    if (decoded === null) {
-      return "invalid Mcp-Name header encoding";
+  if (rawMcpName === null) {
+    if (
+      (bodyMethod === "events/poll" || bodyMethod === "events/stream") &&
+      typeof params?.["name"] === "string" &&
+      params["name"].length > 0
+    ) {
+      return "missing Mcp-Name header";
     }
-    const params =
-      typeof body["params"] === "object" &&
-      body["params"] !== null &&
-      !Array.isArray(body["params"])
-        ? (body["params"] as Record<string, unknown>)
-        : null;
-    const expectedName =
-      bodyMethod === "tools/call" || bodyMethod === "events/poll"
-        ? typeof params?.["name"] === "string"
-          ? params["name"]
+    return null;
+  }
+
+  const decoded = decodeHeaderValue(rawMcpName);
+  if (decoded === null) {
+    return "invalid Mcp-Name header encoding";
+  }
+  const expectedName =
+    bodyMethod === "tools/call" || bodyMethod === "events/poll" || bodyMethod === "events/stream"
+      ? typeof params?.["name"] === "string"
+        ? params["name"]
+        : null
+      : bodyMethod === "tasks/get" || bodyMethod === "tasks/update" || bodyMethod === "tasks/cancel"
+        ? typeof params?.["taskId"] === "string"
+          ? params["taskId"]
           : null
-        : bodyMethod === "tasks/get" ||
-            bodyMethod === "tasks/update" ||
-            bodyMethod === "tasks/cancel"
-          ? typeof params?.["taskId"] === "string"
-            ? params["taskId"]
-            : null
-          : null;
-    if (expectedName === null || decoded !== expectedName) {
-      return "Mcp-Name header does not match body";
-    }
+        : null;
+  if (expectedName === null || decoded !== expectedName) {
+    return "Mcp-Name header does not match body";
   }
 
   return null;
@@ -319,10 +424,12 @@ function isJsonContentType(header: string | null): boolean {
   return essence === JSON_CONTENT_TYPE;
 }
 
-function acceptsJson(header: string): boolean {
+function acceptsMediaType(header: string, target: string): boolean {
   if (header.trim().length === 0) {
     return true;
   }
+  const slash = target.indexOf("/");
+  const typeWildcard = slash === -1 ? "" : `${target.slice(0, slash)}/*`;
   let exactQ: number | null = null;
   let typeWildcardQ: number | null = null;
   let anyWildcardQ: number | null = null;
@@ -349,9 +456,9 @@ function acceptsJson(header: string): boolean {
         q = parsedQ;
       }
     }
-    if (essence === JSON_CONTENT_TYPE) {
+    if (essence === target) {
       exactQ = exactQ === null ? q : Math.max(exactQ, q);
-    } else if (essence === "application/*") {
+    } else if (essence === typeWildcard) {
       typeWildcardQ = typeWildcardQ === null ? q : Math.max(typeWildcardQ, q);
     } else if (essence === "*/*") {
       anyWildcardQ = anyWildcardQ === null ? q : Math.max(anyWildcardQ, q);
@@ -503,6 +610,30 @@ function textResponse(
       ...extraHeaders,
     },
   });
+}
+
+function headerMismatchResponse(
+  body: Record<string, unknown>,
+  reason: string,
+  corsOrigin: string | null,
+): Response {
+  const rawId = body["id"];
+  const id = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32020, message: "HeaderMismatch", data: { reason } },
+    }),
+    {
+      status: 400,
+      headers: {
+        "Content-Type": JSON_CONTENT_TYPE,
+        "Cache-Control": "no-store",
+        ...corsHeaders(corsOrigin),
+      },
+    },
+  );
 }
 
 function jsonRpcHttpError(

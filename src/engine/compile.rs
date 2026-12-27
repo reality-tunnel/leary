@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 use super::config::default_object_schema;
 use super::{ConfigError, Engine, ServerConfig, ToolKind};
 use crate::labels::LabelPolicy;
-use crate::mcp::{EventWire, ToolWire, build_validator};
+use crate::mcp::{EventDeliveryMode, EventWire, ToolWire, build_validator};
 use crate::schema::Validator;
 use crate::vm::{PreparedWorkflow, prepare_workflow};
 
 const MAX_STEP_TURNS_LIMIT: u32 = 256;
+const MAX_STREAM_HEARTBEAT_CAP_MS: u64 = 86_400_000;
 
 pub(super) struct CompiledTool {
     pub(super) wire: ToolWire,
@@ -25,6 +26,8 @@ pub(super) enum CompiledToolKind {
 
 pub(super) struct CompiledEvent {
     pub(super) wire: EventWire,
+    pub(super) supports_poll: bool,
+    pub(super) supports_push: bool,
     pub(super) filter_validator: Validator,
     pub(super) poll_filter_validator: Validator,
     pub(super) payload_validator: Validator,
@@ -58,6 +61,22 @@ impl Engine {
         }
         if config.max_active_steps == 0 {
             return Err(ConfigError("maxActiveSteps must be >= 1".to_owned()));
+        }
+        if config.min_stream_heartbeat_ms == 0 {
+            return Err(ConfigError("minStreamHeartbeatMs must be >= 1".to_owned()));
+        }
+        if config.max_stream_heartbeat_ms > MAX_STREAM_HEARTBEAT_CAP_MS {
+            return Err(ConfigError(format!(
+                "maxStreamHeartbeatMs must be <= {MAX_STREAM_HEARTBEAT_CAP_MS}"
+            )));
+        }
+        if config.default_stream_heartbeat_ms < config.min_stream_heartbeat_ms
+            || config.default_stream_heartbeat_ms > config.max_stream_heartbeat_ms
+        {
+            return Err(ConfigError(
+                "defaultStreamHeartbeatMs must lie within minStreamHeartbeatMs..=maxStreamHeartbeatMs"
+                    .to_owned(),
+            ));
         }
 
         let label_policy = Arc::new(
@@ -182,10 +201,29 @@ impl Engine {
                 &poll_filter_schema,
                 &format!("event {} poll filter", ev.name),
             )?;
+            let delivery = ev.delivery.unwrap_or_else(|| vec![EventDeliveryMode::Poll]);
+            if delivery.is_empty() {
+                return Err(ConfigError(format!(
+                    "event {} delivery must include at least one mode",
+                    ev.name
+                )));
+            }
+            let mut seen_modes = BTreeSet::new();
+            for mode in &delivery {
+                if !seen_modes.insert(*mode) {
+                    return Err(ConfigError(format!(
+                        "event {} delivery contains duplicate mode",
+                        ev.name
+                    )));
+                }
+            }
+            let supports_poll = seen_modes.contains(&EventDeliveryMode::Poll);
+            let supports_push = seen_modes.contains(&EventDeliveryMode::Push);
             let wire = EventWire {
                 name: ev.name.clone(),
-                description: ev.description,
-                delivery: vec!["poll".to_owned()],
+                title: ev.title,
+                description: ev.description.unwrap_or_default(),
+                delivery,
                 input_schema: poll_filter_schema,
                 payload_schema: ev.payload_schema,
             };
@@ -193,6 +231,8 @@ impl Engine {
                 ev.name,
                 CompiledEvent {
                     wire,
+                    supports_poll,
+                    supports_push,
                     filter_validator,
                     poll_filter_validator,
                     payload_validator,
@@ -214,6 +254,9 @@ impl Engine {
             max_step_turns: config.max_step_turns,
             max_wake_batch: config.max_wake_batch,
             max_active_steps: config.max_active_steps,
+            default_stream_heartbeat_ms: config.default_stream_heartbeat_ms,
+            min_stream_heartbeat_ms: config.min_stream_heartbeat_ms,
+            max_stream_heartbeat_ms: config.max_stream_heartbeat_ms,
             tools,
             capabilities,
             events,

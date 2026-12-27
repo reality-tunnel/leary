@@ -2,9 +2,9 @@ use std::cell::RefCell;
 
 use leary::{
     Caller, CapabilityConfig, CapabilityError, Effect, EffectResult, Engine, EventAppended,
-    EventConfig, EventRecord, EventScope, InMemoryStore, ServerConfig, StepOutput, Store,
-    TaskStatus, ToolConfig, ToolKind, VmLimits, WaiterPage, execute_store_effect, matches_filter,
-    run_in_memory,
+    EventConfig, EventDeliveryMode, EventRecord, EventScope, InMemoryStore, ServerConfig,
+    StepOutput, Store, TaskStatus, ToolConfig, ToolKind, VmLimits, WaiterPage,
+    execute_store_effect, matches_filter, run_in_memory,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -105,7 +105,9 @@ fn test_config(workflow_source: &str) -> ServerConfig {
         events: vec![
             EventConfig {
                 name: "deploy.requested".to_owned(),
+                title: None,
                 description: Some("Emitted when a deploy is requested".to_owned()),
+                delivery: None,
                 filterable: None,
                 payload_field_labels: Default::default(),
                 accepts_labels: Vec::new(),
@@ -117,7 +119,9 @@ fn test_config(workflow_source: &str) -> ServerConfig {
             },
             EventConfig {
                 name: "deploy.finished".to_owned(),
+                title: None,
                 description: Some("Emitted when a deploy completes".to_owned()),
+                delivery: None,
                 filterable: None,
                 payload_field_labels: Default::default(),
                 accepts_labels: Vec::new(),
@@ -140,6 +144,9 @@ fn test_config(workflow_source: &str) -> ServerConfig {
         max_step_turns: 64,
         max_wake_batch: 16,
         max_active_steps: 64,
+        default_stream_heartbeat_ms: 30_000,
+        min_stream_heartbeat_ms: 1_000,
+        max_stream_heartbeat_ms: 60_000,
     }
 }
 
@@ -2135,7 +2142,9 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         events: vec![
             EventConfig {
                 name: "seq".to_owned(),
+                title: None,
                 description: None,
+                delivery: None,
                 payload_schema: json!({
                     "$defs": { "num": { "type": "integer" } },
                     "type": "object",
@@ -2148,7 +2157,9 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
             },
             EventConfig {
                 name: "hop".to_owned(),
+                title: None,
                 description: None,
+                delivery: None,
                 payload_schema: json!({
                     "type": "object",
                     "properties": { "n": { "type": "integer" } },
@@ -2168,6 +2179,9 @@ fn idempotent_ingest_stale_waiter_guard_and_wake_continuations()
         max_step_turns: 64,
         max_wake_batch: 8,
         max_active_steps: 64,
+        default_stream_heartbeat_ms: 30_000,
+        min_stream_heartbeat_ms: 1_000,
+        max_stream_heartbeat_ms: 60_000,
     };
     defs_cfg.max_step_turns = 64;
     let mut b_engine = Engine::new(defs_cfg)?;
@@ -2614,7 +2628,9 @@ fn confidentiality_labels_enforce_workflows_direct_tools_and_events()
             ],
             events: vec![EventConfig {
                 name: "ticket.updated".to_owned(),
+                title: None,
                 description: None,
+                delivery: None,
                 payload_schema: json!({
                     "type": "object",
                     "properties": {
@@ -2636,6 +2652,9 @@ fn confidentiality_labels_enforce_workflows_direct_tools_and_events()
             max_step_turns: 64,
             max_wake_batch: 16,
             max_active_steps: 64,
+            default_stream_heartbeat_ms: 30_000,
+            min_stream_heartbeat_ms: 1_000,
+            max_stream_heartbeat_ms: 60_000,
         }
     };
 
@@ -2981,7 +3000,9 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         ],
         events: vec![EventConfig {
             name: "audit.log".to_owned(),
+            title: None,
             description: None,
+            delivery: None,
             payload_schema: json!({
                 "type": "object",
                 "properties": {
@@ -3004,6 +3025,9 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         max_step_turns: 64,
         max_wake_batch: 16,
         max_active_steps: 64,
+        default_stream_heartbeat_ms: 30_000,
+        min_stream_heartbeat_ms: 1_000,
+        max_stream_heartbeat_ms: 60_000,
     };
 
     let mut engine = Engine::new(cfg)?;
@@ -3208,7 +3232,9 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
                 capabilities: Vec::new(),
                 events: vec![EventConfig {
                     name: "audit.log".to_owned(),
+                    title: None,
                     description: None,
+                    delivery: None,
                     payload_schema: json!({
                         "type": "object",
                         "properties": {
@@ -3231,6 +3257,9 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
                 max_step_turns: 64,
                 max_wake_batch: 16,
                 max_active_steps: 64,
+                default_stream_heartbeat_ms: 30_000,
+                min_stream_heartbeat_ms: 1_000,
+                max_stream_heartbeat_ms: 60_000,
             }
         }
     })?;
@@ -3300,5 +3329,644 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         )
         .is_ok()
     );
+    Ok(())
+}
+
+#[test]
+fn sep3415_delivery_modes_error_codes_and_push_stream() -> Result<(), Box<dyn std::error::Error>> {
+    use leary::{ControlFlowPolicy, LabelConfig, OutputLabelAction, SinkLabelAction};
+    use std::collections::BTreeMap;
+
+    let mut labels = BTreeMap::new();
+    labels.insert(
+        "pii".to_owned(),
+        LabelConfig {
+            control_flow: ControlFlowPolicy::Allow,
+            on_tool_return: OutputLabelAction::Redact,
+            on_elicit: OutputLabelAction::Redact,
+            on_emit_event: SinkLabelAction::Deny,
+            on_capability_call: SinkLabelAction::Deny,
+        },
+    );
+    labels.insert("secret".to_owned(), LabelConfig::default());
+
+    let mut audit_fields = BTreeMap::new();
+    audit_fields.insert("email".to_owned(), vec!["pii".to_owned()]);
+    audit_fields.insert("secret".to_owned(), vec!["secret".to_owned()]);
+
+    let base_cfg = || ServerConfig {
+        name: "sep3415-push-test".to_owned(),
+        version: "0.1.0".to_owned(),
+        instructions: None,
+        labels: labels.clone(),
+        tools: Vec::new(),
+        capabilities: Vec::new(),
+        events: vec![
+            EventConfig {
+                name: "poll.only".to_owned(),
+                title: Some("Poll Only".to_owned()),
+                description: None,
+                delivery: Some(vec![EventDeliveryMode::Poll]),
+                payload_schema: json!({
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"],
+                }),
+                filterable: None,
+                payload_field_labels: BTreeMap::new(),
+                accepts_labels: Vec::new(),
+            },
+            EventConfig {
+                name: "push.only".to_owned(),
+                title: Some("Push Only".to_owned()),
+                description: Some("Stream-only event".to_owned()),
+                delivery: Some(vec![EventDeliveryMode::Push]),
+                payload_schema: json!({
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"],
+                }),
+                filterable: None,
+                payload_field_labels: BTreeMap::new(),
+                accepts_labels: Vec::new(),
+            },
+            EventConfig {
+                name: "audit.stream".to_owned(),
+                title: Some("Audit Stream".to_owned()),
+                description: Some("Poll and push audit stream".to_owned()),
+                delivery: Some(vec![EventDeliveryMode::Poll, EventDeliveryMode::Push]),
+                payload_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "severity": { "type": "string" },
+                        "email": { "type": "string" },
+                        "secret": { "type": "string" },
+                    },
+                    "required": ["id"],
+                }),
+                filterable: None,
+                payload_field_labels: audit_fields.clone(),
+                accepts_labels: Vec::new(),
+            },
+        ],
+        limits: VmLimits::default(),
+        task_ttl_ms: Some(60_000),
+        poll_interval_ms: Some(100),
+        claim_lease_ms: 5_000,
+        max_event_poll_limit: 2,
+        max_event_poll_bytes: 10_000,
+        max_step_turns: 64,
+        max_wake_batch: 16,
+        max_active_steps: 64,
+        default_stream_heartbeat_ms: 15_000,
+        min_stream_heartbeat_ms: 1_000,
+        max_stream_heartbeat_ms: 30_000,
+    };
+
+    // Config validation rejects empty/duplicate delivery modes and inverted heartbeat bounds.
+    let mut bad_empty = base_cfg();
+    bad_empty.events[0].delivery = Some(Vec::new());
+    assert!(Engine::new(bad_empty).is_err());
+
+    let mut bad_dup = base_cfg();
+    bad_dup.events[0].delivery = Some(vec![EventDeliveryMode::Poll, EventDeliveryMode::Poll]);
+    assert!(Engine::new(bad_dup).is_err());
+
+    let mut bad_hb = base_cfg();
+    bad_hb.default_stream_heartbeat_ms = 500;
+    assert!(Engine::new(bad_hb).is_err());
+
+    let mut bad_max_hb = base_cfg();
+    bad_max_hb.max_stream_heartbeat_ms = 86_400_001;
+    assert!(Engine::new(bad_max_hb).is_err());
+
+    let mut engine = Engine::new(base_cfg())?;
+    let store = InMemoryStore::new();
+    let t0 = 1_700_000_000_000u64;
+    let mut no_cap = |_: &str, _: &Caller, _: Value, _: &str| Err(CapabilityError::Internal);
+
+    // events/list returns title, required description string (empty if omitted), and delivery modes.
+    let step = engine.start_request(alice(), rpc(1, "events/list", json!({})), t0);
+    let list_res = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    let listed = list_res["result"]["events"]
+        .as_array()
+        .ok_or("missing events")?;
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0]["name"], "audit.stream");
+    assert_eq!(listed[0]["title"], "Audit Stream");
+    assert_eq!(listed[0]["description"], "Poll and push audit stream");
+    assert_eq!(listed[0]["delivery"], json!(["poll", "push"]));
+    assert_eq!(listed[1]["name"], "poll.only");
+    assert_eq!(listed[1]["description"], "");
+    assert_eq!(listed[1]["delivery"], json!(["poll"]));
+    assert_eq!(listed[2]["name"], "push.only");
+    assert_eq!(listed[2]["delivery"], json!(["push"]));
+
+    // SEP-3415 error codes on events/poll: NotFound (-32023), Unsupported (-32026), and non-null params.
+    let step = engine.start_request(
+        alice(),
+        rpc(2, "events/poll", json!({ "name": "missing" })),
+        t0,
+    );
+    let unknown_poll = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(unknown_poll["error"]["code"], -32023);
+    assert_eq!(unknown_poll["error"]["data"], json!({ "kind": "event" }));
+
+    let step = engine.start_request(
+        alice(),
+        rpc(3, "events/poll", json!({ "name": "push.only" })),
+        t0,
+    );
+    let unsupported_poll = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(unsupported_poll["error"]["code"], -32026);
+    assert_eq!(
+        unsupported_poll["error"]["data"],
+        json!({ "feature": "deliveryMode", "value": "poll" })
+    );
+
+    let step = engine.start_request(
+        alice(),
+        rpc(
+            4,
+            "events/poll",
+            json!({ "name": "poll.only", "arguments": null }),
+        ),
+        t0,
+    );
+    let null_args_poll = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(null_args_poll["error"]["code"], -32602);
+
+    let step = engine.start_request(
+        alice(),
+        rpc(
+            5,
+            "events/poll",
+            json!({ "name": "poll.only", "cursor": null }),
+        ),
+        t0,
+    );
+    let null_cursor_poll = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(null_cursor_poll["result"]["cursor"], "0");
+
+    // Non-streaming start_request rejects events/stream with Unsupported (-32026).
+    let step = engine.start_request(
+        alice(),
+        rpc(6, "events/stream", json!({ "name": "audit.stream" })),
+        t0,
+    );
+    let non_stream_req = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(non_stream_req["error"]["code"], -32026);
+
+    // start_event_stream validates unknown event, unsupported mode, notification without id,
+    // heartbeatMs: 0, and label-restricted filter fields.
+    let step = engine.start_event_stream(
+        alice(),
+        rpc(10, "events/stream", json!({ "name": "missing" })),
+        t0,
+    );
+    let s_unknown = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(s_unknown["ok"], false);
+    assert_eq!(s_unknown["error"]["error"]["code"], -32023);
+    assert_eq!(
+        s_unknown["error"]["error"]["data"],
+        json!({ "kind": "event" })
+    );
+
+    let step = engine.start_event_stream(
+        alice(),
+        rpc(11, "events/stream", json!({ "name": "poll.only" })),
+        t0,
+    );
+    let s_poll_only = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(s_poll_only["ok"], false);
+    assert_eq!(s_poll_only["error"]["error"]["code"], -32026);
+    assert_eq!(
+        s_poll_only["error"]["error"]["data"],
+        json!({ "feature": "deliveryMode", "value": "push" })
+    );
+
+    let step = engine.start_event_stream(
+        alice(),
+        json!({ "jsonrpc": "2.0", "method": "events/stream", "params": { "name": "audit.stream" } }),
+        t0,
+    );
+    let s_notif = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(s_notif["ok"], false);
+    assert_eq!(s_notif["error"]["error"]["code"], -32600);
+
+    let step = engine.start_event_stream(
+        alice(),
+        rpc(
+            12,
+            "events/stream",
+            json!({ "name": "audit.stream", "heartbeatMs": 0 }),
+        ),
+        t0,
+    );
+    let s_zero_hb = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(s_zero_hb["ok"], false);
+    assert_eq!(s_zero_hb["error"]["error"]["code"], -32602);
+
+    let step = engine.start_event_stream(
+        alice(),
+        rpc(
+            13,
+            "events/stream",
+            json!({ "name": "audit.stream", "arguments": { "email": "a@b.com" } }),
+        ),
+        t0,
+    );
+    let s_restricted_filter = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(s_restricted_filter["ok"], false);
+    assert_eq!(s_restricted_filter["error"]["error"]["code"], -32602);
+
+    // Seed events across scopes, labels, and timestamps.
+    for (i, (scope, data)) in [
+        (
+            acme(),
+            json!({ "id": "e1", "severity": "P1", "email": "a@acme.test" }),
+        ),
+        (
+            acme(),
+            json!({ "id": "e2", "severity": "P1", "secret": "top_secret" }),
+        ),
+        (
+            EventScope {
+                tenant: Some("other".to_owned()),
+                subject: None,
+            },
+            json!({ "id": "other1", "severity": "P1" }),
+        ),
+        (
+            acme(),
+            json!({ "id": "e3", "severity": "P1", "email": "b@acme.test" }),
+        ),
+        (
+            acme(),
+            json!({ "id": "e4", "severity": "P2", "email": "c@acme.test" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let step = engine.start_ingest_event(
+            scope,
+            "audit.stream".to_owned(),
+            data,
+            None,
+            None,
+            t0 + (i as u64) * 1_000,
+        );
+        let _ = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    }
+
+    // Bootstrap with cursor: null ignores maxAgeMs, starts from head ("5"), and clamps heartbeatMs.
+    let step = engine.start_event_stream(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-boot",
+            "method": "events/stream",
+            "params": { "name": "audit.stream", "cursor": null, "maxAgeMs": 500, "heartbeatMs": 50 },
+        }),
+        t0 + 5_000,
+    );
+    let boot = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(boot["ok"], true);
+    assert_eq!(boot["heartbeatMs"], 1_000);
+    assert_eq!(boot["cursor"], "5");
+    assert_eq!(boot["hasMore"], false);
+    let boot_frames = boot["frames"].as_array().ok_or("missing boot frames")?;
+    assert_eq!(boot_frames.len(), 1);
+    assert_eq!(boot_frames[0]["method"], "notifications/events/active");
+    assert_eq!(boot_frames[0]["params"]["cursor"], "5");
+    assert_eq!(boot_frames[0]["params"]["truncated"], false);
+    assert_eq!(boot_frames[0]["params"]["heartbeatMs"], 1_000);
+    assert_eq!(
+        boot_frames[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        "sub-boot"
+    );
+
+    // Replay from cursor "0" with severity filter P1: redacts email, omits denied e2 & other tenant,
+    // clamps large heartbeatMs to max (30_000), and emits exact per-event cursors.
+    let step = engine.start_event_stream(
+        alice(),
+        rpc(
+            20,
+            "events/stream",
+            json!({
+                "name": "audit.stream",
+                "arguments": { "severity": "P1" },
+                "cursor": "0",
+                "heartbeatMs": 999_999,
+            }),
+        ),
+        t0 + 5_000,
+    );
+    let replay = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(replay["ok"], true);
+    assert_eq!(replay["heartbeatMs"], 30_000);
+    assert_eq!(replay["hasMore"], true);
+    let r_frames = replay["frames"].as_array().ok_or("missing replay frames")?;
+    // max_event_poll_limit=2 fetches e1 (kept) and e2 (denied -> omitted), hasMore=true -> cursor "2".
+    assert_eq!(r_frames.len(), 2);
+    assert_eq!(r_frames[0]["method"], "notifications/events/active");
+    assert_eq!(r_frames[0]["params"]["cursor"], "0");
+    assert_eq!(r_frames[0]["params"]["truncated"], false);
+    assert_eq!(r_frames[1]["method"], "notifications/events/event");
+    assert_eq!(
+        r_frames[1]["params"]["data"],
+        json!({ "id": "e1", "severity": "P1", "email": "[REDACTED]" })
+    );
+    assert_eq!(r_frames[1]["params"]["cursor"], "1");
+    assert_eq!(
+        r_frames[1]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        20
+    );
+
+    // Follow-up poll drains e3 (cursor "4") and advances cursor to head "5".
+    let step = engine.start_event_stream_poll(
+        alice(),
+        json!(20),
+        "audit.stream".to_owned(),
+        Some(json!({ "severity": "P1" })),
+        replay["cursor"].as_str().ok_or("cursor")?.to_owned(),
+        None,
+        30_000,
+        false,
+        t0 + 5_100,
+    );
+    let poll_next = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(poll_next["ok"], true);
+    assert_eq!(poll_next["hasMore"], false);
+    assert_eq!(poll_next["cursor"], "5");
+    let p_frames = poll_next["frames"]
+        .as_array()
+        .ok_or("missing poll frames")?;
+    assert_eq!(p_frames.len(), 1);
+    assert_eq!(p_frames[0]["params"]["data"]["id"], "e3");
+    assert_eq!(p_frames[0]["params"]["data"]["email"], "[REDACTED]");
+    assert_eq!(p_frames[0]["params"]["cursor"], "4");
+
+    // Quiet heartbeat poll emits notifications/events/heartbeat with advanced cursor.
+    let step = engine.start_ingest_event(
+        acme(),
+        "poll.only".to_owned(),
+        json!({ "id": "unrelated" }),
+        None,
+        None,
+        t0 + 5_200,
+    );
+    let _ = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    let step = engine.start_event_stream_poll(
+        alice(),
+        json!(20),
+        "audit.stream".to_owned(),
+        Some(json!({ "severity": "P1" })),
+        "5".to_owned(),
+        None,
+        30_000,
+        true,
+        t0 + 5_300,
+    );
+    let hb = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    assert_eq!(hb["cursor"], "6");
+    let hb_frames = hb["frames"].as_array().ok_or("missing hb frames")?;
+    assert_eq!(hb_frames.len(), 1);
+    assert_eq!(hb_frames[0]["method"], "notifications/events/heartbeat");
+    assert_eq!(hb_frames[0]["params"]["cursor"], "6");
+    assert_eq!(
+        hb_frames[0]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        20
+    );
+
+    // Replay with maxAgeMs sets active.truncated = true and advances active.cursor before first kept event.
+    let step = engine.start_event_stream(
+        alice(),
+        rpc(
+            21,
+            "events/stream",
+            json!({
+                "name": "audit.stream",
+                "arguments": { "severity": "P1" },
+                "cursor": "0",
+                "maxAgeMs": 2_500,
+            }),
+        ),
+        t0 + 5_000,
+    );
+    let aged = run_in_memory(&mut engine, step, &store, &mut no_cap);
+    let aged_frames = aged["frames"].as_array().ok_or("missing aged frames")?;
+    assert_eq!(aged_frames.len(), 2);
+    assert_eq!(aged_frames[0]["method"], "notifications/events/active");
+    assert_eq!(aged_frames[0]["params"]["truncated"], true);
+    assert_eq!(aged_frames[0]["params"]["cursor"], "3");
+    assert_eq!(aged_frames[1]["params"]["data"]["id"], "e3");
+    assert_eq!(aged_frames[1]["params"]["cursor"], "4");
+
+    // Mid-stream gap emits fresh notifications/events/active with truncated: true; invalid cursor terminates cleanly.
+    let StepOutput::NeedEffect { step_id, .. } = engine.start_event_stream_poll(
+        alice(),
+        json!(22),
+        "audit.stream".to_owned(),
+        None,
+        "1".to_owned(),
+        None,
+        15_000,
+        false,
+        t0 + 6_000,
+    ) else {
+        return Err("expected EventPoll".into());
+    };
+    let StepOutput::Done {
+        response: gap_res, ..
+    } = engine.resume_step(
+        step_id,
+        EffectResult::EventsPolled {
+            events: Vec::new(),
+            event_cursors: Vec::new(),
+            cursor: "99".to_owned(),
+            truncated: true,
+            has_more: false,
+            invalid_cursor: false,
+        },
+    )
+    else {
+        return Err("expected gap response".into());
+    };
+    assert_eq!(gap_res["closed"], false);
+    assert_eq!(
+        gap_res["frames"][0]["method"],
+        "notifications/events/active"
+    );
+    assert_eq!(gap_res["frames"][0]["params"]["truncated"], true);
+    assert_eq!(gap_res["frames"][0]["params"]["cursor"], "99");
+
+    let StepOutput::NeedEffect { step_id, .. } = engine.start_event_stream_poll(
+        alice(),
+        json!(23),
+        "audit.stream".to_owned(),
+        None,
+        "1".to_owned(),
+        None,
+        15_000,
+        false,
+        t0 + 6_000,
+    ) else {
+        return Err("expected EventPoll".into());
+    };
+    let StepOutput::Done {
+        response: term_res, ..
+    } = engine.resume_step(
+        step_id,
+        EffectResult::EventsPolled {
+            events: Vec::new(),
+            event_cursors: Vec::new(),
+            cursor: String::new(),
+            truncated: false,
+            has_more: false,
+            invalid_cursor: true,
+        },
+    )
+    else {
+        return Err("expected terminated response".into());
+    };
+    assert_eq!(term_res["closed"], true);
+    assert_eq!(
+        term_res["frames"][0]["method"],
+        "notifications/events/terminated"
+    );
+    assert_eq!(term_res["frames"][0]["params"]["error"]["code"], -32602);
+    assert_eq!(term_res["frames"][1]["id"], 23);
+    assert_eq!(term_res["frames"][1]["result"]["resultType"], "complete");
+
+    // Custom store omitting eventCursors keeps safe watermark on earlier items and page cursor on last.
+    let StepOutput::NeedEffect { step_id, .. } = engine.start_event_stream_poll(
+        alice(),
+        json!(24),
+        "push.only".to_owned(),
+        None,
+        "cur_start".to_owned(),
+        None,
+        15_000,
+        false,
+        t0 + 6_000,
+    ) else {
+        return Err("expected EventPoll".into());
+    };
+    let StepOutput::Done {
+        response: custom_res,
+        ..
+    } = engine.resume_step(
+        step_id,
+        EffectResult::EventsPolled {
+            events: vec![
+                EventRecord {
+                    event_id: "evt_a".to_owned(),
+                    name: "push.only".to_owned(),
+                    timestamp: "2023-11-14T22:13:20Z".to_owned(),
+                    data: json!({ "id": "a" }),
+                },
+                EventRecord {
+                    event_id: "evt_b".to_owned(),
+                    name: "push.only".to_owned(),
+                    timestamp: "2023-11-14T22:13:21Z".to_owned(),
+                    data: json!({ "id": "b" }),
+                },
+            ],
+            event_cursors: Vec::new(),
+            cursor: "cur_end".to_owned(),
+            truncated: false,
+            has_more: false,
+            invalid_cursor: false,
+        },
+    )
+    else {
+        return Err("expected custom store response".into());
+    };
+    assert_eq!(custom_res["frames"][0]["params"]["cursor"], "cur_start");
+    assert_eq!(custom_res["frames"][1]["params"]["cursor"], "cur_end");
+    assert_eq!(engine.active_steps(), 0);
+
+    // Opaque non-numeric cursor + truncated: true with non-empty events returns a fresh cursor in active.
+    let StepOutput::NeedEffect { step_id, .. } = engine.start_event_stream(
+        alice(),
+        rpc(
+            25,
+            "events/stream",
+            json!({ "name": "push.only", "cursor": "expired-opaque" }),
+        ),
+        t0 + 6_000,
+    ) else {
+        return Err("expected EventPoll".into());
+    };
+    let StepOutput::Done {
+        response: opaque_trunc,
+        ..
+    } = engine.resume_step(
+        step_id,
+        EffectResult::EventsPolled {
+            events: vec![EventRecord {
+                event_id: "evt_fresh".to_owned(),
+                name: "push.only".to_owned(),
+                timestamp: "2023-11-14T22:13:22Z".to_owned(),
+                data: json!({ "id": "fresh" }),
+            }],
+            event_cursors: vec!["fresh-opaque-1".to_owned()],
+            cursor: "fresh-opaque-1".to_owned(),
+            truncated: true,
+            has_more: false,
+            invalid_cursor: false,
+        },
+    )
+    else {
+        return Err("expected opaque truncated response".into());
+    };
+    assert_eq!(opaque_trunc["frames"][0]["params"]["truncated"], true);
+    assert_eq!(
+        opaque_trunc["frames"][0]["params"]["cursor"],
+        "fresh-opaque-1"
+    );
+
+    // Stream steps do not consume max_active_steps budget for general requests.
+    let mut small_cap_cfg = base_cfg();
+    small_cap_cfg.max_active_steps = 1;
+    let mut cap_engine = Engine::new(small_cap_cfg)?;
+    let StepOutput::NeedEffect {
+        step_id: stream_s1, ..
+    } = cap_engine.start_event_stream(
+        alice(),
+        rpc(30, "events/stream", json!({ "name": "push.only" })),
+        t0 + 6_100,
+    )
+    else {
+        return Err("expected stream step 1".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: stream_s2, ..
+    } = cap_engine.start_event_stream(
+        alice(),
+        rpc(31, "events/stream", json!({ "name": "push.only" })),
+        t0 + 6_100,
+    )
+    else {
+        return Err("expected stream step 2".into());
+    };
+    let StepOutput::NeedEffect {
+        step_id: general_s, ..
+    } = cap_engine.start_request(
+        alice(),
+        rpc(32, "tasks/get", json!({ "taskId": "t1" })),
+        t0 + 6_100,
+    )
+    else {
+        return Err("expected general step despite active stream steps".into());
+    };
+    cap_engine.cancel_step(stream_s1);
+    cap_engine.cancel_step(stream_s2);
+    cap_engine.cancel_step(general_s);
+    assert_eq!(cap_engine.active_steps(), 0);
+
     Ok(())
 }

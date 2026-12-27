@@ -2024,6 +2024,8 @@ test("createHttpHandler enforces auth, CORS, routing headers, body caps, and abo
     }),
   );
   assert.equal(mismatchMethod.status, 400);
+  const mismatchMethodBody = (await mismatchMethod.json()) as Record<string, unknown>;
+  assert.equal((mismatchMethodBody["error"] as Record<string, unknown>)["code"], -32020);
 
   const mismatchName = await strictHandle(
     new Request("https://api.example.com/mcp", {
@@ -2043,6 +2045,8 @@ test("createHttpHandler enforces auth, CORS, routing headers, body caps, and abo
     }),
   );
   assert.equal(mismatchName.status, 400);
+  const mismatchNameBody = (await mismatchName.json()) as Record<string, unknown>;
+  assert.equal((mismatchNameBody["error"] as Record<string, unknown>)["code"], -32020);
 
   const preAborted = new AbortController();
   preAborted.abort(new Error("already gone"));
@@ -2963,4 +2967,917 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
   assert.equal(seenIdx.length, 200);
   assert.equal(seenIdx[0], 0);
   assert.equal(seenIdx[199], 199);
+});
+
+test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE over HTTP", async () => {
+  const wasm = await loadTestWasm();
+  const store = new InMemoryStore();
+  let failNextPoll = false;
+  const wrappedStore = {
+    taskGet: (id: string) => store.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      store.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => store.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => store.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => store.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => {
+      if (failNextPoll) {
+        failNextPoll = false;
+        throw new Error("internal database password leaked");
+      }
+      return store.eventPoll(q);
+    },
+  };
+
+  const clock = { now: 1_700_000_000_000 };
+  const events = defineEvents({
+    "alerts.live": {
+      title: "Live Alerts",
+      description: "Push and poll alerts",
+      delivery: ["poll", "push"],
+      payload: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          severity: { type: "string" },
+          email: { type: "string" },
+          secret: { type: "string" },
+        },
+        required: ["id"],
+      },
+      payloadFieldLabels: {
+        email: ["pii"],
+        secret: ["secret"],
+      },
+    },
+    "alerts.pollOnly": {
+      description: "Poll-only alerts",
+      delivery: ["poll"],
+      payload: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    },
+    "alerts.pushOnly": {
+      description: "Push-only alerts",
+      delivery: ["push"],
+      payload: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    },
+  });
+
+  const makeStreamLeary = (streamPollIntervalMs?: number) =>
+    createLeary({
+      name: "stream-test",
+      version: "0.1.0",
+      wasm,
+      store: wrappedStore,
+      now: () => clock.now,
+      minStreamHeartbeatMs: 30,
+      defaultStreamHeartbeatMs: 60,
+      maxStreamHeartbeatMs: 500,
+      ...(streamPollIntervalMs !== undefined ? { streamPollIntervalMs } : {}),
+      labels: {
+        pii: {
+          controlFlow: "allow",
+          onToolReturn: "redact",
+          onElicit: "redact",
+          onEmitEvent: "deny",
+          onCapabilityCall: "deny",
+        },
+        secret: {},
+      },
+      events,
+      tools: {
+        emit_alert: workflow({
+          input: {
+            type: "object",
+            properties: { id: { type: "string" }, severity: { type: "string" } },
+            required: ["id", "severity"],
+          },
+          run: async (input, leary: Guest<Record<string, never>, typeof events>) => {
+            return await leary.emitEvent("alerts.live", {
+              id: input.id,
+              severity: input.severity,
+            });
+          },
+        }),
+      },
+    });
+
+  const leary = await makeStreamLeary();
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+  const bob: Caller = { subject: "bob", tenant: "other" };
+
+  // events/list advertises titles and delivery modes; error codes match SEP-3415.
+  const listed = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "events/list",
+  });
+  assert.ok(listed);
+  const evList = (
+    listed["result"] as { events: Array<{ name: string; title?: string; delivery: string[] }> }
+  ).events;
+  assert.deepEqual(
+    evList.map((e) => ({ name: e.name, title: e.title, delivery: e.delivery })),
+    [
+      { name: "alerts.live", title: "Live Alerts", delivery: ["poll", "push"] },
+      { name: "alerts.pollOnly", title: undefined, delivery: ["poll"] },
+      { name: "alerts.pushOnly", title: undefined, delivery: ["push"] },
+    ],
+  );
+
+  const pollUnknown = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "events/poll",
+    params: { name: "does.not.exist" },
+  });
+  assert.ok(pollUnknown);
+  assert.equal((pollUnknown["error"] as Record<string, unknown>)["code"], -32023);
+
+  const pollPushOnly = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 3,
+    method: "events/poll",
+    params: { name: "alerts.pushOnly" },
+  });
+  assert.ok(pollPushOnly);
+  assert.equal((pollPushOnly["error"] as Record<string, unknown>)["code"], -32026);
+
+  // openEventStream rejects poll-only events, unknown events, and restricted filter fields immediately.
+  const badPollOnly = await leary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: 4,
+    method: "events/stream",
+    params: { name: "alerts.pollOnly" },
+  });
+  assert.equal(badPollOnly.ok, false);
+  assert.equal((badPollOnly.response["error"] as Record<string, unknown>)["code"], -32026);
+
+  const badFilter = await leary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: 5,
+    method: "events/stream",
+    params: { name: "alerts.live", arguments: { email: "leak@example.com" } },
+  });
+  assert.equal(badFilter.ok, false);
+  assert.equal((badFilter.response["error"] as Record<string, unknown>)["code"], -32602);
+
+  // Open live push stream: zero active Wasm steps while idle, receives live ingest + workflow emit,
+  // enforces redaction/denial/isolation, survives transient store error, emits heartbeat, closes cleanly.
+  const handle = await leary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "stream-1",
+    method: "events/stream",
+    params: { name: "alerts.live", arguments: { severity: "P1" }, cursor: null, heartbeatMs: 45 },
+  });
+  assert.equal(handle.ok, true);
+  assert.equal(handle.heartbeatMs, 45);
+  assert.equal(leary.activeSteps(), 0);
+
+  const iter = handle.events[Symbol.asyncIterator]();
+  const activeFrame = await iter.next();
+  assert.equal(activeFrame.done, false);
+  assert.equal(activeFrame.value["method"], "notifications/events/active");
+  assert.equal(
+    ((activeFrame.value["params"] as Record<string, unknown>)["_meta"] as Record<string, unknown>)[
+      "io.modelcontextprotocol/subscriptionId"
+    ],
+    "stream-1",
+  );
+  assert.equal(leary.activeSteps(), 0);
+
+  // Other tenant, non-matching filter, and deny-labeled events must never reach Alice's stream.
+  await leary.ingestEvent({ tenant: "other" }, "alerts.live", { id: "bob-1", severity: "P1" });
+  await leary.ingestEvent({ tenant: "acme" }, "alerts.live", { id: "p2-1", severity: "P2" });
+  await leary.ingestEvent({ tenant: "acme" }, "alerts.live", {
+    id: "secret-1",
+    severity: "P1",
+    secret: "sk_live_hidden",
+  });
+  await leary.ingestEvent({ tenant: "acme" }, "alerts.live", {
+    id: "live-1",
+    severity: "P1",
+    email: "ops@acme.test",
+  });
+
+  const ev1 = await iter.next();
+  assert.equal(ev1.done, false);
+  assert.equal(ev1.value["method"], "notifications/events/event");
+  const ev1Params = ev1.value["params"] as Record<string, unknown>;
+  assert.deepEqual(ev1Params["data"], {
+    id: "live-1",
+    severity: "P1",
+    email: "[REDACTED]",
+  });
+  const savedCursor = ev1Params["cursor"] as string;
+  assert.ok(savedCursor);
+
+  // Workflow emitEvent also wakes open streams immediately.
+  const emitRes = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "emit_alert", arguments: { id: "wf-1", severity: "P1" } },
+  });
+  assert.ok(emitRes);
+  assert.equal((emitRes["result"] as Record<string, unknown>)["isError"], false);
+
+  const ev2 = await iter.next();
+  assert.equal(ev2.done, false);
+  assert.equal(ev2.value["method"], "notifications/events/event");
+  assert.deepEqual((ev2.value["params"] as Record<string, unknown>)["data"], {
+    id: "wf-1",
+    severity: "P1",
+  });
+
+  // Quiet period produces a heartbeat notification with advanced cursor.
+  const hbFrame = await iter.next();
+  assert.equal(hbFrame.done, false);
+  assert.equal(hbFrame.value["method"], "notifications/events/heartbeat");
+  assert.ok(typeof (hbFrame.value["params"] as Record<string, unknown>)["cursor"] === "string");
+
+  // Transient store error emits sanitized notifications/events/error and keeps stream alive.
+  failNextPoll = true;
+  await leary.ingestEvent({ tenant: "acme" }, "alerts.live", { id: "after-err", severity: "P1" });
+  const errFrame = await iter.next();
+  assert.equal(errFrame.done, false);
+  assert.equal(errFrame.value["method"], "notifications/events/error");
+  assert.deepEqual((errFrame.value["params"] as Record<string, unknown>)["error"], {
+    code: -32603,
+    message: "InternalError",
+  });
+  // Next heartbeat / poll recovers and delivers "after-err".
+  const recovered = await iter.next();
+  assert.equal(recovered.done, false);
+  assert.equal(recovered.value["method"], "notifications/events/event");
+  assert.deepEqual((recovered.value["params"] as Record<string, unknown>)["data"], {
+    id: "after-err",
+    severity: "P1",
+  });
+
+  // Graceful server close emits final StreamEventsResult and ends iterator.
+  handle.close();
+  const finalFrame = await iter.next();
+  assert.equal(finalFrame.done, false);
+  assert.deepEqual(finalFrame.value, {
+    jsonrpc: "2.0",
+    id: "stream-1",
+    result: {
+      resultType: "complete",
+      _meta: { "io.modelcontextprotocol/subscriptionId": "stream-1" },
+    },
+  });
+  const doneFrame = await iter.next();
+  assert.equal(doneFrame.done, true);
+
+  // Reconnect from savedCursor replays wf-1 and after-err.
+  const ac = new AbortController();
+  const replayHandle = await leary.openEventStream(
+    alice,
+    {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "events/stream",
+      params: { name: "alerts.live", arguments: { severity: "P1" }, cursor: savedCursor },
+    },
+    { signal: ac.signal },
+  );
+  assert.equal(replayHandle.ok, true);
+  const replayed: Array<Record<string, unknown>> = [];
+  for await (const frame of replayHandle.events) {
+    replayed.push(frame);
+    if (replayed.length === 3) {
+      ac.abort();
+    }
+  }
+  assert.equal(replayed.length, 3);
+  const [rep0, rep1, rep2] = replayed;
+  assert.ok(rep0 && rep1 && rep2);
+  assert.equal(rep0["method"], "notifications/events/active");
+  assert.deepEqual((rep1["params"] as Record<string, unknown>)["data"], {
+    id: "wf-1",
+    severity: "P1",
+  });
+  assert.deepEqual((rep2["params"] as Record<string, unknown>)["data"], {
+    id: "after-err",
+    severity: "P1",
+  });
+
+  // Multi-instance catch-up via streamPollIntervalMs when a sibling instance appends to the shared store.
+  const leary2 = await makeStreamLeary(25);
+  const siblingAbort = new AbortController();
+  const siblingHandle = await leary2.openEventStream(
+    bob,
+    {
+      jsonrpc: "2.0",
+      id: 77,
+      method: "events/stream",
+      params: { name: "alerts.pushOnly", cursor: null, heartbeatMs: 400 },
+    },
+    { signal: siblingAbort.signal },
+  );
+  assert.equal(siblingHandle.ok, true);
+  const siblingIter = siblingHandle.events[Symbol.asyncIterator]();
+  const siblingActive = await siblingIter.next();
+  assert.equal(siblingActive.done, false);
+  assert.equal(siblingActive.value["method"], "notifications/events/active");
+  await leary.ingestEvent({ tenant: "other" }, "alerts.pushOnly", { id: "cross-instance-1" });
+  const siblingEv = await siblingIter.next();
+  assert.equal(siblingEv.done, false);
+  assert.equal(siblingEv.value["method"], "notifications/events/event");
+  assert.deepEqual((siblingEv.value["params"] as Record<string, unknown>)["data"], {
+    id: "cross-instance-1",
+  });
+  siblingAbort.abort();
+  const siblingDone = await siblingIter.next();
+  assert.equal(siblingDone.done, true);
+
+  // Streamable HTTP SSE end-to-end over real loopback server.
+  let activeHttpStream: {
+    close?: () => void;
+    terminate?: (error: { code: number; message: string; data?: Record<string, unknown> }) => void;
+  } = {};
+  const fetchHandler = createHttpHandler(leary, {
+    authenticate: (req) => (req.headers.get("authorization") === "Bearer alice" ? alice : null),
+    onStreamOpen: (stream) => {
+      activeHttpStream.close = () => stream.close();
+      activeHttpStream.terminate = (err) => stream.terminate(err);
+    },
+  });
+  const server = createServer((req, res) => {
+    void (async () => {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}${req.url ?? "/"}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === "string") headers.set(k, v);
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.from(chunk as Uint8Array));
+      }
+      const reqAbort = new AbortController();
+      res.on("close", () => reqAbort.abort());
+      const webReq = new Request(url, {
+        method: req.method ?? "POST",
+        headers,
+        body: chunks.length > 0 ? Buffer.concat(chunks) : null,
+        signal: reqAbort.signal,
+      });
+      const webRes = await fetchHandler(webReq);
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((v, k) => res.setHeader(k, v));
+      if (!webRes.body) {
+        res.end();
+        return;
+      }
+      const reader = webRes.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(value);
+        }
+      } catch {
+        // Client disconnected.
+      } finally {
+        reader.releaseLock();
+        res.end();
+      }
+    })();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+  try {
+    // Accept: application/json without text/event-stream rejects events/stream with 406.
+    const badAccept = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer alice",
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "alerts.live",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 200,
+        method: "events/stream",
+        params: { name: "alerts.live" },
+      }),
+    });
+    assert.equal(badAccept.status, 406);
+
+    // Missing Mcp-Name on events/poll and events/stream returns HTTP 400 with HeaderMismatch (-32020).
+    for (const [id, method, accept] of [
+      [2001, "events/poll", "application/json"],
+      [2002, "events/stream", "text/event-stream"],
+    ] as const) {
+      const missingName = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer alice",
+          "Content-Type": "application/json",
+          Accept: accept,
+          "Mcp-Method": method,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method,
+          params: { name: "alerts.live" },
+        }),
+      });
+      assert.equal(missingName.status, 400);
+      const missingBody = (await missingName.json()) as Record<string, unknown>;
+      assert.equal((missingBody["error"] as Record<string, unknown>)["code"], -32020);
+    }
+
+    // Mcp-Name mismatch on events/stream returns HTTP 400 with HeaderMismatch (-32020).
+    const badHeader = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer alice",
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "wrong.event",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 201,
+        method: "events/stream",
+        params: { name: "alerts.live" },
+      }),
+    });
+    assert.equal(badHeader.status, 400);
+    const badHeaderBody = (await badHeader.json()) as Record<string, unknown>;
+    assert.equal((badHeaderBody["error"] as Record<string, unknown>)["code"], -32020);
+
+    // Invalid events/stream (poll-only) returns immediate JSON-RPC error without opening SSE.
+    const errStream = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer alice",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "alerts.pollOnly",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 202,
+        method: "events/stream",
+        params: { name: "alerts.pollOnly" },
+      }),
+    });
+    assert.equal(errStream.status, 200);
+    assert.match(errStream.headers.get("content-type") ?? "", /^application\/json/);
+    const errStreamBody = (await errStream.json()) as Record<string, unknown>;
+    assert.equal((errStreamBody["error"] as Record<string, unknown>)["code"], -32026);
+
+    // Valid events/stream opens text/event-stream SSE, streams active + live event, and aborts cleanly.
+    const httpAbort = new AbortController();
+    const sseRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer alice",
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "alerts.live",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 203,
+        method: "events/stream",
+        params: { name: "alerts.live", arguments: { severity: "P1" }, heartbeatMs: 60 },
+      }),
+      signal: httpAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get("content-type") ?? "", /^text\/event-stream/);
+    assert.ok(sseRes.body);
+
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const readSseFrame = async (): Promise<Record<string, unknown>> => {
+      while (true) {
+        const sep = buf.indexOf("\n\n");
+        if (sep !== -1) {
+          const chunk = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          assert.ok(chunk.startsWith("data: "));
+          return JSON.parse(chunk.slice(6)) as Record<string, unknown>;
+        }
+        const { done, value } = await reader.read();
+        if (done) throw new Error("unexpected EOF on SSE stream");
+        buf += decoder.decode(value, { stream: true });
+      }
+    };
+
+    const sseActive = await readSseFrame();
+    assert.equal(sseActive["method"], "notifications/events/active");
+
+    await leary.ingestEvent({ tenant: "acme" }, "alerts.live", {
+      id: "http-sse-1",
+      severity: "P1",
+      email: "sse@acme.test",
+    });
+
+    const sseEvent = await readSseFrame();
+    assert.equal(sseEvent["method"], "notifications/events/event");
+    assert.deepEqual((sseEvent["params"] as Record<string, unknown>)["data"], {
+      id: "http-sse-1",
+      severity: "P1",
+      email: "[REDACTED]",
+    });
+
+    httpAbort.abort();
+    await reader.cancel().catch(() => {});
+
+    // Access revocation via onStreamOpen.terminate emits terminated + StreamEventsResult and closes SSE.
+    const revokeRes = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer alice",
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "alerts.live",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 204,
+        method: "events/stream",
+        params: { name: "alerts.live", heartbeatMs: 500 },
+      }),
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.ok(revokeRes.body);
+    const revokeReader = revokeRes.body.getReader();
+    let revokeBuf = "";
+    const readRevokeFrame = async (): Promise<Record<string, unknown> | null> => {
+      while (true) {
+        const sep = revokeBuf.indexOf("\n\n");
+        if (sep !== -1) {
+          const chunk = revokeBuf.slice(0, sep);
+          revokeBuf = revokeBuf.slice(sep + 2);
+          return JSON.parse(chunk.slice(6)) as Record<string, unknown>;
+        }
+        const { done, value } = await revokeReader.read();
+        if (done) return null;
+        revokeBuf += decoder.decode(value, { stream: true });
+      }
+    };
+    const revActive = await readRevokeFrame();
+    assert.equal(revActive?.["method"], "notifications/events/active");
+    activeHttpStream.terminate?.({
+      code: -32024,
+      message: "Forbidden",
+      data: { reason: "Access revoked" },
+    });
+    const revTerm = await readRevokeFrame();
+    assert.ok(revTerm);
+    assert.equal(revTerm["method"], "notifications/events/terminated");
+    assert.equal(
+      ((revTerm["params"] as Record<string, unknown>)["error"] as Record<string, unknown>)["code"],
+      -32024,
+    );
+    const revResult = await readRevokeFrame();
+    assert.equal(revResult?.["id"], 204);
+    assert.equal(await readRevokeFrame(), null);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // Regression tests for fan-out concurrency, mid-open wakeups, prompt error retry, stalled store,
+  // and pre-first-next iterator.return() listener cleanup.
+  const fanStore = new InMemoryStore();
+  let gateOpenPoll: (() => void) | null = null;
+  let openPollStarted: (() => void) | null = null;
+  let delayPollMs = 0;
+  let failFanOnce = false;
+  let stallHasMore = false;
+  let pollCalls = 0;
+
+  const fanWrapped = {
+    taskGet: (id: string) => fanStore.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      fanStore.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => fanStore.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => fanStore.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) => fanStore.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => {
+      pollCalls += 1;
+      const res = fanStore.eventPoll(q);
+      if (stallHasMore && q.afterCursor !== null && q.afterCursor !== undefined) {
+        return { ...res, events: [], cursor: q.afterCursor, hasMore: true };
+      }
+      if (gateOpenPoll !== null) {
+        openPollStarted?.();
+        return new Promise<typeof res>((resolve) => {
+          gateOpenPoll = () => resolve(res);
+        }).finally(() => {
+          gateOpenPoll = null;
+        });
+      }
+      if (delayPollMs > 0) {
+        return new Promise<typeof res>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (failFanOnce) {
+              failFanOnce = false;
+              reject(new Error("transient store outage"));
+              return;
+            }
+            resolve(fanStore.eventPoll(q));
+          }, delayPollMs);
+          if (typeof timer === "object" && "unref" in timer) {
+            timer.unref();
+          }
+        });
+      }
+      if (failFanOnce) {
+        failFanOnce = false;
+        throw new Error("transient store outage");
+      }
+      return res;
+    },
+  };
+
+  const fanLeary = await createLeary({
+    name: "fanout-test",
+    version: "0.1.0",
+    wasm,
+    store: fanWrapped,
+    now: () => clock.now,
+    maxActiveSteps: 16,
+    minStreamHeartbeatMs: 30,
+    defaultStreamHeartbeatMs: 10_000,
+    maxStreamHeartbeatMs: 10_000,
+    events: defineEvents({
+      "fan.ev": {
+        delivery: ["push"],
+        payload: {
+          type: "object",
+          properties: { n: { type: "number" } },
+          required: ["n"],
+        },
+      },
+    }),
+    capabilities: {
+      ping_cap: capability({
+        input: { type: "object", properties: {} },
+        handler: () => ({ ok: true }),
+      }),
+    },
+    tools: {
+      ping_tool: { capability: "ping_cap" },
+    },
+  });
+
+  // 1) 80 concurrent streams (> maxActiveSteps=16) wake on 1 event with zero errors and zero tool starvation.
+  delayPollMs = 5;
+  const fanControllers: AbortController[] = [];
+  const fanIters: Array<AsyncIterator<Record<string, unknown>>> = [];
+  for (let i = 0; i < 80; i++) {
+    const c = new AbortController();
+    fanControllers.push(c);
+    const h = await fanLeary.openEventStream(
+      alice,
+      {
+        jsonrpc: "2.0",
+        id: `fan-${i}`,
+        method: "events/stream",
+        params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+      },
+      { signal: c.signal },
+    );
+    assert.equal(h.ok, true);
+    const it = h.events[Symbol.asyncIterator]();
+    const first = await it.next();
+    assert.equal(first.value?.["method"], "notifications/events/active");
+    fanIters.push(it);
+  }
+  const eventPromises = fanIters.map((it) => it.next());
+  const ingestPromise = fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 1 });
+  const toolPromise = fanLeary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 500,
+    method: "tools/call",
+    params: { name: "ping_tool", arguments: {} },
+  });
+  const [, toolRes, delivered] = await Promise.all([
+    ingestPromise,
+    toolPromise,
+    Promise.all(eventPromises),
+  ]);
+  assert.ok(toolRes);
+  assert.equal((toolRes["result"] as Record<string, unknown>)["isError"], false);
+  for (const res of delivered) {
+    assert.equal(res.done, false);
+    assert.equal(res.value["method"], "notifications/events/event");
+    assert.deepEqual((res.value["params"] as Record<string, unknown>)["data"], { n: 1 });
+  }
+  for (const c of fanControllers) c.abort();
+  await Promise.all(fanIters.map((it) => it.next()));
+  delayPollMs = 0;
+  assert.equal(fanLeary.activeSteps(), 0);
+
+  // 2) Event ingested during open is delivered promptly (not delayed to 10s heartbeat).
+  let openGateReady!: () => void;
+  const openStartedPromise = new Promise<void>((resolve) => {
+    openPollStarted = resolve;
+  });
+  gateOpenPoll = () => {};
+  const midOpenAbort = new AbortController();
+  const midOpenPromise = fanLeary.openEventStream(
+    alice,
+    {
+      jsonrpc: "2.0",
+      id: "mid-open",
+      method: "events/stream",
+      params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+    },
+    { signal: midOpenAbort.signal },
+  );
+  await openStartedPromise;
+  openPollStarted = null;
+  // Release open poll right after ingesting an event while open was paused.
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 2 });
+  openGateReady = gateOpenPoll;
+  openGateReady();
+  const midHandle = await midOpenPromise;
+  assert.equal(midHandle.ok, true);
+  const midIter = midHandle.events[Symbol.asyncIterator]();
+  const midStart = Date.now();
+  const midActive = await midIter.next();
+  assert.equal(midActive.value?.["method"], "notifications/events/active");
+  const midEv = await midIter.next();
+  assert.equal(midEv.done, false);
+  assert.equal(midEv.value["method"], "notifications/events/event");
+  assert.deepEqual((midEv.value["params"] as Record<string, unknown>)["data"], { n: 2 });
+  assert.ok(Date.now() - midStart < 1_000, "mid-open event should not wait for 10s heartbeat");
+
+  // 3) Transient poll error retries promptly via bounded backoff (not 10s heartbeat).
+  const errStart = Date.now();
+  failFanOnce = true;
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 3 });
+  const fanErr = await midIter.next();
+  assert.equal(fanErr.done, false);
+  assert.equal(fanErr.value["method"], "notifications/events/error");
+  const fanRec = await midIter.next();
+  assert.equal(fanRec.done, false);
+  assert.equal(fanRec.value["method"], "notifications/events/event");
+  assert.deepEqual((fanRec.value["params"] as Record<string, unknown>)["data"], { n: 3 });
+  assert.ok(Date.now() - errStart < 1_000, "error retry should not wait for 10s heartbeat");
+  midOpenAbort.abort();
+  await midIter.next();
+
+  // 4) Synchronous stalled store returning hasMore: true with unchanged cursor does not hang event loop.
+  stallHasMore = true;
+  const stallAbort = new AbortController();
+  const stallHandle = await fanLeary.openEventStream(
+    alice,
+    {
+      jsonrpc: "2.0",
+      id: "stall",
+      method: "events/stream",
+      params: { name: "fan.ev", cursor: "0", heartbeatMs: 10_000 },
+    },
+    { signal: stallAbort.signal },
+  );
+  assert.equal(stallHandle.ok, true);
+  const stallIter = stallHandle.events[Symbol.asyncIterator]();
+  await stallIter.next(); // active
+  const stalledNext = stallIter.next();
+  let timerFired = false;
+  await new Promise<void>((resolve) =>
+    setTimeout(() => {
+      timerFired = true;
+      resolve();
+    }, 25),
+  );
+  assert.equal(timerFired, true);
+  stallAbort.abort();
+  await stalledNext;
+  stallHasMore = false;
+
+  // 5) Calling return() before first next() cleans up streamListeners with zero residual polls.
+  for (let i = 0; i < 5; i++) {
+    const h = await fanLeary.openEventStream(alice, {
+      jsonrpc: "2.0",
+      id: `early-ret-${i}`,
+      method: "events/stream",
+      params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+    });
+    assert.equal(h.ok, true);
+    const it = h.events[Symbol.asyncIterator]();
+    await it.return?.();
+  }
+  const callsBefore = pollCalls;
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pollCalls, callsBefore);
+
+  // 6) terminate() stops buffered replay frames immediately and aborts an in-flight slow poll.
+  const bufferedHandle = await fanLeary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "term-buffered",
+    method: "events/stream",
+    params: { name: "fan.ev", cursor: "0", heartbeatMs: 10_000 },
+  });
+  assert.equal(bufferedHandle.ok, true);
+  bufferedHandle.terminate({
+    code: -32024,
+    message: "Forbidden",
+    data: { reason: "Access revoked" },
+  });
+  const bufferedFrames: Array<Record<string, unknown>> = [];
+  for await (const frame of bufferedHandle.events) {
+    bufferedFrames.push(frame);
+  }
+  assert.equal(bufferedFrames.length, 2);
+  assert.equal(bufferedFrames[0]?.["method"], "notifications/events/terminated");
+  assert.equal(bufferedFrames[1]?.["id"], "term-buffered");
+
+  // Slow in-flight poll is aborted promptly by terminate() without delivering the new event.
+  const slowHandle = await fanLeary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "term-slow",
+    method: "events/stream",
+    params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+  });
+  assert.equal(slowHandle.ok, true);
+  const slowIter = slowHandle.events[Symbol.asyncIterator]();
+  const slowActive = await slowIter.next();
+  assert.equal(slowActive.value?.["method"], "notifications/events/active");
+
+  delayPollMs = 3_000;
+  const slowStart = Date.now();
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 5 });
+  const slowPending = slowIter.next();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  slowHandle.terminate({ code: -32024, message: "Forbidden" });
+  const slowFirst = await slowPending;
+  assert.equal(slowFirst.done, false);
+  assert.equal(slowFirst.value["method"], "notifications/events/terminated");
+  assert.ok(Date.now() - slowStart < 1_000, "terminate() should abort slow poll promptly");
+  const slowSecond = await slowIter.next();
+  assert.equal(slowSecond.done, false);
+  assert.equal(slowSecond.value["id"], "term-slow");
+  const slowEnd = await slowIter.next();
+  assert.equal(slowEnd.done, true);
+  delayPollMs = 0;
+
+  // 7) Throwing onStreamOpen cleans up the stream listener so later ingests trigger zero polls.
+  const throwingHttp = createHttpHandler(fanLeary, {
+    authenticate: () => alice,
+    onStreamOpen: () => {
+      throw new Error("boom in hook");
+    },
+  });
+  const throwRes = await throwingHttp(
+    new Request("https://api.example.com/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "fan.ev",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 601,
+        method: "events/stream",
+        params: { name: "fan.ev", cursor: null },
+      }),
+    }),
+  );
+  assert.equal(throwRes.status, 500);
+  const callsAfterThrow = pollCalls;
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 6 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pollCalls, callsAfterThrow);
 });

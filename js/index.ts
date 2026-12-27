@@ -220,8 +220,9 @@ export interface CapabilityCallContext {
 /**
  * A host capability; build one with `capability(...)` so handler args are inferred from `input`.
  *
- * Capabilities declaring `returnsLabels` or `returnFieldLabels` with any restricted sink redact
- * public `LearyError` messages to `"capability failed"` so error text cannot bypass field labels.
+ * Capabilities declaring `returnsLabels` or `returnFieldLabels` with `controlFlow: "deny"` or
+ * any restricted sink redact public `LearyError` messages to `"capability failed"` so error text
+ * cannot bypass field labels.
  */
 export interface CapabilityDefinition {
   readonly input?: Schema;

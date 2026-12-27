@@ -173,6 +173,7 @@ const $resolve = $Promise.resolve.bind($Promise); \
 const $reject = $Promise.reject.bind($Promise); \
 const $then = $Promise.prototype.then; \
 const $call = Function.prototype.call; \
+const $apply = Function.prototype.apply; \
 const $Error = Error; \
 const $String = String; \
 $freeze($Promise.prototype); \
@@ -246,6 +247,7 @@ const $resolve = $Promise.resolve.bind($Promise); \
 const $reject = $Promise.reject.bind($Promise); \
 const $then = $PromiseProto.then; \
 const $call = Function.prototype.call; \
+const $apply = Function.prototype.apply; \
 const $Error = Error; \
 const $ErrorProto = $Error.prototype; \
 const $SyntaxError = SyntaxError; \
@@ -261,6 +263,10 @@ const $ArrayProto = Array.prototype; \
 const $arrPop = $ArrayProto.pop; \
 const $arrShift = $ArrayProto.shift; \
 const $arrReverse = $ArrayProto.reverse; \
+const $arrUnshift = $ArrayProto.unshift; \
+const $arrSplice = $ArrayProto.splice; \
+const $arrFill = $ArrayProto.fill; \
+const $arrCopyWithin = $ArrayProto.copyWithin; \
 const $jsonParse = JSON.parse; \
 const $Map = Map; \
 const $MapGet = $Map.prototype.get; \
@@ -331,6 +337,23 @@ catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.reverse = function reverse() { \
 try { return $call.call($arrReverse, this); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
+}; \
+$ArrayProto.push = __leary_arr_push; \
+$ArrayProto.unshift = function unshift() { \
+try { return $apply.call($arrUnshift, this, arguments); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
+}; \
+$ArrayProto.splice = function splice() { \
+try { return $apply.call($arrSplice, this, arguments); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
+}; \
+$ArrayProto.fill = function fill() { \
+try { return $apply.call($arrFill, this, arguments); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
+}; \
+$ArrayProto.copyWithin = function copyWithin() { \
+try { return $apply.call($arrCopyWithin, this, arguments); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 function errVal(err) { try { return err !== null && (typeof err === \"object\" || typeof err === \"function\") && \"message\" in err ? err.message : err; } catch { return \"workflow error\"; } } \
@@ -1665,6 +1688,11 @@ fn make_labeled_runtime(
                     max_heap_bytes,
                 )
             });
+            let bridge_push = Arc::clone(&bridge);
+            let policy_push = Arc::clone(&policy);
+            let arr_push = HostFunction::direct(move |ctx, args| {
+                arr_push_direct(ctx, args, &policy_push, &bridge_push)
+            });
             let bridge_out = Arc::clone(&bridge);
             let policy_out = Arc::clone(&policy);
             let emit_turn = HostFunction::new(move |args, _call| -> HostResult {
@@ -1680,9 +1708,98 @@ fn make_labeled_runtime(
             [
                 ("__leary_take_in", HostValue::from(take_in)),
                 ("__leary_prepare_turn", HostValue::from(prepare_turn)),
+                ("__leary_arr_push", HostValue::from(arr_push)),
                 ("__leary_emit_turn", HostValue::from(emit_turn)),
             ]
         })
+}
+
+fn arr_push_direct<'a>(
+    ctx: &mut HostCtx<'a>,
+    args: Args<'a>,
+    policy: &LabelPolicy,
+    bridge: &Arc<Mutex<LabelBridge>>,
+) -> Result<Val<'a>, Val<'a>> {
+    let this = args.this();
+    let own_labels = ctx.labels(this);
+    if ctx.is_array(this) {
+        if args.is_empty() {
+            if ctx.is_frozen(this) {
+                return Err(ctx.type_error("cannot modify array"));
+            }
+            return match ctx.array_len(this) {
+                Some(n) => {
+                    let v = Val::num(n as f64);
+                    Ok(match own_labels {
+                        Some(lbls) => ctx.label(v, &lbls),
+                        None => v,
+                    })
+                }
+                None => ctx.get(this, "length"),
+            };
+        }
+        for i in 0..args.len() {
+            match ctx.array_push(this, args.get(i)) {
+                Ok(_) => {}
+                Err(_) if ctx.is_fatal() => return Err(Val::undefined()),
+                Err(_) => return Err(ctx.type_error("cannot modify array")),
+            }
+        }
+        return match ctx.array_len(this) {
+            Some(n) => {
+                let v = Val::num(n as f64);
+                Ok(match own_labels {
+                    Some(lbls) => ctx.label(v, &lbls),
+                    None => v,
+                })
+            }
+            None => ctx.get(this, "length"),
+        };
+    }
+
+    let len_val = match ctx.get(this, "length") {
+        Ok(v) => v,
+        Err(_) if ctx.is_fatal() => return Err(Val::undefined()),
+        Err(_) => return Err(ctx.type_error("cannot modify array")),
+    };
+    let mut combined = own_labels.unwrap_or_default();
+    if let Some(ll) = ctx.labels(len_val) {
+        combined = combined.union(&ll);
+    }
+    if !combined.is_empty() && !policy.allows_control_flow(&combined) {
+        if let Ok(mut guard) = bridge.lock()
+            && guard.preflight_err.is_none()
+        {
+            guard.preflight_err = Some(VmError::LabelPolicy(
+                "workflow blocked by label policy".to_owned(),
+            ));
+        }
+        return Err(ctx.error("workflow blocked by label policy"));
+    }
+    let mut len = len_val.as_f64().unwrap_or(0.0).max(0.0) as u64;
+    for i in 0..args.len() {
+        let key = len.to_string();
+        if ctx.set(this, &key, args.get(i)).is_err() {
+            if ctx.is_fatal() {
+                return Err(Val::undefined());
+            }
+            return Err(ctx.type_error("cannot modify array"));
+        }
+        len = len.saturating_add(1);
+    }
+    let out_len = Val::num(len as f64);
+    let out_len = if combined.is_empty() {
+        out_len
+    } else {
+        ctx.label(out_len, &combined)
+    };
+    if ctx.set(this, "length", out_len).is_err() {
+        if ctx.is_fatal() {
+            return Err(Val::undefined());
+        }
+        return Err(ctx.type_error("cannot modify array"));
+    }
+    Ok(out_len)
 }
 
 fn new_label_bridge() -> Arc<Mutex<LabelBridge>> {
@@ -4434,6 +4551,26 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             ),
             (
                 r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.reverse(); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0))); try { a.push(1); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0))); try { a.unshift(1); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.splice(0, 1); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.fill(1); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.copyWithin(0, 1); } catch (e) { return e.message; } }"#,
                 "cannot modify array",
             ),
         ] {

@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64URL};
@@ -8,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::labels::{EnforceError, LabelConfig, LabelPolicy};
 use crate::mcp::{
     CallToolParams, CancelTaskParams, ClientCapabilities, ERR_INTERNAL, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_MISSING_CLIENT_CAPABILITY, ElicitAction,
@@ -68,6 +70,12 @@ pub struct CapabilityConfig {
     pub input_schema: Option<Value>,
     #[serde(default = "default_true")]
     pub workflow_callable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub return_field_labels: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts_labels: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -85,6 +93,10 @@ pub struct EventConfig {
     /// Payload properties usable in `events/poll` arguments and `waitEvent` filters (default: all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filterable: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub payload_field_labels: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +106,8 @@ pub struct ServerConfig {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, LabelConfig>,
     #[serde(default)]
     pub tools: Vec<ToolConfig>,
     #[serde(default)]
@@ -256,6 +270,12 @@ pub enum EffectResult {
     },
     EventsPolled {
         events: Vec<EventRecord>,
+        #[serde(
+            rename = "eventCursors",
+            default,
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        event_cursors: Vec<String>,
         cursor: String,
         #[serde(default)]
         truncated: bool,
@@ -316,6 +336,7 @@ enum CompiledToolKind {
 struct CompiledEvent {
     wire: EventWire,
     filter_validator: Validator,
+    poll_filter_validator: Validator,
     payload_validator: Validator,
 }
 
@@ -331,6 +352,7 @@ pub struct Engine {
     version: String,
     instructions: Option<String>,
     limits: VmLimits,
+    label_policy: Arc<LabelPolicy>,
     task_ttl_ms: Option<u64>,
     poll_interval_ms: Option<u64>,
     claim_lease_ms: u64,
@@ -370,6 +392,11 @@ impl Engine {
         if config.max_active_steps == 0 {
             return Err(ConfigError("maxActiveSteps must be >= 1".to_owned()));
         }
+
+        let label_policy = Arc::new(
+            LabelPolicy::compile(&config.labels, &config.capabilities, &config.events)
+                .map_err(ConfigError)?,
+        );
 
         let mut capabilities = HashMap::new();
         for cap in config.capabilities {
@@ -419,8 +446,14 @@ impl Engine {
                 ToolKind::Workflow { source, typescript } => (
                     tool.input_schema.unwrap_or_else(default_object_schema),
                     CompiledToolKind::Workflow(
-                        prepare_workflow(&tool.name, &source, typescript, &config.limits)
-                            .map_err(ConfigError)?,
+                        prepare_workflow(
+                            &tool.name,
+                            &source,
+                            typescript,
+                            &config.limits,
+                            &label_policy,
+                        )
+                        .map_err(ConfigError)?,
                     ),
                 ),
             };
@@ -449,13 +482,44 @@ impl Engine {
                 compile_schema(&ev.payload_schema, &format!("event {} payload", ev.name))?;
             let filter_schema =
                 derive_filter_schema(&ev.name, &ev.payload_schema, ev.filterable.as_deref())?;
+            let restricted_poll = label_policy.restricted_poll_fields(&ev.name);
+            if let Some(explicit) = ev.filterable.as_deref() {
+                match &restricted_poll {
+                    None if !explicit.is_empty() => {
+                        return Err(ConfigError(format!(
+                            "event {} cannot expose filterable properties when labels restrict all payload fields",
+                            ev.name
+                        )));
+                    }
+                    Some(set) => {
+                        for prop in explicit {
+                            if set.contains(prop) {
+                                return Err(ConfigError(format!(
+                                    "event {} filterable property {prop} is restricted by payloadFieldLabels",
+                                    ev.name
+                                )));
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let poll_filter_schema =
+                strip_restricted_filter_properties(&filter_schema, restricted_poll.as_ref());
+            let restricted_wait = label_policy.restricted_wait_filter_fields(&ev.name);
+            let wait_filter_schema =
+                strip_restricted_filter_properties(&filter_schema, restricted_wait.as_ref());
             let filter_validator =
-                compile_schema(&filter_schema, &format!("event {} filter", ev.name))?;
+                compile_schema(&wait_filter_schema, &format!("event {} filter", ev.name))?;
+            let poll_filter_validator = compile_schema(
+                &poll_filter_schema,
+                &format!("event {} poll filter", ev.name),
+            )?;
             let wire = EventWire {
                 name: ev.name.clone(),
                 description: ev.description,
                 delivery: vec!["poll".to_owned()],
-                input_schema: filter_schema,
+                input_schema: poll_filter_schema,
                 payload_schema: ev.payload_schema,
             };
             events.insert(
@@ -463,6 +527,7 @@ impl Engine {
                 CompiledEvent {
                     wire,
                     filter_validator,
+                    poll_filter_validator,
                     payload_validator,
                 },
             );
@@ -473,6 +538,7 @@ impl Engine {
             version: config.version,
             instructions: config.instructions,
             limits: config.limits,
+            label_policy,
             task_ttl_ms: config.task_ttl_ms,
             poll_interval_ms: config.poll_interval_ms,
             claim_lease_ms: config.claim_lease_ms,
@@ -853,14 +919,49 @@ impl Engine {
                 now_ms,
             } => self.drive_abort_chain(remaining, wakes, now_ms),
 
-            PendingStep::DirectTool { rpc_id } => match result {
+            PendingStep::DirectTool { rpc_id, capability } => match result {
                 EffectResult::Capability { ok, value } => {
-                    let payload = if ok {
-                        value
+                    if !ok {
+                        let msg = if self
+                            .label_policy
+                            .capability_restricts_public_errors(&capability)
+                        {
+                            "capability failed".to_owned()
+                        } else {
+                            sanitize_error(&value_to_message(&value))
+                        };
+                        return StepOutput::done(json_rpc_result(
+                            rpc_id,
+                            call_tool_result(Value::String(msg), true),
+                        ));
+                    }
+                    let (payload, is_err) = if let Some(cap_labels) =
+                        self.label_policy.capability(&capability)
+                        && cap_labels.has_return_labels()
+                    {
+                        match self.label_policy.enforce_json_tool_return(
+                            &value,
+                            &cap_labels.returns,
+                            &cap_labels.return_fields,
+                        ) {
+                            Ok(sanitized) => (sanitized, false),
+                            Err(EnforceError::Denied) => (
+                                Value::String("tool output blocked by label policy".to_owned()),
+                                true,
+                            ),
+                            Err(
+                                EnforceError::SizeLimit
+                                | EnforceError::DepthLimit
+                                | EnforceError::InvalidValue,
+                            ) => (
+                                Value::String("tool output exceeded limits".to_owned()),
+                                true,
+                            ),
+                        }
                     } else {
-                        Value::String(sanitize_error(&value_to_message(&value)))
+                        (value, false)
                     };
-                    StepOutput::done(json_rpc_result(rpc_id, call_tool_result(payload, !ok)))
+                    StepOutput::done(json_rpc_result(rpc_id, call_tool_result(payload, is_err)))
                 }
                 _ => StepOutput::done(json_rpc_error(
                     rpc_id,
@@ -959,12 +1060,13 @@ impl Engine {
 
             PendingStep::TaskUpdateClaim(claim) => self.handle_task_update_claimed(*claim, result),
 
-            PendingStep::EventPoll { rpc_id } => match result {
+            PendingStep::EventPoll { rpc_id, event_name } => match result {
                 EffectResult::EventsPolled {
-                    events,
-                    cursor,
-                    truncated,
-                    has_more,
+                    mut events,
+                    event_cursors,
+                    mut cursor,
+                    mut truncated,
+                    mut has_more,
                     invalid_cursor,
                 } => {
                     if invalid_cursor {
@@ -973,6 +1075,64 @@ impl Engine {
                             ERR_INVALID_PARAMS,
                             "invalid poll cursor",
                         ));
+                    }
+                    if let Some(ev_labels) = self.label_policy.event(&event_name)
+                        && ev_labels.has_payload_labels()
+                    {
+                        let empty = psychoscript::Labels::default();
+                        let per_event_cursors = (event_cursors.len() == events.len())
+                            .then_some(event_cursors.as_slice());
+                        let mut filtered = Vec::with_capacity(events.len());
+                        let mut total_bytes = 0usize;
+                        let mut last_consumed_cursor: Option<&str> = None;
+                        for (idx, mut ev) in events.into_iter().enumerate() {
+                            let ev_cursor = per_event_cursors
+                                .and_then(|cs| cs.get(idx))
+                                .map(String::as_str);
+                            match self.label_policy.enforce_json_tool_return(
+                                &ev.data,
+                                &empty,
+                                &ev_labels.payload_fields,
+                            ) {
+                                Ok(sanitized) => {
+                                    ev.data = sanitized;
+                                    let item_bytes = serde_json::to_vec(&ev)
+                                        .map(|b| b.len())
+                                        .unwrap_or(usize::MAX);
+                                    if item_bytes > self.max_event_poll_bytes {
+                                        truncated = true;
+                                        last_consumed_cursor = ev_cursor;
+                                        continue;
+                                    }
+                                    if total_bytes.saturating_add(item_bytes)
+                                        > self.max_event_poll_bytes
+                                    {
+                                        if let Some(resume_cursor) = last_consumed_cursor {
+                                            cursor = resume_cursor.to_owned();
+                                            has_more = true;
+                                        } else {
+                                            truncated = true;
+                                        }
+                                        break;
+                                    }
+                                    total_bytes = total_bytes.saturating_add(item_bytes);
+                                    last_consumed_cursor = ev_cursor;
+                                    filtered.push(ev);
+                                }
+                                Err(EnforceError::Denied) => {
+                                    last_consumed_cursor = ev_cursor;
+                                }
+                                Err(
+                                    EnforceError::SizeLimit
+                                    | EnforceError::DepthLimit
+                                    | EnforceError::InvalidValue,
+                                ) => {
+                                    truncated = true;
+                                    last_consumed_cursor = ev_cursor;
+                                }
+                            }
+                        }
+                        events = filtered;
                     }
                     StepOutput::done(json_rpc_result(
                         rpc_id,
@@ -1203,17 +1363,24 @@ impl Engine {
                 if let Err(msg) = self.validate_capability_args(capability, &args, true) {
                     return StepOutput::done(json_rpc_error(rpc_id, ERR_INVALID_PARAMS, msg));
                 }
+                let cap_name = capability.clone();
                 let effect = Effect::CallCapability {
-                    capability: capability.clone(),
+                    capability: cap_name.clone(),
                     caller,
                     args,
                     idempotency_key: format!("direct:{}", Uuid::new_v4()),
                 };
-                self.park(PendingStep::DirectTool { rpc_id }, effect)
+                self.park(
+                    PendingStep::DirectTool {
+                        rpc_id,
+                        capability: cap_name,
+                    },
+                    effect,
+                )
             }
             CompiledToolKind::Workflow(prepared) => {
                 let build_tag = prepared.build_tag.clone();
-                match WorkflowSession::start(prepared, &args, &self.limits) {
+                match WorkflowSession::start(prepared, &args, &self.limits, &self.label_policy) {
                     Ok((session, turn)) => {
                         let task_id = format!("task_{}", Uuid::new_v4());
                         let input_digest = canonical_value_digest(&args);
@@ -1361,7 +1528,7 @@ impl Engine {
             ));
         };
         if let Some(args) = &params.arguments
-            && !event_def.filter_validator.is_valid(args)
+            && !event_def.poll_filter_validator.is_valid(args)
         {
             return StepOutput::done(json_rpc_error(
                 rpc_id,
@@ -1389,9 +1556,10 @@ impl Engine {
             Some(n) => n.min(self.max_event_poll_limit),
             None => self.max_event_poll_limit,
         };
+        let event_name = params.name;
         let effect = Effect::EventPoll {
             scope: caller.event_scope(),
-            name: params.name,
+            name: event_name.clone(),
             arguments: params.arguments,
             after_cursor: params.cursor,
             max_age_ms: params.max_age_ms,
@@ -1399,7 +1567,7 @@ impl Engine {
             limit,
             max_bytes: self.max_event_poll_bytes,
         };
-        self.park(PendingStep::EventPoll { rpc_id }, effect)
+        self.park(PendingStep::EventPoll { rpc_id, event_name }, effect)
     }
 
     fn handle_task_update_loaded(
@@ -1802,20 +1970,35 @@ impl Engine {
                 "task snapshot could not be decoded",
             );
         };
-        let mut session = match WorkflowSession::restore(&bytes, &prepared, &self.limits) {
-            Ok(s) => s,
-            Err(err) => {
-                return self.fail_claimed_task(
-                    task,
-                    now_ms,
-                    fail_finish,
-                    wake,
-                    &sanitize_vm_error(&err),
-                );
-            }
-        };
+        let mut session =
+            match WorkflowSession::restore(&bytes, &prepared, &self.limits, &self.label_policy) {
+                Ok(s) => s,
+                Err(err) => {
+                    return self.fail_claimed_task(
+                        task,
+                        now_ms,
+                        fail_finish,
+                        wake,
+                        &sanitize_vm_error(&err),
+                    );
+                }
+            };
 
-        let turn = match session.resume(true, &resume_value) {
+        let turn_res = if self.label_policy.is_enabled()
+            && matches!(mode, ResumeMode::WakeTask { .. })
+            && let Some(WaitCondition::Event { event_name, .. }) = &task.wait
+        {
+            match self
+                .label_policy
+                .label_event_record(event_name, &resume_value)
+            {
+                Ok(host_val) => session.resume_host(true, host_val),
+                Err(msg) => Err(VmError::Runtime(msg)),
+            }
+        } else {
+            session.resume(true, &resume_value)
+        };
+        let turn = match turn_res {
             Ok(turn) => turn,
             Err(err) => {
                 return self.fail_claimed_task(
@@ -1924,12 +2107,10 @@ impl Engine {
                                 "workflow exceeded validation error limit",
                             );
                         }
-                        match state.session.resume(
-                            false,
-                            &Value::String(sanitize_error(&format!(
-                                "unknown event type: {event_name}"
-                            ))),
-                        ) {
+                        match state
+                            .session
+                            .resume(false, &Value::String("unknown event type".to_owned()))
+                        {
                             Ok(next) => {
                                 turn = next;
                                 continue;
@@ -2021,12 +2202,10 @@ impl Engine {
                                 "workflow exceeded validation error limit",
                             );
                         }
-                        match state.session.resume(
-                            false,
-                            &Value::String(sanitize_error(&format!(
-                                "unknown event type: {event_name}"
-                            ))),
-                        ) {
+                        match state
+                            .session
+                            .resume(false, &Value::String("unknown event type".to_owned()))
+                        {
                             Ok(next) => {
                                 turn = next;
                                 continue;
@@ -2042,7 +2221,7 @@ impl Engine {
                         .as_ref()
                         .is_some_and(|f| !ev.filter_validator.is_valid(f))
                     {
-                        format!("waitEvent filter does not match {event_name} inputSchema")
+                        "waitEvent filter does not match event inputSchema".to_owned()
                     } else {
                         let snapshot_b64 = match state.session.save() {
                             Ok(bytes) => BASE64.encode(bytes),
@@ -2174,7 +2353,7 @@ impl Engine {
         state.side_effects_started = true;
         let idempotency_key = state.next_idempotency_key();
         let effect = Effect::CallCapability {
-            capability: name,
+            capability: name.clone(),
             caller: state.caller.clone(),
             args,
             idempotency_key,
@@ -2182,7 +2361,7 @@ impl Engine {
         self.park(
             PendingStep::WorkflowEffect {
                 state: Box::new(state),
-                expected: ExpectedWorkflowEffect::Capability,
+                expected: ExpectedWorkflowEffect::Capability { capability: name },
             },
             effect,
         )
@@ -2236,23 +2415,49 @@ impl Engine {
 
     fn handle_workflow_effect_result(
         &mut self,
-        state: WorkflowState,
+        mut state: WorkflowState,
         expected: ExpectedWorkflowEffect,
         result: EffectResult,
     ) -> StepOutput {
         match (expected, result) {
-            (ExpectedWorkflowEffect::Capability, EffectResult::Capability { ok, value }) => {
+            (
+                ExpectedWorkflowEffect::Capability { capability },
+                EffectResult::Capability { ok, value },
+            ) => {
                 if ok {
-                    self.resume_workflow_ok(state, &value)
+                    if self.label_policy.is_enabled() {
+                        match self
+                            .label_policy
+                            .label_capability_return(&capability, &value)
+                        {
+                            Ok(host_val) => match state.session.resume_host(true, host_val) {
+                                Ok(turn) => self.drive_workflow_turn(state, turn),
+                                Err(err) => self
+                                    .finish_workflow_infra_error(state, &sanitize_vm_error(&err)),
+                            },
+                            Err(_) => {
+                                self.finish_workflow_infra_error(state, "workflow runtime error")
+                            }
+                        }
+                    } else {
+                        self.resume_workflow_ok(state, &value)
+                    }
                 } else {
-                    self.resume_workflow_with_error(state, &value_to_message(&value))
+                    let msg = if self
+                        .label_policy
+                        .capability_restricts_public_errors(&capability)
+                    {
+                        "capability failed".to_owned()
+                    } else {
+                        value_to_message(&value)
+                    };
+                    self.resume_workflow_with_error(state, &msg)
                 }
             }
             (
                 ExpectedWorkflowEffect::EventAppend,
                 EffectResult::EventAppended(EventAppended { record, cursor, .. }),
             ) => {
-                let mut state = state;
                 state.pending_wakes.push(
                     WakeToken::new(state.caller.event_scope(), record.event_id.clone(), None)
                         .encode(),
@@ -2607,11 +2812,11 @@ impl Engine {
             return if for_direct_tool {
                 Ok(())
             } else {
-                Err(format!("capability not allowed: {capability}"))
+                Err("capability not allowed".to_owned())
             };
         };
         if !for_direct_tool && !cap.workflow_callable {
-            return Err(format!("capability not allowed: {capability}"));
+            return Err("capability not allowed".to_owned());
         }
         if let Some(validator) = &cap.input_validator
             && !validator.is_valid(args)
@@ -2695,6 +2900,7 @@ pub fn execute_store_effect(
             });
             EffectResult::EventsPolled {
                 events: page.events,
+                event_cursors: page.event_cursors,
                 cursor: page.cursor,
                 truncated: page.truncated,
                 has_more: page.has_more,
@@ -2841,6 +3047,7 @@ enum PendingStep {
     },
     DirectTool {
         rpc_id: Value,
+        capability: String,
     },
     TaskGet {
         rpc_id: Value,
@@ -2866,6 +3073,7 @@ enum PendingStep {
     },
     EventPoll {
         rpc_id: Value,
+        event_name: String,
     },
     WorkflowFence {
         state: Box<WorkflowState>,
@@ -2918,12 +3126,12 @@ enum PendingStep {
 impl PendingStep {
     fn rpc_id(&self) -> Option<Value> {
         match self {
-            Self::DirectTool { rpc_id }
+            Self::DirectTool { rpc_id, .. }
             | Self::TaskGet { rpc_id, .. }
             | Self::TaskUpdateLoad { rpc_id, .. }
             | Self::TaskCancelLoad { rpc_id, .. }
             | Self::TaskCancelPersist { rpc_id }
-            | Self::EventPoll { rpc_id } => Some(rpc_id.clone()),
+            | Self::EventPoll { rpc_id, .. } => Some(rpc_id.clone()),
             Self::TaskUpdateClaim(c) => Some(c.rpc_id.clone()),
             Self::WorkflowFence { state, .. }
             | Self::WorkflowEffect { state, .. }
@@ -3018,7 +3226,7 @@ enum FencedAction {
 }
 
 enum ExpectedWorkflowEffect {
-    Capability,
+    Capability { capability: String },
     EventAppend,
 }
 
@@ -3329,6 +3537,25 @@ fn derive_filter_schema(
     Ok(Value::Object(schema))
 }
 
+fn strip_restricted_filter_properties(
+    filter_schema: &Value,
+    restricted: Option<&BTreeSet<String>>,
+) -> Value {
+    if restricted.is_some_and(BTreeSet::is_empty) {
+        return filter_schema.clone();
+    }
+    let mut cloned = filter_schema.clone();
+    if let Some(props) = cloned.get_mut("properties").and_then(Value::as_object_mut) {
+        match restricted {
+            None => props.clear(),
+            Some(set) => {
+                props.retain(|k, _| !set.contains(k));
+            }
+        }
+    }
+    cloned
+}
+
 fn missing_capabilities_error(id: Value, need_tasks: bool, need_elicitation: bool) -> Value {
     let mut required = serde_json::Map::new();
     if need_tasks {
@@ -3407,7 +3634,7 @@ fn value_to_message(value: &Value) -> String {
 fn sanitize_vm_error(err: &VmError) -> String {
     match err {
         VmError::Compile(_) => "workflow failed to compile".to_owned(),
-        VmError::Limit(msg) => msg.clone(),
+        VmError::Limit(msg) | VmError::LabelPolicy(msg) => msg.clone(),
         VmError::SnapshotTooLarge { .. } => "workflow snapshot exceeded size limit".to_owned(),
         VmError::Snapshot(_) => "workflow snapshot could not be saved or restored".to_owned(),
         VmError::Runtime(_) => "workflow runtime error".to_owned(),

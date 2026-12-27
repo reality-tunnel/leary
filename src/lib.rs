@@ -1,4 +1,5 @@
 mod engine;
+mod labels;
 mod mcp;
 mod store;
 mod time;
@@ -8,6 +9,7 @@ pub use engine::{
     CapabilityConfig, CapabilityError, ConfigError, Effect, EffectResult, Engine, EventConfig,
     ServerConfig, StepOutput, ToolConfig, ToolKind, execute_store_effect, run_in_memory,
 };
+pub use labels::{ControlFlowPolicy, LabelConfig, OutputLabelAction, SinkLabelAction};
 pub use mcp::TaskStatus;
 pub use store::{
     Caller, EventAppendInput, EventAppended, EventPollQuery, EventRecord, EventScope,

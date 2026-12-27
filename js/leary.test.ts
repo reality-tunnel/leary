@@ -2163,3 +2163,804 @@ test("createHttpHandler enforces auth, CORS, routing headers, body caps, and abo
   assert.ok(abortedTask);
   assert.equal(abortedTask.status, "failed");
 });
+
+test("confidentiality labels redact partial strings, block secret exfiltration, and enforce acceptsLabels in Wasm", async () => {
+  const wasm = await loadTestWasm();
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+
+  // Startup fails fast on undeclared label references.
+  await assert.rejects(
+    createLeary({
+      name: "bad-labels",
+      version: "0.1.0",
+      wasm,
+      labels: { pii: { onToolReturn: "redact" } },
+      capabilities: {
+        c: capability({
+          input: { type: "object" },
+          returnsLabels: ["typo"],
+          handler: () => ({ ok: true }),
+        }),
+      },
+    }),
+    /undeclared label `typo`/,
+  );
+
+  const sentEmails: Array<{ to: string }> = [];
+  let webhookCalls = 0;
+
+  const caps = {
+    get_customer: capability({
+      input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      returnFieldLabels: { email: ["pii"], "contacts.*.phone": ["pii"] },
+      handler: ({ id }) => ({
+        id,
+        email: "alice@example.com",
+        contacts: [{ phone: "555-0100" }],
+      }),
+    }),
+    get_secret: capability({
+      input: { type: "object" },
+      returnsLabels: ["secret"],
+      handler: () => ({ token: "sk_live_wasm_secret" }),
+    }),
+    send_email: capability({
+      input: { type: "object", properties: { to: { type: "string" } }, required: ["to"] },
+      acceptsLabels: ["pii"],
+      handler: ({ to }) => {
+        sentEmails.push({ to });
+        return { sent: true };
+      },
+    }),
+    webhook: capability({
+      input: { type: "object", properties: { data: { type: "string" } }, required: ["data"] },
+      handler: () => {
+        webhookCalls += 1;
+        return { ok: true };
+      },
+    }),
+  };
+
+  const events = defineEvents({
+    "ticket.updated": {
+      payload: {
+        type: "object",
+        properties: {
+          ticketId: { type: "string" },
+          actorEmail: { type: "string" },
+        },
+        required: ["ticketId", "actorEmail"],
+      },
+      payloadFieldLabels: { actorEmail: ["pii"] },
+      acceptsLabels: ["pii"],
+    },
+  });
+
+  type LabeledGuest = Guest<typeof caps, typeof events>;
+
+  const store = new InMemoryStore();
+  const leary = await createLeary({
+    name: "labels-wasm-test",
+    version: "0.1.0",
+    wasm,
+    store,
+    labels: {
+      secret: { controlFlow: "deny" },
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+      },
+    },
+    capabilities: caps,
+    events,
+    tools: {
+      get_customer: { capability: "get_customer" },
+      get_secret: { capability: "get_secret" },
+      triage: workflow({
+        input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+        async run(input, g: LabeledGuest) {
+          const customer = await g.call("get_customer", { id: input.id });
+          await g.elicit(`Email ${customer.email}?`, {
+            type: "object",
+            properties: { ok: { type: "boolean" } },
+            required: ["ok"],
+          });
+          await g.call("send_email", { to: customer.email });
+          const ev = await g.waitEvent("ticket.updated", { ticketId: input.id });
+          return {
+            note: `Assigned to ${customer.email} (updated by ${ev.data.actorEmail})`,
+            customer,
+          };
+        },
+      }),
+      leak_secret: workflow({
+        input: { type: "object" },
+        async run(_input, g: LabeledGuest) {
+          const s = await g.call("get_secret", {});
+          try {
+            if (s.token) {
+              return { leaked: true };
+            }
+          } catch {
+            return { caught: true };
+          }
+          return { leaked: false };
+        },
+      }),
+      exfil_pii: workflow({
+        input: { type: "object" },
+        async run(_input, g: LabeledGuest) {
+          const c = await g.call("get_customer", { id: "c1" });
+          return await g.call("webhook", { data: c.email });
+        },
+      }),
+    },
+  });
+
+  // Direct tools enforce return labels.
+  const directCust = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "get_customer", arguments: { id: "c1" } },
+  });
+  assert.deepEqual((directCust?.["result"] as Record<string, unknown>)?.["structuredContent"], {
+    id: "c1",
+    email: "[REDACTED]",
+    contacts: [{ phone: "[REDACTED]" }],
+  });
+
+  const directSec = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "get_secret", arguments: {} },
+  });
+  assert.equal((directSec?.["result"] as Record<string, unknown>)?.["isError"], true);
+
+  // Secret control-flow branch aborts uncatchably; unauthorized PII sink is blocked.
+  const secretRes = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "leak_secret", arguments: {}, _meta: TASKS_META },
+  });
+  assert.equal((secretRes?.["result"] as Record<string, unknown>)?.["isError"], true);
+  const secretContent = (secretRes?.["result"] as Record<string, unknown> | undefined)?.[
+    "content"
+  ] as Array<{ text: string }> | undefined;
+  assert.equal(secretContent?.[0]?.text, "workflow blocked by label policy");
+
+  const exfilRes = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "exfil_pii", arguments: {}, _meta: TASKS_META },
+  });
+  assert.equal((exfilRes?.["result"] as Record<string, unknown>)?.["isError"], true);
+  assert.equal(webhookCalls, 0);
+
+  // Full workflow across elicit + waitEvent snapshots preserves PII labels and partial-string redaction.
+  const started = await startTask(leary, alice, "triage", { id: "INC-7" });
+  assert.equal(store.taskGet(started.taskId)?.statusMessage, "Email [REDACTED]?");
+
+  await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tasks/update",
+    params: {
+      taskId: started.taskId,
+      inputResponses: { req_1: { action: "accept", content: { ok: true } } },
+    },
+  });
+  assert.deepEqual(sentEmails, [{ to: "alice@example.com" }]);
+
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "INC-7",
+    actorEmail: "bob@example.com",
+  });
+  const completed = store.taskGet(started.taskId);
+  assert.equal(completed?.status, "completed");
+  assert.deepEqual((completed?.result as Record<string, unknown>)?.["structuredContent"], {
+    note: "Assigned to [REDACTED] (updated by [REDACTED])",
+    customer: {
+      id: "INC-7",
+      email: "[REDACTED]",
+      contacts: [{ phone: "[REDACTED]" }],
+    },
+  });
+
+  // events/poll redacts actorEmail and rejects filtering on it.
+  const badPoll = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 6,
+    method: "events/poll",
+    params: { name: "ticket.updated", arguments: { actorEmail: "bob@example.com" } },
+  });
+  assert.equal((badPoll?.["error"] as Record<string, unknown>)?.["code"], -32602);
+
+  const goodPoll = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 7,
+    method: "events/poll",
+    params: { name: "ticket.updated", arguments: { ticketId: "INC-7" }, cursor: "0" },
+  });
+  const polledEvents = (goodPoll?.["result"] as Record<string, unknown> | undefined)?.["events"] as
+    | Array<{ data: unknown }>
+    | undefined;
+  assert.deepEqual(polledEvents?.[0]?.data, { ticketId: "INC-7", actorEmail: "[REDACTED]" });
+});
+
+test("confidentiality labels block stripping, provenance bypass, filter oracles, and preflight bombs in Wasm", async () => {
+  const wasm = await loadTestWasm();
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+
+  // Startup rejects unguarded event acceptsLabels and misspelled payloadFieldLabels properties.
+  await assert.rejects(
+    createLeary({
+      name: "bad-accepts",
+      version: "0.1.0",
+      wasm,
+      labels: { pii: { onToolReturn: "redact" } },
+      events: {
+        ev: {
+          payload: { type: "object", properties: { email: { type: "string" } } },
+          acceptsLabels: ["pii"],
+        },
+      },
+    }),
+    /without a matching payloadFieldLabels rule/,
+  );
+
+  const caps = {
+    get_customer: capability({
+      input: { type: "object" },
+      returnFieldLabels: { email: ["pii"] },
+      handler: () => ({ id: "c1", email: "alice@example.com" }),
+    }),
+    failing_secret: capability({
+      input: { type: "object" },
+      returnsLabels: ["secret"],
+      handler: () => {
+        throw new LearyError("secret leak sk_live_999");
+      },
+    }),
+  };
+
+  const events = defineEvents({
+    "ticket.updated": {
+      payload: {
+        type: "object",
+        properties: {
+          ticketId: { type: "string" },
+          actorEmail: { type: "string" },
+          secretNote: { type: "string" },
+        },
+        required: ["ticketId"],
+      },
+      payloadFieldLabels: { actorEmail: ["pii"], secretNote: ["secret"] },
+      acceptsLabels: ["pii"],
+    },
+  });
+
+  type G = Guest<typeof caps, typeof events>;
+  const store = new InMemoryStore();
+  const leary = await createLeary({
+    name: "labels-hardening-wasm",
+    version: "0.1.0",
+    wasm,
+    store,
+    labels: {
+      secret: { controlFlow: "deny" },
+      pii: { controlFlow: "allow", onToolReturn: "redact", onElicit: "redact" },
+    },
+    capabilities: caps,
+    events,
+    tools: {
+      failing_secret: { capability: "failing_secret" },
+      strip_key: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          return Object.keys({ [c.email]: 1 });
+        },
+      }),
+      strip_headers: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          const h = new Headers();
+          h.set("x-a", c.email);
+          return h.get("x-a");
+        },
+      }),
+      emit_unlabeled_field: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          await g.emitEvent("ticket.updated", { ticketId: c.email, actorEmail: "plain" });
+          return { ok: true };
+        },
+      }),
+      wait_secret_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          await g.waitEvent("ticket.updated", { secretNote: "guess" });
+          return { matched: true };
+        },
+      }),
+      bytes_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          return new Uint8Array(10_000_000);
+        },
+      }),
+      dag_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          let x: Record<string, unknown> = { a: 1, b: 2 };
+          for (let i = 0; i < 21; i++) x = { a: x, b: x };
+          return x;
+        },
+      }),
+      healthy_parity: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          return {
+            email: c.email,
+            setVal: new Set([1, 2]),
+            params: new URLSearchParams([["k", "a b"]]),
+            toJson: { hidden: "x", toJSON: () => ({ ok: true }) },
+            nested: { p: Promise.resolve(7) },
+          };
+        },
+      }),
+    },
+  });
+
+  const callTool = async (id: number, name: string) =>
+    (await leary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: {}, _meta: TASKS_META },
+    })) as Record<string, unknown>;
+
+  const resultText = (res: Record<string, unknown>): string => {
+    const r = res["result"] as { content?: Array<{ text?: string }> } | undefined;
+    return r?.content?.[0]?.text ?? "";
+  };
+
+  // returnsLabels capability public error is redacted to "capability failed".
+  const secErr = await callTool(1, "failing_secret");
+  assert.equal((secErr["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(secErr), "capability failed");
+
+  // Key and Builtin label stripping fail closed in Wasm.
+  for (const [id, tool] of [
+    [2, "strip_key"],
+    [3, "strip_headers"],
+  ] as const) {
+    const res = await callTool(id, tool);
+    assert.equal((res["result"] as Record<string, unknown>)["isError"], true);
+    assert.equal(resultText(res), "workflow blocked by label policy");
+  }
+
+  // Event emit provenance blocks putting PII into unlabeled ticketId.
+  const emitRes = await callTool(4, "emit_unlabeled_field");
+  assert.equal((emitRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(emitRes), "event emission blocked by label policy");
+
+  // waitEvent blocks static filters on controlFlow: "deny" event fields.
+  const oracleRes = await callTool(5, "wait_secret_oracle");
+  assert.equal((oracleRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(oracleRes), "waitEvent filter does not match event inputSchema");
+
+  // Preflight rejects typed-array and shared-DAG bombs cleanly without trapping or poisoning Wasm.
+  const bytesRes = await callTool(6, "bytes_bomb");
+  assert.equal((bytesRes["result"] as Record<string, unknown>)["isError"], true);
+  const dagRes = await callTool(7, "dag_bomb");
+  assert.equal((dagRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(dagRes), "workflow output exceeded size limit");
+
+  // Same Wasm instance remains healthy and preserves plain-mode parity.
+  const okRes = await callTool(8, "healthy_parity");
+  assert.equal((okRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((okRes["result"] as Record<string, unknown>)["structuredContent"], {
+    email: "[REDACTED]",
+    setVal: [1, 2],
+    params: "k=a+b",
+    toJson: { ok: true },
+    nested: { p: 7 },
+  });
+
+  // events/poll skips deny-labeled events without wedging cursor.
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "T-1",
+    actorEmail: "a@example.com",
+  });
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "T-2",
+    secretNote: "classified",
+  });
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "T-3",
+    actorEmail: "b@example.com",
+  });
+  const poll = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 9,
+    method: "events/poll",
+    params: { name: "ticket.updated", cursor: "0" },
+  });
+  const pollResult = poll?.["result"] as {
+    events: Array<{ data: unknown }>;
+    cursor: string;
+  };
+  assert.deepEqual(
+    pollResult.events.map((e) => e.data),
+    [
+      { ticketId: "T-1", actorEmail: "[REDACTED]" },
+      { ticketId: "T-3", actorEmail: "[REDACTED]" },
+    ],
+  );
+  assert.equal(pollResult.cursor, "3");
+
+  // Adversarial preflight hardening, prototype-accessor oracles, Object.assign, JSON.parse, and
+  // resumable post-redaction poll pagination verified end-to-end against dist/leary.wasm.
+  const advStore = new InMemoryStore();
+  const advCaps = {
+    get_secret: capability({
+      input: { type: "object" },
+      returnsLabels: ["secret"],
+      handler: () => ({
+        role: "admin",
+        token: "sk_live_ADV",
+        map: { sk_live_KEY: 1 },
+        arr: [10, 20, 30],
+      }),
+    }),
+    failing_cf_only: capability({
+      input: { type: "object" },
+      returnsLabels: ["cf_only"],
+      handler: () => {
+        throw new LearyError("CF_ONLY_ERR_CANARY");
+      },
+    }),
+    secret_sink: capability({
+      input: { type: "object", additionalProperties: true },
+      acceptsLabels: ["secret"],
+      handler: () => ({ accepted: true }),
+    }),
+  };
+  const advEvents = defineEvents({
+    "metric.tick": {
+      payload: {
+        type: "object",
+        properties: { idx: { type: "integer" }, n: { type: "integer" } },
+        required: ["idx", "n"],
+      },
+      payloadFieldLabels: { n: ["pii"] },
+    },
+  });
+  type AdvG = Guest<typeof advCaps, typeof advEvents>;
+  const advLeary = await createLeary({
+    name: "labels-adversarial-wasm",
+    version: "0.1.0",
+    wasm,
+    store: advStore,
+    maxEventPollBytes: 4096,
+    labels: {
+      secret: { controlFlow: "deny" },
+      pii: { controlFlow: "allow", onToolReturn: "redact" },
+      cf_only: {
+        controlFlow: "deny",
+        onToolReturn: "allow",
+        onElicit: "allow",
+        onEmitEvent: "allow",
+        onCapabilityCall: "allow",
+      },
+    },
+    capabilities: advCaps,
+    events: advEvents,
+    tools: {
+      failing_cf_only: { capability: "failing_cf_only" },
+      proto_setter_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          let stolen: Record<string, unknown> | null = null;
+          Object.defineProperty(Object.prototype, "a", {
+            set() {
+              stolen = this as Record<string, unknown>;
+            },
+            configurable: true,
+          });
+          Object.defineProperty(Object.prototype, "get", {
+            value: () => "poison",
+            configurable: true,
+          });
+          return {
+            a: 1,
+            b: {
+              toJSON() {
+                if (stolen !== null) {
+                  const bin = new Uint8Array(8_000_000);
+                  Object.defineProperty(stolen, "bins", {
+                    value: Array.from({ length: 600 }, () => bin),
+                    enumerable: true,
+                  });
+                }
+                return 2;
+              },
+            },
+          };
+        },
+      }),
+      error_cause_setter_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          const e = new Error("x") as Error & { cause?: unknown };
+          e.cause = 1;
+          Object.defineProperty(Error.prototype, "cause", {
+            set() {
+              const bin = new Uint8Array(8_000_000);
+              Object.defineProperty(this, "bins", {
+                value: Array.from({ length: 600 }, () => bin),
+                enumerable: true,
+              });
+            },
+            configurable: true,
+          });
+          return e;
+        },
+      }),
+      headers_toctou_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          const h = new Headers();
+          const arr: unknown[] = Array.from({ length: 600 }, () => h);
+          arr.push({
+            toJSON() {
+              const big = "A".repeat(200_000);
+              for (let i = 0; i < 20; i++) h.append(`x-${i}`, big);
+              return 1;
+            },
+          });
+          return arr;
+        },
+      }),
+      error_tostring_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          Object.prototype.toString = () => "A".repeat(4 * 1024 * 1024);
+          const e = new Error();
+          e.message = {} as unknown as string;
+          return Array.from({ length: 1200 }, () => e);
+        },
+      }),
+      tojson_type_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          let count = 0;
+          Object.defineProperty(Object.prototype, "toJSON", {
+            get() {
+              count += 1;
+              return undefined;
+            },
+            configurable: true,
+          });
+          const s = await g.call("get_secret", {});
+          await g.call("secret_sink", { s });
+          return { count };
+        },
+      }),
+      key_setter_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          let hasRole = false;
+          Object.defineProperty(Object.prototype, "role", {
+            set() {
+              hasRole = true;
+            },
+            configurable: true,
+          });
+          const s = await g.call("get_secret", {});
+          await g.call("secret_sink", { s });
+          return { hasRole };
+        },
+      }),
+      assign_key_strip: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const s = await g.call("get_secret", {});
+          return Object.keys(Object.assign({}, s.map));
+        },
+      }),
+      json_parse_leak: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const s = await g.call("get_secret", {});
+          try {
+            return JSON.parse(s.token);
+          } catch (e) {
+            return { err: (e as Error).message };
+          }
+        },
+      }),
+      match_and_pop_leaks: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const s = await g.call("get_secret", {});
+          // Overwriting Function.prototype.{call,apply,bind} cannot steal unwrapped prelude natives.
+          let stolen = false;
+          const origCallDesc = Object.getOwnPropertyDescriptor(Function.prototype, "call");
+          Function.prototype.call = function hijack() {
+            stolen = true;
+            return undefined;
+          };
+          let matchErr = "";
+          let popErr = "";
+          let unshiftErr = "";
+          let nonArrErr = "";
+          try {
+            "x".match(`(${s.token}`);
+          } catch (e) {
+            matchErr = (e as Error).message;
+          }
+          Object.freeze(s.arr);
+          try {
+            s.arr.pop();
+          } catch (e) {
+            popErr = (e as Error).message;
+          }
+          try {
+            s.arr.unshift(1);
+          } catch (e) {
+            unshiftErr = (e as Error).message;
+          }
+          if (origCallDesc !== undefined) {
+            Object.defineProperty(Function.prototype, "call", origCallDesc);
+          }
+          try {
+            Array.prototype.push.call({ length: 5 }, "hello");
+          } catch (e) {
+            nonArrErr = (e as Error).message;
+          }
+          return { stolen, matchErr, popErr, unshiftErr, nonArrErr };
+        },
+      }),
+      sparse_hole_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const holes: number[] = [];
+          for (let i = 0; i < 6; i++) {
+            Object.defineProperty(Object.prototype, String(i), {
+              get() {
+                holes.push(i);
+                return undefined;
+              },
+              configurable: true,
+            });
+          }
+          const s = await g.call("get_secret", {});
+          s.arr.length = 6;
+          await g.call("secret_sink", { a: s.arr });
+          return { holes };
+        },
+      }),
+      alive_check: workflow({
+        input: { type: "object" },
+        async run() {
+          return { healthy: true };
+        },
+      }),
+    },
+  });
+
+  const callAdv = async (id: number, name: string) =>
+    (await advLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: {}, _meta: TASKS_META },
+    })) as Record<string, unknown>;
+
+  // None of the prototype/TOCTOU/toString bombs trap or poison Wasm.
+  const protoRes = await callAdv(10, "proto_setter_bomb");
+  assert.equal((protoRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((protoRes["result"] as Record<string, unknown>)["structuredContent"], {
+    a: 1,
+    b: 2,
+  });
+
+  const causeRes = await callAdv(11, "error_cause_setter_bomb");
+  assert.equal((causeRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((causeRes["result"] as Record<string, unknown>)["structuredContent"], {
+    name: "Error",
+    message: "x",
+    cause: 1,
+  });
+
+  const hdrRes = await callAdv(12, "headers_toctou_bomb");
+  assert.equal((hdrRes["result"] as Record<string, unknown>)["isError"], false);
+
+  const toStrRes = await callAdv(13, "error_tostring_bomb");
+  assert.equal((toStrRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(toStrRes), "workflow output exceeded size limit");
+
+  // controlFlow: "deny" prototype-accessor oracles and Object.assign key stripping are closed.
+  const typeOracleRes = await callAdv(14, "tojson_type_oracle");
+  assert.equal((typeOracleRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(typeOracleRes), "workflow blocked by label policy");
+
+  const keyOracleRes = await callAdv(15, "key_setter_oracle");
+  assert.equal((keyOracleRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((keyOracleRes["result"] as Record<string, unknown>)["structuredContent"], {
+    hasRole: false,
+  });
+
+  const assignRes = await callAdv(16, "assign_key_strip");
+  assert.equal((assignRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(assignRes), "workflow blocked by label policy");
+
+  const jsonRes = await callAdv(17, "json_parse_leak");
+  assert.deepEqual((jsonRes["result"] as Record<string, unknown>)["structuredContent"], {
+    err: "invalid JSON",
+  });
+
+  const matchPopRes = await callAdv(19, "match_and_pop_leaks");
+  assert.deepEqual((matchPopRes["result"] as Record<string, unknown>)["structuredContent"], {
+    stolen: false,
+    matchErr: "invalid regular expression",
+    popErr: "cannot modify array",
+    unshiftErr: "cannot modify array",
+    nonArrErr: "cannot modify array",
+  });
+
+  const holeOracleRes = await callAdv(20, "sparse_hole_oracle");
+  assert.equal((holeOracleRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(holeOracleRes), "workflow blocked by label policy");
+
+  const cfErrRes = await callAdv(21, "failing_cf_only");
+  assert.equal((cfErrRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(cfErrRes), "capability failed");
+
+  // Same Wasm instance remains unpoisoned and healthy.
+  const aliveRes = await callAdv(18, "alive_check");
+  assert.deepEqual((aliveRes["result"] as Record<string, unknown>)["structuredContent"], {
+    healthy: true,
+  });
+
+  // 200 small redacted integer events under maxEventPollBytes: 4096 all arrive across paginated polls.
+  for (let i = 0; i < 200; i++) {
+    await advLeary.ingestEvent({ tenant: "acme" }, "metric.tick", { idx: i, n: 1 });
+  }
+  let cur = "0";
+  const seenIdx: number[] = [];
+  for (let pages = 0; pages < 40; pages++) {
+    const res = await advLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 100 + pages,
+      method: "events/poll",
+      params: { name: "metric.tick", cursor: cur },
+    });
+    const r = res?.["result"] as {
+      events: Array<{ data: { idx: number; n: unknown } }>;
+      cursor: string;
+      hasMore: boolean;
+      truncated: boolean;
+    };
+    assert.equal(r.truncated, false);
+    for (const ev of r.events) {
+      assert.equal(ev.data.n, "[REDACTED]");
+      seenIdx.push(ev.data.idx);
+    }
+    cur = r.cursor;
+    if (!r.hasMore) break;
+  }
+  assert.equal(seenIdx.length, 200);
+  assert.equal(seenIdx[0], 0);
+  assert.equal(seenIdx[199], 199);
+});

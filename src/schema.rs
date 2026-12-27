@@ -23,7 +23,6 @@ const MAX_REGEX_COMPLEXITY: u64 = 512;
 const MAX_REGEXES_PER_SCHEMA: usize = 128;
 const MAX_REGEX_NFA_BYTES: usize = 512 * 1024;
 const MAX_TOTAL_REGEX_NFA_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_REGEX_DFA_BYTES: usize = 64 * 1024;
 const MAX_REGEX_DFA_BYTES: usize = 256 * 1024;
 const MAX_TOTAL_EVAL_DFA_BYTES: usize = 1024 * 1024;
 const MAX_COMPILE_DEPTH: usize = 96;
@@ -134,7 +133,14 @@ impl CompiledRegex {
 
             match res {
                 Ok(matched) => {
-                    ctx.regex_caches.update_dfa_mem(self.id, mem_after);
+                    // `clear_cache()` resets `memory_usage()` while retaining backing buffers,
+                    // so bill a cleared cache at its full capacity until dropped.
+                    let retained_mem = if new_clears > 0 {
+                        self.dfa_capacity.max(mem_after)
+                    } else {
+                        mem_after
+                    };
+                    ctx.regex_caches.update_dfa_mem(self.id, retained_mem);
                     return Ok(matched.is_some());
                 }
                 Err(_) => {
@@ -231,12 +237,12 @@ impl RegexCaches {
 
     fn update_dfa_mem(&mut self, regex_id: usize, mem_after: usize) {
         if let Some(Some(slot)) = self.dfa_slots.get_mut(regex_id) {
-            let old = slot.live_bytes;
-            slot.live_bytes = mem_after;
-            self.total_live_dfa_bytes = self
-                .total_live_dfa_bytes
-                .saturating_sub(old)
-                .saturating_add(mem_after);
+            // `hybrid_dfa::Cache` never shrinks backing buffers until dropped, so track
+            // high-water live bytes per slot.
+            let next = slot.live_bytes.max(mem_after);
+            let delta = next.saturating_sub(slot.live_bytes);
+            slot.live_bytes = next;
+            self.total_live_dfa_bytes = self.total_live_dfa_bytes.saturating_add(delta);
         }
         self.evict_until_within(MAX_TOTAL_EVAL_DFA_BYTES, Some(regex_id));
     }
@@ -1992,7 +1998,7 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
                         ClassState::Atom
                     };
                 }
-                Some(esc @ ('a' | 'A' | 'z')) => {
+                Some(esc @ ('a' | 'A' | 'z' | '<' | '>')) => {
                     return Err(SchemaError(format!("unsupported regex escape `\\{esc}`")));
                 }
                 Some('x') => {
@@ -2323,13 +2329,7 @@ fn compile_regex(
         .get_minimum_cache_capacity(&nfa)
         .unwrap_or(usize::MAX);
     let (dfa, dfa_capacity, stride) = if min_cache <= MAX_REGEX_DFA_BYTES {
-        let cap = if min_cache <= DEFAULT_REGEX_DFA_BYTES / 2 {
-            DEFAULT_REGEX_DFA_BYTES
-        } else {
-            min_cache
-                .saturating_add(DEFAULT_REGEX_DFA_BYTES / 2)
-                .min(MAX_REGEX_DFA_BYTES)
-        };
+        let cap = MAX_REGEX_DFA_BYTES;
         match HybridDfa::builder()
             .configure(base_dfa_cfg.cache_capacity(cap))
             .build_from_nfa(nfa.clone())
@@ -2975,6 +2975,7 @@ mod tests {
         assert!(Validator::compile(&json!({ "pattern": r"^\pL$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^\a$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"\Afoo\z" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": r"^\<b\>$" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"\B" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^{0}abc" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": r"^?abc" })).is_err());
@@ -3084,6 +3085,22 @@ mod tests {
             forty_v
                 .as_ref()
                 .is_some_and(|v| v.is_valid(&Value::Array(forty_rows)))
+        );
+        // Multi-byte UTF-8 prose validates cleanly across repeated `^.{1,200}$` fields.
+        let jp_v = Validator::compile(&json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "pattern": "^.{1,200}$" },
+                "summary": { "type": "string", "pattern": "^.{1,200}$" }
+            }
+        }))
+        .ok();
+        let jp_title = "日本語のテスト文字列です。".repeat(10);
+        let jp_summary = "別の日本語の要約テキストです。".repeat(8);
+        assert!(
+            jp_v.as_ref().is_some_and(|v| {
+                v.is_valid(&json!({ "title": jp_title, "summary": jp_summary }))
+            })
         );
         // Repeated identical patterns (e.g. 50 UUID fields) deduplicate cleanly.
         let mut uuid_props = serde_json::Map::new();

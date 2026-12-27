@@ -117,17 +117,10 @@ jobs:
         with:
           name: dist-bundle
           path: dist/
-      - name: Publish @realitytunnel/leary to npm
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Stage @realitytunnel/leary on npm (OIDC)
         run: |
           test -f dist/leary.wasm
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            umask 077
-            trap 'rm -f ~/.npmrc' EXIT
-            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc
-          fi
-          npm publish --provenance --access public
+          npm stage publish --provenance --access public
 
   github-release:
     needs: [publish-crates, publish-npm]

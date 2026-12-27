@@ -102,13 +102,13 @@ impl<'de> Deserialize<'de> for WaitCondition {
         #[serde(rename_all = "camelCase")]
         struct RawWaitCondition {
             kind: String,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             key: Option<String>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             message: Option<String>,
             #[serde(default, deserialize_with = "de_some")]
             requested_schema: Option<Value>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             event_name: Option<String>,
             #[serde(default)]
             filter: Option<Value>,

@@ -3286,5 +3286,19 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         )
         .is_err()
     );
+    // Unrelated variant fields set to null are tolerated while duplicate or variant-required nulls fail.
+    assert!(
+        serde_json::from_str::<ToolKind>(r#"{"kind":"direct","capability":"cap","source":null}"#)
+            .is_ok()
+    );
+    assert!(
+        serde_json::from_str::<EffectResult>(r#"{"kind":"cas","ok":true,"cursor":null}"#).is_ok()
+    );
+    assert!(
+        serde_json::from_str::<leary::WaitCondition>(
+            r#"{"kind":"event","eventName":"x","message":null}"#
+        )
+        .is_ok()
+    );
     Ok(())
 }

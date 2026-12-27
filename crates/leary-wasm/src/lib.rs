@@ -65,17 +65,17 @@ fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[serde(rename_all = "camelCase")]
 struct RawCommand {
     cmd: String,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     config: Option<ServerConfig>,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     caller: Option<Caller>,
     #[serde(default, deserialize_with = "de_some")]
     request: Option<Value>,
     #[serde(default)]
     now_ms: Option<u64>,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     scope: Option<EventScope>,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     name: Option<String>,
     #[serde(default, deserialize_with = "de_some")]
     data: Option<Value>,
@@ -83,11 +83,11 @@ struct RawCommand {
     idempotency_key: Option<String>,
     #[serde(default)]
     max_wake: Option<usize>,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     token: Option<String>,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     step_id: Option<u64>,
-    #[serde(default, deserialize_with = "de_some")]
+    #[serde(default)]
     result: Option<EffectResult>,
 }
 

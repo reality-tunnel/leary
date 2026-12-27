@@ -56,17 +56,28 @@ fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+fn unwrap_non_null_default<T: Default, E: serde::de::Error>(
+    field: Option<Option<T>>,
+    name: &'static str,
+) -> Result<T, E> {
+    match field {
+        None => Ok(T::default()),
+        Some(Some(v)) => Ok(v),
+        Some(None) => Err(E::custom(format!("expected non-null `{name}`"))),
+    }
+}
+
 impl<'de> Deserialize<'de> for ToolKind {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct RawToolKind {
             kind: String,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             capability: Option<String>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             source: Option<String>,
             #[serde(default, deserialize_with = "de_some")]
-            typescript: Option<bool>,
+            typescript: Option<Option<bool>>,
         }
 
         let raw = RawToolKind::deserialize(deserializer)?;
@@ -80,7 +91,7 @@ impl<'de> Deserialize<'de> for ToolKind {
                 source: raw
                     .source
                     .ok_or_else(|| serde::de::Error::missing_field("source"))?,
-                typescript: raw.typescript.unwrap_or(false),
+                typescript: unwrap_non_null_default(raw.typescript, "typescript")?,
             }),
             other => Err(serde::de::Error::unknown_variant(
                 other,
@@ -338,28 +349,28 @@ impl<'de> Deserialize<'de> for EffectResult {
             kind: String,
             #[serde(default)]
             task: Option<Box<TaskRecord>>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             ok: Option<bool>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             tasks: Option<Vec<TaskRecord>>,
             #[serde(default, deserialize_with = "de_some")]
-            has_more: Option<bool>,
-            #[serde(default, deserialize_with = "de_some")]
+            has_more: Option<Option<bool>>,
+            #[serde(default)]
             record: Option<EventRecord>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             cursor: Option<String>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             duplicate: Option<bool>,
             #[serde(default)]
             event: Option<StoredEvent>,
-            #[serde(default, deserialize_with = "de_some")]
+            #[serde(default)]
             events: Option<Vec<EventRecord>>,
             #[serde(default, deserialize_with = "de_some")]
-            event_cursors: Option<Vec<String>>,
+            event_cursors: Option<Option<Vec<String>>>,
             #[serde(default, deserialize_with = "de_some")]
-            truncated: Option<bool>,
+            truncated: Option<Option<bool>>,
             #[serde(default, deserialize_with = "de_some")]
-            invalid_cursor: Option<bool>,
+            invalid_cursor: Option<Option<bool>>,
             #[serde(default, deserialize_with = "de_some")]
             value: Option<Value>,
         }
@@ -376,7 +387,7 @@ impl<'de> Deserialize<'de> for EffectResult {
                 tasks: raw
                     .tasks
                     .ok_or_else(|| serde::de::Error::missing_field("tasks"))?,
-                has_more: raw.has_more.unwrap_or(false),
+                has_more: unwrap_non_null_default(raw.has_more, "hasMore")?,
             })),
             "event_appended" => Ok(Self::EventAppended(EventAppended {
                 record: raw
@@ -394,13 +405,13 @@ impl<'de> Deserialize<'de> for EffectResult {
                 events: raw
                     .events
                     .ok_or_else(|| serde::de::Error::missing_field("events"))?,
-                event_cursors: raw.event_cursors.unwrap_or_default(),
+                event_cursors: unwrap_non_null_default(raw.event_cursors, "eventCursors")?,
                 cursor: raw
                     .cursor
                     .ok_or_else(|| serde::de::Error::missing_field("cursor"))?,
-                truncated: raw.truncated.unwrap_or(false),
-                has_more: raw.has_more.unwrap_or(false),
-                invalid_cursor: raw.invalid_cursor.unwrap_or(false),
+                truncated: unwrap_non_null_default(raw.truncated, "truncated")?,
+                has_more: unwrap_non_null_default(raw.has_more, "hasMore")?,
+                invalid_cursor: unwrap_non_null_default(raw.invalid_cursor, "invalidCursor")?,
             }),
             "capability" => Ok(Self::Capability {
                 ok: raw

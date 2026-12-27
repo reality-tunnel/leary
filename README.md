@@ -13,7 +13,7 @@ Read https://raw.githubusercontent.com/reality-tunnel/leary/main/skills/leary/SK
 ## Why
 
 - **Freeze mid-execution, resume anywhere.** Workflows are plain `async`/`await` JS/TS running in [Psychoscript](https://github.com/anomalyco/psychoscript). When one hits `leary.elicit(...)` (human approval) or `leary.waitEvent(...)` (webhook/event), Leary snapshots the VM to your store and exits—no held connections or sticky workers.
-- **Stateless Core Wasm (`~6.1 MiB`, `~2 MiB` gzip).** Sans-IO Rust core compiled to `wasm32-wasip1` behind a 6-method `Store` port (`taskGet`, `taskPutIfVersion`, `taskFindWaiters`, `eventAppend`, `eventPoll`, `eventGet`). Embed in Node, Bun, Workers, or native Rust; bring your own HTTP, auth, and database.
+- **Stateless Core Wasm (`~6.4 MiB`, `~2.1 MiB` gzip).** Sans-IO Rust core compiled to `wasm32-wasip1` behind a 6-method `Store` port (`taskGet`, `taskPutIfVersion`, `taskFindWaiters`, `eventAppend`, `eventPoll`, `eventGet`). Embed in Node, Bun, Workers, or native Rust; bring your own HTTP, auth, and database.
 - **Hybrid execution, zero duplicate schemas.** Single-shot tools run directly on the host (`capability`); multi-step or suspending flows run in the sandbox (`workflow`), with `Guest<typeof capabilities, typeof events>` inferring types straight from your JSON Schemas.
 - **Tenant isolation & confidentiality labels.** Every call takes a verified `Caller { subject, tenant? }`. Declarative VM-level labels (`labels`) track secrets and PII across variables, strings, and snapshots to block or redact leaks at tool returns, elicitations, capabilities, and events.
 

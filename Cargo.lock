@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "leary"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hex",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "leary-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "leary",
  "serde",

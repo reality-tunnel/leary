@@ -144,4 +144,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" release-artifacts/* --title "$TAG" --generate-notes
+          REPO: ${{ github.repository }}
+        run: gh release create "$TAG" release-artifacts/* --repo "$REPO" --title "$TAG" --generate-notes --verify-tag

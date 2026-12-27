@@ -14,6 +14,7 @@ pub(crate) const LABEL_OUTPUT_VIOLATION_KIND: &str = "LabelOutputViolation";
 const MAX_LABEL_NAME_BYTES: usize = 64;
 const MAX_FIELD_PATH_SEGMENTS: usize = 32;
 const MAX_WALK_DEPTH: usize = 256;
+const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +54,15 @@ pub struct LabelConfig {
     pub on_emit_event: SinkLabelAction,
     #[serde(default)]
     pub on_capability_call: SinkLabelAction,
+}
+
+impl LabelConfig {
+    fn allows_all_sinks(&self) -> bool {
+        self.on_tool_return == OutputLabelAction::Allow
+            && self.on_elicit == OutputLabelAction::Allow
+            && self.on_emit_event == SinkLabelAction::Allow
+            && self.on_capability_call == SinkLabelAction::Allow
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,10 +116,9 @@ pub(crate) enum SinkMode<'a> {
     ToolReturn,
     ElicitMessage,
     ElicitSchema,
+    Identifier,
     CapabilityCall { accepts: &'a BTreeSet<String> },
-    EmitEvent { accepts: &'a BTreeSet<String> },
     WaitEventFilter { accepts: &'a BTreeSet<String> },
-    WaitEventName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +126,7 @@ pub(crate) enum EnforceError {
     Denied,
     SizeLimit,
     DepthLimit,
+    InvalidValue,
 }
 
 impl LabelPolicy {
@@ -172,7 +182,38 @@ impl LabelPolicy {
                 &ev.payload_field_labels,
                 &format!("event {} payloadFieldLabels", ev.name),
             )?;
+            if let Some(props) = ev
+                .payload_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                && !props.is_empty()
+            {
+                for rule in &payload_fields {
+                    if let Some(PathSegment::Key(first)) = rule.segments.first()
+                        && !props.contains_key(first)
+                    {
+                        return Err(format!(
+                            "event {} payloadFieldLabels root property `{first}` is not in payloadSchema.properties",
+                            ev.name
+                        ));
+                    }
+                }
+            }
             let accepts: BTreeSet<String> = ev.accepts_labels.iter().cloned().collect();
+            for accepted in &accepts {
+                let global_allow = labels
+                    .get(accepted)
+                    .is_some_and(|cfg| cfg.on_emit_event == SinkLabelAction::Allow);
+                let covered_by_field = payload_fields
+                    .iter()
+                    .any(|rule| rule.labels.contains(accepted));
+                if !global_allow && !covered_by_field {
+                    return Err(format!(
+                        "event {} acceptsLabels includes `{accepted}` without a matching payloadFieldLabels rule",
+                        ev.name
+                    ));
+                }
+            }
             if !payload_fields.is_empty() || !accepts.is_empty() {
                 compiled_events.insert(
                     ev.name.clone(),
@@ -203,6 +244,10 @@ impl LabelPolicy {
         !self.labels.is_empty()
     }
 
+    pub(crate) fn is_declared(&self, name: &str) -> bool {
+        self.labels.contains_key(name)
+    }
+
     pub(crate) fn policy_hash(&self) -> &str {
         &self.policy_hash
     }
@@ -227,21 +272,52 @@ impl LabelPolicy {
             .map_or(&self.empty_accepts, |e| &e.accepts)
     }
 
-    pub(crate) fn empty_accepts(&self) -> &BTreeSet<String> {
-        &self.empty_accepts
+    pub(crate) fn capability_restricts_public_errors(&self, capability: &str) -> bool {
+        let Some(cap) = self.capabilities.get(capability) else {
+            return false;
+        };
+        !cap.returns.is_empty()
+            && self.action_for_labels(&cap.returns, SinkMode::ToolReturn)
+                != OutputLabelAction::Allow
+    }
+
+    pub(crate) fn allows_control_flow(&self, labels: &Labels) -> bool {
+        labels.iter().all(|label| {
+            self.labels
+                .get(label.as_str())
+                .is_some_and(|cfg| cfg.control_flow == ControlFlowPolicy::Allow)
+        })
     }
 
     /// Top-level payload fields of `event_name` whose labels disallow plain `events/poll` exposure.
     /// Returns `None` when a root wildcard restricts every top-level field.
     pub(crate) fn restricted_poll_fields(&self, event_name: &str) -> Option<BTreeSet<String>> {
+        self.restricted_fields_by(event_name, |lbls| {
+            self.action_for_labels(lbls, SinkMode::ToolReturn) != OutputLabelAction::Allow
+        })
+    }
+
+    /// Top-level payload fields of `event_name` whose labels disallow `controlFlow` branching
+    /// (so static `waitEvent` filters cannot probe them as an oracle).
+    /// Returns `None` when a root wildcard restricts every top-level field.
+    pub(crate) fn restricted_wait_filter_fields(
+        &self,
+        event_name: &str,
+    ) -> Option<BTreeSet<String>> {
+        self.restricted_fields_by(event_name, |lbls| !self.allows_control_flow(lbls))
+    }
+
+    fn restricted_fields_by(
+        &self,
+        event_name: &str,
+        is_restricted: impl Fn(&Labels) -> bool,
+    ) -> Option<BTreeSet<String>> {
         let mut restricted = BTreeSet::new();
         let Some(ev) = self.events.get(event_name) else {
             return Some(restricted);
         };
         for rule in &ev.payload_fields {
-            if self.action_for_labels(&rule.labels, SinkMode::ToolReturn)
-                == OutputLabelAction::Allow
-            {
+            if !is_restricted(&rule.labels) {
                 continue;
             }
             match rule.segments.first() {
@@ -256,26 +332,50 @@ impl LabelPolicy {
     }
 
     /// Runtime hook for Psychoscript control-flow and label-dropping decisions.
+    ///
+    /// Pure control-flow decisions honor `controlFlow`; label-dropping decisions (`Key`, `Builtin`,
+    /// and any future variants) abort unless every label is unrestricted across all sinks, preventing
+    /// label stripping through object property keys or unboxed built-in state (`Headers`, `Date`,
+    /// `URLSearchParams`, `DataView`, `RegExp.lastIndex`).
     pub(crate) fn check_decision(&self, decision: &Decision<'_>) -> Result<Verdict, Failure> {
-        if decision.kind == DecisionKind::Result {
-            return Ok(Verdict::Abort(Failure::new(
+        match decision.kind {
+            DecisionKind::Result => Ok(Verdict::Abort(Failure::new(
                 LABEL_OUTPUT_VIOLATION_KIND,
                 "workflow output blocked by label policy",
-            )));
-        }
-        for label in decision.labels {
-            let allowed = self
-                .labels
-                .get(label.as_str())
-                .is_some_and(|cfg| cfg.control_flow == ControlFlowPolicy::Allow);
-            if !allowed {
-                return Ok(Verdict::Abort(Failure::new(
-                    LABEL_VIOLATION_KIND,
-                    "workflow blocked by label policy",
-                )));
+            ))),
+            DecisionKind::Branch
+            | DecisionKind::Logical
+            | DecisionKind::Nullish
+            | DecisionKind::Iterate
+            | DecisionKind::MapKey
+            | DecisionKind::Sort
+            | DecisionKind::Callee
+            | DecisionKind::Throw => {
+                if self.allows_control_flow(decision.labels) {
+                    Ok(Verdict::Allow)
+                } else {
+                    Ok(Verdict::Abort(Failure::new(
+                        LABEL_VIOLATION_KIND,
+                        "workflow blocked by label policy",
+                    )))
+                }
+            }
+            DecisionKind::Key | DecisionKind::Builtin | _ => {
+                let unrestricted = decision.labels.iter().all(|label| {
+                    self.labels
+                        .get(label.as_str())
+                        .is_some_and(LabelConfig::allows_all_sinks)
+                });
+                if unrestricted {
+                    Ok(Verdict::Allow)
+                } else {
+                    Ok(Verdict::Abort(Failure::new(
+                        LABEL_VIOLATION_KIND,
+                        "workflow blocked by label policy",
+                    )))
+                }
             }
         }
-        Ok(Verdict::Allow)
     }
 
     pub(crate) fn label_capability_return(
@@ -325,7 +425,7 @@ impl LabelPolicy {
     ) -> Result<Value, EnforceError> {
         let mut budget = ByteBudget::new(max_bytes);
         let converted = self
-            .convert_host_node(value, mode, 0, &mut budget)?
+            .convert_host_node(value, mode, 0, false, &mut budget)?
             .unwrap_or(Value::Null);
         let encoded_len = serde_json::to_vec(&converted)
             .map(|v| v.len())
@@ -336,18 +436,143 @@ impl LabelPolicy {
         Ok(converted)
     }
 
-    /// Applies `ToolReturn` label enforcement to a plain JSON payload (used by direct tools and
-    /// `events/poll` where values do not enter the Psychoscript VM).
+    /// Enforces `emitEvent` policy with path-level provenance: a label authorized via `acceptsLabels`
+    /// (rather than global `onEmitEvent: "allow"`) is only accepted at paths where `payloadFieldLabels`
+    /// will re-apply that label on `events/poll` and `waitEvent`.
+    pub(crate) fn enforce_emit_event_payload(
+        &self,
+        event_name: &str,
+        value: &HostValue,
+        max_bytes: usize,
+    ) -> Result<Value, EnforceError> {
+        let (accepts, active): (&BTreeSet<String>, Vec<(&[PathSegment], &Labels)>) =
+            match self.events.get(event_name) {
+                Some(ev) => (
+                    &ev.accepts,
+                    ev.payload_fields
+                        .iter()
+                        .map(|r| (r.segments.as_slice(), &r.labels))
+                        .collect(),
+                ),
+                None => (&self.empty_accepts, Vec::new()),
+            };
+        let mut budget = ByteBudget::new(max_bytes);
+        let converted = self
+            .convert_emit_node(value, accepts, &active, &Labels::default(), 0, &mut budget)?
+            .unwrap_or(Value::Null);
+        let encoded_len = serde_json::to_vec(&converted)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if encoded_len > max_bytes {
+            return Err(EnforceError::SizeLimit);
+        }
+        Ok(converted)
+    }
+
+    /// Applies `ToolReturn` label enforcement directly on `serde_json::Value` (preserving exact
+    /// 64-bit integer precision for direct tools and `events/poll`).
     pub(crate) fn enforce_json_tool_return(
         &self,
         value: &Value,
         whole_labels: &Labels,
         field_rules: &[FieldPathRule],
-        max_bytes: usize,
     ) -> Result<Value, EnforceError> {
-        let host_val = json_to_labeled_host(value, whole_labels, field_rules)
-            .map_err(|_| EnforceError::DepthLimit)?;
-        self.enforce_host_value(&host_val, SinkMode::ToolReturn, max_bytes)
+        let active: Vec<(&[PathSegment], &Labels)> = field_rules
+            .iter()
+            .map(|r| (r.segments.as_slice(), &r.labels))
+            .collect();
+        self.enforce_json_node(value, whole_labels, &active, 0)
+    }
+
+    fn enforce_json_node(
+        &self,
+        value: &Value,
+        inherited: &Labels,
+        active: &[(&[PathSegment], &Labels)],
+        depth: usize,
+    ) -> Result<Value, EnforceError> {
+        if depth > MAX_WALK_DEPTH {
+            return Err(EnforceError::DepthLimit);
+        }
+        let mut matched = inherited.clone();
+        for (segs, lbls) in active {
+            if segs.is_empty() {
+                matched = matched.union(lbls);
+            }
+        }
+        let own_action = self.action_for_labels(&matched, SinkMode::ToolReturn);
+        if own_action == OutputLabelAction::Deny {
+            return Err(EnforceError::Denied);
+        }
+
+        // Verify no descendant path under a redacted container carries a Deny label (strictest wins).
+        if own_action == OutputLabelAction::Redact {
+            self.check_json_subtree_no_deny(value, active, depth)?;
+            return Ok(Value::String(REDACTED.to_owned()));
+        }
+
+        match value {
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (idx, item) in items.iter().enumerate() {
+                    let idx_str = idx.to_string();
+                    let next = advance_array_rules(active, &idx_str);
+                    out.push(self.enforce_json_node(item, &matched, &next, depth + 1)?);
+                }
+                Ok(Value::Array(out))
+            }
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    let next = advance_object_rules(active, k);
+                    out.insert(
+                        k.clone(),
+                        self.enforce_json_node(v, &matched, &next, depth + 1)?,
+                    );
+                }
+                Ok(Value::Object(out))
+            }
+            scalar => Ok(scalar.clone()),
+        }
+    }
+
+    fn check_json_subtree_no_deny(
+        &self,
+        value: &Value,
+        active: &[(&[PathSegment], &Labels)],
+        depth: usize,
+    ) -> Result<(), EnforceError> {
+        if depth > MAX_WALK_DEPTH {
+            return Err(EnforceError::DepthLimit);
+        }
+        for (segs, lbls) in active {
+            if segs.is_empty()
+                && self.action_for_labels(lbls, SinkMode::ToolReturn) == OutputLabelAction::Deny
+            {
+                return Err(EnforceError::Denied);
+            }
+        }
+        match value {
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let idx_str = idx.to_string();
+                    let next = advance_array_rules(active, &idx_str);
+                    if !next.is_empty() {
+                        self.check_json_subtree_no_deny(item, &next, depth + 1)?;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let next = advance_object_rules(active, k);
+                    if !next.is_empty() {
+                        self.check_json_subtree_no_deny(v, &next, depth + 1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn action_for_label(&self, label: &str, mode: SinkMode<'_>) -> OutputLabelAction {
@@ -357,16 +582,9 @@ impl LabelPolicy {
         match mode {
             SinkMode::ToolReturn => cfg.on_tool_return,
             SinkMode::ElicitMessage => cfg.on_elicit,
-            SinkMode::ElicitSchema => OutputLabelAction::Deny,
+            SinkMode::ElicitSchema | SinkMode::Identifier => OutputLabelAction::Deny,
             SinkMode::CapabilityCall { accepts } => {
                 if cfg.on_capability_call == SinkLabelAction::Allow || accepts.contains(label) {
-                    OutputLabelAction::Allow
-                } else {
-                    OutputLabelAction::Deny
-                }
-            }
-            SinkMode::EmitEvent { accepts } => {
-                if cfg.on_emit_event == SinkLabelAction::Allow || accepts.contains(label) {
                     OutputLabelAction::Allow
                 } else {
                     OutputLabelAction::Deny
@@ -375,15 +593,6 @@ impl LabelPolicy {
             SinkMode::WaitEventFilter { accepts } => {
                 if cfg.control_flow == ControlFlowPolicy::Allow
                     && (cfg.on_emit_event == SinkLabelAction::Allow || accepts.contains(label))
-                {
-                    OutputLabelAction::Allow
-                } else {
-                    OutputLabelAction::Deny
-                }
-            }
-            SinkMode::WaitEventName => {
-                if cfg.on_tool_return == OutputLabelAction::Allow
-                    && cfg.on_emit_event == SinkLabelAction::Allow
                 {
                     OutputLabelAction::Allow
                 } else {
@@ -405,11 +614,146 @@ impl LabelPolicy {
         strictest
     }
 
+    fn allows_emit_labels(
+        &self,
+        labels: &Labels,
+        accepts: &BTreeSet<String>,
+        covered_here: &Labels,
+    ) -> bool {
+        labels.iter().all(|label| {
+            let name = label.as_str();
+            let Some(cfg) = self.labels.get(name) else {
+                return false;
+            };
+            cfg.on_emit_event == SinkLabelAction::Allow
+                || (accepts.contains(name) && covered_here.contains(name))
+        })
+    }
+
+    fn convert_emit_node(
+        &self,
+        value: &HostValue,
+        accepts: &BTreeSet<String>,
+        active: &[(&[PathSegment], &Labels)],
+        inherited_covered: &Labels,
+        depth: usize,
+        budget: &mut ByteBudget,
+    ) -> Result<Option<Value>, EnforceError> {
+        if depth > MAX_WALK_DEPTH {
+            return Err(EnforceError::DepthLimit);
+        }
+        let mut covered = inherited_covered.clone();
+        for (segs, lbls) in active {
+            if segs.is_empty() {
+                covered = covered.union(lbls);
+            }
+        }
+
+        match value {
+            HostValue::Labeled(lv) => {
+                if !self.allows_emit_labels(lv.labels(), accepts, &covered) {
+                    return Err(EnforceError::Denied);
+                }
+                self.convert_emit_node(lv.value(), accepts, active, &covered, depth + 1, budget)
+            }
+            HostValue::Array(items) => {
+                budget.charge(2)?;
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        budget.charge(1)?;
+                    }
+                    let idx_str = i.to_string();
+                    let next = advance_array_rules(active, &idx_str);
+                    let v = match item {
+                        Some(elem) => self
+                            .convert_emit_node(elem, accepts, &next, &covered, depth + 1, budget)?
+                            .unwrap_or(Value::Null),
+                        None => {
+                            budget.charge(4)?;
+                            Value::Null
+                        }
+                    };
+                    out.push(v);
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            HostValue::Set(items) => {
+                budget.charge(2)?;
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        budget.charge(1)?;
+                    }
+                    let idx_str = i.to_string();
+                    let next = advance_array_rules(active, &idx_str);
+                    let v = self
+                        .convert_emit_node(item, accepts, &next, &covered, depth + 1, budget)?
+                        .unwrap_or(Value::Null);
+                    out.push(v);
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            HostValue::Object(fields) => {
+                budget.charge(2)?;
+                let mut out = Map::new();
+                for (k, v) in fields {
+                    let key = k.to_string_lossy().into_owned();
+                    let next = advance_object_rules(active, &key);
+                    match self.convert_emit_node(v, accepts, &next, &covered, depth + 1, budget)? {
+                        Some(json_v) => {
+                            budget.charge(key.len() + 3)?;
+                            out.insert(key, json_v);
+                        }
+                        None => budget.charge(4)?,
+                    }
+                }
+                Ok(Some(Value::Object(out)))
+            }
+            HostValue::Map(entries) => {
+                for (k, v) in entries {
+                    budget.charge(4)?;
+                    if !self.allows_emit_labels(&k.all_labels(), accepts, &covered)
+                        || !self.allows_emit_labels(&v.all_labels(), accepts, &covered)
+                    {
+                        return Err(EnforceError::Denied);
+                    }
+                }
+                budget.charge(2)?;
+                Ok(Some(json!({})))
+            }
+            HostValue::Error(e) | HostValue::Located(e) => {
+                if let Some(cause) = &e.cause
+                    && !self.allows_emit_labels(&cause.all_labels(), accepts, &covered)
+                {
+                    return Err(EnforceError::Denied);
+                }
+                for (_, v) in &e.fields {
+                    budget.charge(4)?;
+                    if !self.allows_emit_labels(&v.all_labels(), accepts, &covered) {
+                        return Err(EnforceError::Denied);
+                    }
+                }
+                let name = e.name.to_string_lossy().into_owned();
+                let message = e.message.to_string_lossy().into_owned();
+                budget.charge(name.len() + message.len() + 24)?;
+                Ok(Some(json!({ "name": name, "message": message })))
+            }
+            other => {
+                if !self.allows_emit_labels(&other.all_labels(), accepts, &covered) {
+                    return Err(EnforceError::Denied);
+                }
+                convert_unlabeled_leaf(other, budget)
+            }
+        }
+    }
+
     fn convert_host_node(
         &self,
         value: &HostValue,
         mode: SinkMode<'_>,
         depth: usize,
+        deny_checked: bool,
         budget: &mut ByteBudget,
     ) -> Result<Option<Value>, EnforceError> {
         if depth > MAX_WALK_DEPTH {
@@ -417,14 +761,16 @@ impl LabelPolicy {
         }
         match value {
             HostValue::Labeled(lv) => {
-                let all = value.all_labels();
-                if self.action_for_labels(&all, mode) == OutputLabelAction::Deny {
-                    return Err(EnforceError::Denied);
+                if !deny_checked {
+                    let all = value.all_labels();
+                    if self.action_for_labels(&all, mode) == OutputLabelAction::Deny {
+                        return Err(EnforceError::Denied);
+                    }
                 }
                 match self.action_for_labels(lv.labels(), mode) {
                     OutputLabelAction::Deny => Err(EnforceError::Denied),
                     OutputLabelAction::Allow => {
-                        self.convert_host_node(lv.value(), mode, depth + 1, budget)
+                        self.convert_host_node(lv.value(), mode, depth + 1, true, budget)
                     }
                     OutputLabelAction::Redact => {
                         if matches!(lv.value(), HostValue::String(_))
@@ -469,34 +815,6 @@ impl LabelPolicy {
                     }
                 }
             }
-            HostValue::Undefined
-            | HostValue::Function(_)
-            | HostValue::Durable(_)
-            | HostValue::Namespace(_)
-            | HostValue::FunctionMarker
-            | HostValue::Interrupt => Ok(None),
-            HostValue::Null => {
-                budget.charge(4)?;
-                Ok(Some(Value::Null))
-            }
-            HostValue::Bool(b) => {
-                budget.charge(if *b { 4 } else { 5 })?;
-                Ok(Some(Value::Bool(*b)))
-            }
-            HostValue::Number(n) => {
-                budget.charge(1)?;
-                let v = if n.fract() == 0.0 && n.abs() < 9.0e15 {
-                    Value::from(*n as i64)
-                } else {
-                    serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)
-                };
-                Ok(Some(v))
-            }
-            HostValue::String(s) => {
-                let owned = s.to_string_lossy().into_owned();
-                budget.charge(owned.len() + 2)?;
-                Ok(Some(Value::String(owned)))
-            }
             HostValue::Array(items) => {
                 budget.charge(2)?;
                 let mut out = Vec::with_capacity(items.len());
@@ -506,7 +824,7 @@ impl LabelPolicy {
                     }
                     let v = match item {
                         Some(elem) => self
-                            .convert_host_node(elem, mode, depth + 1, budget)?
+                            .convert_host_node(elem, mode, depth + 1, deny_checked, budget)?
                             .unwrap_or(Value::Null),
                         None => {
                             budget.charge(4)?;
@@ -525,7 +843,7 @@ impl LabelPolicy {
                         budget.charge(1)?;
                     }
                     let v = self
-                        .convert_host_node(item, mode, depth + 1, budget)?
+                        .convert_host_node(item, mode, depth + 1, deny_checked, budget)?
                         .unwrap_or(Value::Null);
                     out.push(v);
                 }
@@ -535,44 +853,62 @@ impl LabelPolicy {
                 budget.charge(2)?;
                 let mut out = Map::new();
                 for (k, v) in fields {
-                    if let Some(json_v) = self.convert_host_node(v, mode, depth + 1, budget)? {
-                        let key = k.to_string_lossy().into_owned();
-                        budget.charge(key.len() + 3)?;
-                        out.insert(key, json_v);
+                    match self.convert_host_node(v, mode, depth + 1, deny_checked, budget)? {
+                        Some(json_v) => {
+                            let key = k.to_string_lossy().into_owned();
+                            budget.charge(key.len() + 3)?;
+                            out.insert(key, json_v);
+                        }
+                        None => budget.charge(4)?,
                     }
                 }
                 Ok(Some(Value::Object(out)))
             }
             HostValue::Map(entries) => {
                 for (k, v) in entries {
-                    self.check_no_deny(k, mode)?;
-                    self.check_no_deny(v, mode)?;
+                    budget.charge(4)?;
+                    if !deny_checked {
+                        self.check_no_deny(k, mode)?;
+                        self.check_no_deny(v, mode)?;
+                    }
                 }
                 budget.charge(2)?;
                 Ok(Some(json!({})))
             }
             HostValue::Error(e) | HostValue::Located(e) => {
-                if let Some(cause) = &e.cause {
+                if !deny_checked && let Some(cause) = &e.cause {
                     self.check_no_deny(cause, mode)?;
-                }
-                for (_, v) in &e.fields {
-                    self.check_no_deny(v, mode)?;
                 }
                 let name = e.name.to_string_lossy().into_owned();
                 let message = e.message.to_string_lossy().into_owned();
                 budget.charge(name.len() + message.len() + 24)?;
-                Ok(Some(json!({ "name": name, "message": message })))
+                let mut out = Map::new();
+                out.insert("name".to_owned(), Value::String(name));
+                out.insert("message".to_owned(), Value::String(message));
+                for (k, v) in &e.fields {
+                    let key = k.to_string_lossy().into_owned();
+                    if matches!(key.as_str(), "name" | "message" | "stack" | "__proto__") {
+                        budget.charge(4)?;
+                        if !deny_checked {
+                            self.check_no_deny(v, mode)?;
+                        }
+                        continue;
+                    }
+                    match self.convert_host_node(v, mode, depth + 1, deny_checked, budget)? {
+                        Some(json_v) => {
+                            budget.charge(key.len() + 3)?;
+                            out.insert(key, json_v);
+                        }
+                        None => budget.charge(4)?,
+                    }
+                }
+                Ok(Some(Value::Object(out)))
             }
             other => {
-                self.check_no_deny(other, mode)?;
-                let Some(json_val) = other.to_json() else {
-                    return Err(EnforceError::Denied);
-                };
-                let len = serde_json::to_vec(&json_val)
-                    .map(|b| b.len())
-                    .unwrap_or(usize::MAX);
-                budget.charge(len)?;
-                Ok(Some(json_val))
+                if !deny_checked {
+                    self.check_no_deny(other, mode)?;
+                }
+                convert_unlabeled_leaf(other, budget)
             }
         }
     }
@@ -584,6 +920,134 @@ impl LabelPolicy {
         }
         Ok(())
     }
+}
+
+fn convert_unlabeled_leaf(
+    value: &HostValue,
+    budget: &mut ByteBudget,
+) -> Result<Option<Value>, EnforceError> {
+    match value {
+        HostValue::Undefined
+        | HostValue::Function(_)
+        | HostValue::Durable(_)
+        | HostValue::Namespace(_)
+        | HostValue::FunctionMarker
+        | HostValue::Interrupt => Ok(None),
+        HostValue::Null => {
+            budget.charge(4)?;
+            Ok(Some(Value::Null))
+        }
+        HostValue::Bool(b) => {
+            budget.charge(if *b { 4 } else { 5 })?;
+            Ok(Some(Value::Bool(*b)))
+        }
+        HostValue::Number(n) => {
+            budget.charge(1)?;
+            let v = if n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE_INT_F64 {
+                Value::from(*n as i64)
+            } else {
+                serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)
+            };
+            Ok(Some(v))
+        }
+        HostValue::String(s) => {
+            let owned = s.to_string_lossy().into_owned();
+            budget.charge(owned.len() + 2)?;
+            Ok(Some(Value::String(owned)))
+        }
+        HostValue::Bytes(_) | HostValue::Buffer(_) | HostValue::TypedArray(_) => {
+            Err(EnforceError::InvalidValue)
+        }
+        HostValue::Headers(entries) => {
+            budget.charge(2)?;
+            let mut map: Map<String, Value> = Map::new();
+            for (k, v) in entries {
+                let lower = k.to_ascii_lowercase();
+                budget.charge(lower.len() + v.len() + 4)?;
+                match map.get_mut(&lower) {
+                    Some(Value::String(existing)) => {
+                        existing.push_str(", ");
+                        existing.push_str(v);
+                    }
+                    _ => {
+                        map.insert(lower, Value::String(v.clone()));
+                    }
+                }
+            }
+            Ok(Some(Value::Object(map)))
+        }
+        HostValue::SearchParams(entries) => {
+            let mut encoded = String::new();
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    encoded.push('&');
+                }
+                form_urlencode(&mut encoded, k);
+                encoded.push('=');
+                form_urlencode(&mut encoded, v);
+                if encoded.len() > budget.limit {
+                    return Err(EnforceError::SizeLimit);
+                }
+            }
+            budget.charge(encoded.len() + 2)?;
+            Ok(Some(Value::String(encoded)))
+        }
+        other => {
+            let Some(json_val) = other.to_json() else {
+                return Err(EnforceError::Denied);
+            };
+            let len = serde_json::to_vec(&json_val)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            budget.charge(len)?;
+            Ok(Some(json_val))
+        }
+    }
+}
+
+fn form_urlencode(out: &mut String, input: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for b in input.bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+}
+
+fn advance_array_rules<'a>(
+    active: &[(&'a [PathSegment], &'a Labels)],
+    idx_str: &str,
+) -> Vec<(&'a [PathSegment], &'a Labels)> {
+    active
+        .iter()
+        .filter_map(|(segs, lbls)| match segs.split_first() {
+            Some((PathSegment::Wildcard, rest)) => Some((rest, *lbls)),
+            Some((PathSegment::Key(k), rest)) if k == idx_str => Some((rest, *lbls)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn advance_object_rules<'a>(
+    active: &[(&'a [PathSegment], &'a Labels)],
+    key: &str,
+) -> Vec<(&'a [PathSegment], &'a Labels)> {
+    active
+        .iter()
+        .filter_map(|(segs, lbls)| match segs.split_first() {
+            Some((PathSegment::Wildcard, rest)) => Some((rest, *lbls)),
+            Some((PathSegment::Key(seg), rest)) if seg == key => Some((rest, *lbls)),
+            _ => None,
+        })
+        .collect()
 }
 
 struct ByteBudget {
@@ -677,6 +1141,10 @@ fn parse_field_path(path: &str, context: &str) -> Result<Vec<PathSegment>, Strin
     Ok(segments)
 }
 
+fn hash_u64_len(hasher: &mut Sha256, len: usize) {
+    hasher.update((len as u64).to_le_bytes());
+}
+
 fn compute_policy_hash(
     labels: &BTreeMap<String, LabelConfig>,
     capabilities: &BTreeMap<String, CapabilityLabelPolicy>,
@@ -685,30 +1153,30 @@ fn compute_policy_hash(
     let mut hasher = Sha256::new();
     hasher.update(b"leary:labels:v1:");
     for (name, cfg) in labels {
-        hasher.update(name.len().to_le_bytes());
+        hash_u64_len(&mut hasher, name.len());
         hasher.update(name.as_bytes());
         hasher.update(serde_json::to_vec(cfg).unwrap_or_default().as_slice());
     }
     hasher.update(b":caps:");
     for (name, cap) in capabilities {
-        hasher.update(name.len().to_le_bytes());
+        hash_u64_len(&mut hasher, name.len());
         hasher.update(name.as_bytes());
         hash_labels(&mut hasher, &cap.returns);
         hash_field_rules(&mut hasher, &cap.return_fields);
-        hasher.update(cap.accepts.len().to_le_bytes());
+        hash_u64_len(&mut hasher, cap.accepts.len());
         for a in &cap.accepts {
-            hasher.update(a.len().to_le_bytes());
+            hash_u64_len(&mut hasher, a.len());
             hasher.update(a.as_bytes());
         }
     }
     hasher.update(b":events:");
     for (name, ev) in events {
-        hasher.update(name.len().to_le_bytes());
+        hash_u64_len(&mut hasher, name.len());
         hasher.update(name.as_bytes());
         hash_field_rules(&mut hasher, &ev.payload_fields);
-        hasher.update(ev.accepts.len().to_le_bytes());
+        hash_u64_len(&mut hasher, ev.accepts.len());
         for a in &ev.accepts {
-            hasher.update(a.len().to_le_bytes());
+            hash_u64_len(&mut hasher, a.len());
             hasher.update(a.as_bytes());
         }
     }
@@ -716,24 +1184,24 @@ fn compute_policy_hash(
 }
 
 fn hash_labels(hasher: &mut Sha256, labels: &Labels) {
-    hasher.update(labels.len().to_le_bytes());
+    hash_u64_len(hasher, labels.len());
     for l in labels {
         let s = l.as_str();
-        hasher.update(s.len().to_le_bytes());
+        hash_u64_len(hasher, s.len());
         hasher.update(s.as_bytes());
     }
 }
 
 fn hash_field_rules(hasher: &mut Sha256, rules: &[FieldPathRule]) {
-    hasher.update(rules.len().to_le_bytes());
+    hash_u64_len(hasher, rules.len());
     for rule in rules {
-        hasher.update(rule.segments.len().to_le_bytes());
+        hash_u64_len(hasher, rule.segments.len());
         for seg in &rule.segments {
             match seg {
                 PathSegment::Wildcard => hasher.update([0u8]),
                 PathSegment::Key(k) => {
                     hasher.update([1u8]);
-                    hasher.update(k.len().to_le_bytes());
+                    hash_u64_len(hasher, k.len());
                     hasher.update(k.as_bytes());
                 }
             }
@@ -779,14 +1247,7 @@ fn json_node_to_host(
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let idx_str = idx.to_string();
-                let next: Vec<(&[PathSegment], &Labels)> = active
-                    .iter()
-                    .filter_map(|(segs, lbls)| match segs.split_first() {
-                        Some((PathSegment::Wildcard, rest)) => Some((rest, *lbls)),
-                        Some((PathSegment::Key(k), rest)) if k == &idx_str => Some((rest, *lbls)),
-                        _ => None,
-                    })
-                    .collect();
+                let next = advance_array_rules(active, &idx_str);
                 out.push(Some(json_node_to_host(item, &next, depth + 1)?));
             }
             HostValue::Array(out)
@@ -794,14 +1255,7 @@ fn json_node_to_host(
         Value::Object(map) => {
             let mut fields = Vec::with_capacity(map.len());
             for (k, v) in map {
-                let next: Vec<(&[PathSegment], &Labels)> = active
-                    .iter()
-                    .filter_map(|(segs, lbls)| match segs.split_first() {
-                        Some((PathSegment::Wildcard, rest)) => Some((rest, *lbls)),
-                        Some((PathSegment::Key(seg), rest)) if seg == k => Some((rest, *lbls)),
-                        _ => None,
-                    })
-                    .collect();
+                let next = advance_object_rules(active, k);
                 fields.push((k.as_str().into(), json_node_to_host(v, &next, depth + 1)?));
             }
             HostValue::Object(fields)
@@ -867,6 +1321,38 @@ mod tests {
                 "expected `{bad_path}` to fail"
             );
         }
+
+        // Event acceptsLabels without matching payloadFieldLabels fails fast.
+        let unguarded_ev = EventConfig {
+            name: "ev".to_owned(),
+            description: None,
+            payload_schema: json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+            filterable: None,
+            payload_field_labels: BTreeMap::new(),
+            accepts_labels: vec!["pii".to_owned()],
+        };
+        assert!(
+            LabelPolicy::compile(&labels, &[], &[unguarded_ev])
+                .err()
+                .is_some_and(|e| e.contains("without a matching payloadFieldLabels rule"))
+        );
+
+        // Misspelled payloadFieldLabels root property fails fast when payloadSchema declares properties.
+        let mut typo_fields = BTreeMap::new();
+        typo_fields.insert("emial".to_owned(), vec!["pii".to_owned()]);
+        let typo_ev = EventConfig {
+            name: "ev".to_owned(),
+            description: None,
+            payload_schema: json!({ "type": "object", "properties": { "email": { "type": "string" } } }),
+            filterable: None,
+            payload_field_labels: typo_fields,
+            accepts_labels: Vec::new(),
+        };
+        assert!(
+            LabelPolicy::compile(&labels, &[], &[typo_ev])
+                .err()
+                .is_some_and(|e| e.contains("`emial` is not in payloadSchema.properties"))
+        );
     }
 
     #[test]
@@ -887,28 +1373,33 @@ mod tests {
         let policy = LabelPolicy::compile(&labels, &[cap], &[])?;
 
         let raw = json!({
-            "id": "cust_1",
+            "id": 9_007_199_254_740_993_i64,
             "email": "alice@example.com",
             "contacts": [{ "phone": "555-0100", "kind": "work" }],
         });
-        let hv = policy.label_capability_return("get_customer", &raw)?;
-        let redacted = policy.enforce_host_value(&hv, SinkMode::ToolReturn, 4096);
+        let cap_policy = policy.capability("get_customer").ok_or("missing cap")?;
+        let direct_redacted = policy
+            .enforce_json_tool_return(&raw, &cap_policy.returns, &cap_policy.return_fields)
+            .map_err(|e| format!("{e:?}"))?;
         assert_eq!(
-            redacted,
-            Ok(json!({
-                "id": "cust_1",
+            direct_redacted,
+            json!({
+                "id": 9_007_199_254_740_993_i64,
                 "email": "[REDACTED]",
                 "contacts": [{ "phone": "[REDACTED]", "kind": "work" }],
-            }))
+            })
         );
 
         let with_secret = json!({
             "email": "alice@example.com",
             "nested": { "token": "sk_live_123" },
         });
-        let hv_secret = policy.label_capability_return("get_customer", &with_secret)?;
         assert_eq!(
-            policy.enforce_host_value(&hv_secret, SinkMode::ToolReturn, 4096),
+            policy.enforce_json_tool_return(
+                &with_secret,
+                &cap_policy.returns,
+                &cap_policy.return_fields,
+            ),
             Err(EnforceError::Denied)
         );
         Ok(())

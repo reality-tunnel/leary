@@ -188,7 +188,13 @@ export type ControlFlowPolicy = "deny" | "allow";
 export type OutputLabelAction = "deny" | "redact" | "allow";
 export type SinkLabelAction = "deny" | "allow";
 
-/** Confidentiality policy for a declared data label (defaults fail closed to `"deny"`). */
+/**
+ * Confidentiality policy for a declared data label (defaults fail closed to `"deny"`).
+ *
+ * Designed for developer-authored workflows to block accidental exfiltration and explicit flows
+ * (full protection against adversarial built-in/operator exception oracles tracks upstream
+ * `psychoscript` error-labeling support).
+ */
 export interface LabelConfig {
   readonly controlFlow?: ControlFlowPolicy;
   readonly onToolReturn?: OutputLabelAction;

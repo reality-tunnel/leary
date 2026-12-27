@@ -2391,3 +2391,220 @@ test("confidentiality labels redact partial strings, block secret exfiltration, 
     | undefined;
   assert.deepEqual(polledEvents?.[0]?.data, { ticketId: "INC-7", actorEmail: "[REDACTED]" });
 });
+
+test("confidentiality labels block stripping, provenance bypass, filter oracles, and preflight bombs in Wasm", async () => {
+  const wasm = await loadTestWasm();
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+
+  // Startup rejects unguarded event acceptsLabels and misspelled payloadFieldLabels properties.
+  await assert.rejects(
+    createLeary({
+      name: "bad-accepts",
+      version: "0.1.0",
+      wasm,
+      labels: { pii: { onToolReturn: "redact" } },
+      events: {
+        ev: {
+          payload: { type: "object", properties: { email: { type: "string" } } },
+          acceptsLabels: ["pii"],
+        },
+      },
+    }),
+    /without a matching payloadFieldLabels rule/,
+  );
+
+  const caps = {
+    get_customer: capability({
+      input: { type: "object" },
+      returnFieldLabels: { email: ["pii"] },
+      handler: () => ({ id: "c1", email: "alice@example.com" }),
+    }),
+    failing_secret: capability({
+      input: { type: "object" },
+      returnsLabels: ["secret"],
+      handler: () => {
+        throw new LearyError("secret leak sk_live_999");
+      },
+    }),
+  };
+
+  const events = defineEvents({
+    "ticket.updated": {
+      payload: {
+        type: "object",
+        properties: {
+          ticketId: { type: "string" },
+          actorEmail: { type: "string" },
+          secretNote: { type: "string" },
+        },
+        required: ["ticketId"],
+      },
+      payloadFieldLabels: { actorEmail: ["pii"], secretNote: ["secret"] },
+      acceptsLabels: ["pii"],
+    },
+  });
+
+  type G = Guest<typeof caps, typeof events>;
+  const store = new InMemoryStore();
+  const leary = await createLeary({
+    name: "labels-hardening-wasm",
+    version: "0.1.0",
+    wasm,
+    store,
+    labels: {
+      secret: { controlFlow: "deny" },
+      pii: { controlFlow: "allow", onToolReturn: "redact", onElicit: "redact" },
+    },
+    capabilities: caps,
+    events,
+    tools: {
+      failing_secret: { capability: "failing_secret" },
+      strip_key: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          return Object.keys({ [c.email]: 1 });
+        },
+      }),
+      strip_headers: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          const h = new Headers();
+          h.set("x-a", c.email);
+          return h.get("x-a");
+        },
+      }),
+      emit_unlabeled_field: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          await g.emitEvent("ticket.updated", { ticketId: c.email, actorEmail: "plain" });
+          return { ok: true };
+        },
+      }),
+      wait_secret_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          await g.waitEvent("ticket.updated", { secretNote: "guess" });
+          return { matched: true };
+        },
+      }),
+      bytes_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          return new Uint8Array(10_000_000);
+        },
+      }),
+      dag_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          let x: Record<string, unknown> = { a: 1, b: 2 };
+          for (let i = 0; i < 21; i++) x = { a: x, b: x };
+          return x;
+        },
+      }),
+      healthy_parity: workflow({
+        input: { type: "object" },
+        async run(_i, g: G) {
+          const c = await g.call("get_customer", {});
+          return {
+            email: c.email,
+            setVal: new Set([1, 2]),
+            params: new URLSearchParams([["k", "a b"]]),
+            toJson: { hidden: "x", toJSON: () => ({ ok: true }) },
+            nested: { p: Promise.resolve(7) },
+          };
+        },
+      }),
+    },
+  });
+
+  const callTool = async (id: number, name: string) =>
+    (await leary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: {}, _meta: TASKS_META },
+    })) as Record<string, unknown>;
+
+  const resultText = (res: Record<string, unknown>): string => {
+    const r = res["result"] as { content?: Array<{ text?: string }> } | undefined;
+    return r?.content?.[0]?.text ?? "";
+  };
+
+  // returnsLabels capability public error is redacted to "capability failed".
+  const secErr = await callTool(1, "failing_secret");
+  assert.equal((secErr["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(secErr), "capability failed");
+
+  // Key and Builtin label stripping fail closed in Wasm.
+  for (const [id, tool] of [
+    [2, "strip_key"],
+    [3, "strip_headers"],
+  ] as const) {
+    const res = await callTool(id, tool);
+    assert.equal((res["result"] as Record<string, unknown>)["isError"], true);
+    assert.equal(resultText(res), "workflow blocked by label policy");
+  }
+
+  // Event emit provenance blocks putting PII into unlabeled ticketId.
+  const emitRes = await callTool(4, "emit_unlabeled_field");
+  assert.equal((emitRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(emitRes), "event emission blocked by label policy");
+
+  // waitEvent blocks static filters on controlFlow: "deny" event fields.
+  const oracleRes = await callTool(5, "wait_secret_oracle");
+  assert.equal((oracleRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(oracleRes), "waitEvent filter does not match event inputSchema");
+
+  // Preflight rejects typed-array and shared-DAG bombs cleanly without trapping or poisoning Wasm.
+  const bytesRes = await callTool(6, "bytes_bomb");
+  assert.equal((bytesRes["result"] as Record<string, unknown>)["isError"], true);
+  const dagRes = await callTool(7, "dag_bomb");
+  assert.equal((dagRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(dagRes), "workflow output exceeded size limit");
+
+  // Same Wasm instance remains healthy and preserves plain-mode parity.
+  const okRes = await callTool(8, "healthy_parity");
+  assert.equal((okRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((okRes["result"] as Record<string, unknown>)["structuredContent"], {
+    email: "[REDACTED]",
+    setVal: [1, 2],
+    params: "k=a+b",
+    toJson: { ok: true },
+    nested: { p: 7 },
+  });
+
+  // events/poll skips deny-labeled events without wedging cursor.
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "T-1",
+    actorEmail: "a@example.com",
+  });
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "T-2",
+    secretNote: "classified",
+  });
+  await leary.ingestEvent({ tenant: "acme" }, "ticket.updated", {
+    ticketId: "T-3",
+    actorEmail: "b@example.com",
+  });
+  const poll = await leary.handleRequest(alice, {
+    jsonrpc: "2.0",
+    id: 9,
+    method: "events/poll",
+    params: { name: "ticket.updated", cursor: "0" },
+  });
+  const pollResult = poll?.["result"] as {
+    events: Array<{ data: unknown }>;
+    cursor: string;
+  };
+  assert.deepEqual(
+    pollResult.events.map((e) => e.data),
+    [
+      { ticketId: "T-1", actorEmail: "[REDACTED]" },
+      { ticketId: "T-3", actorEmail: "[REDACTED]" },
+    ],
+  );
+  assert.equal(pollResult.cursor, "3");
+});

@@ -500,8 +500,11 @@ impl Engine {
             }
             let poll_filter_schema =
                 strip_restricted_filter_properties(&filter_schema, restricted_poll.as_ref());
+            let restricted_wait = label_policy.restricted_wait_filter_fields(&ev.name);
+            let wait_filter_schema =
+                strip_restricted_filter_properties(&filter_schema, restricted_wait.as_ref());
             let filter_validator =
-                compile_schema(&filter_schema, &format!("event {} filter", ev.name))?;
+                compile_schema(&wait_filter_schema, &format!("event {} filter", ev.name))?;
             let poll_filter_validator = compile_schema(
                 &poll_filter_schema,
                 &format!("event {} poll filter", ev.name),
@@ -913,10 +916,17 @@ impl Engine {
             PendingStep::DirectTool { rpc_id, capability } => match result {
                 EffectResult::Capability { ok, value } => {
                     if !ok {
-                        let payload = Value::String(sanitize_error(&value_to_message(&value)));
+                        let msg = if self
+                            .label_policy
+                            .capability_restricts_public_errors(&capability)
+                        {
+                            "capability failed".to_owned()
+                        } else {
+                            sanitize_error(&value_to_message(&value))
+                        };
                         return StepOutput::done(json_rpc_result(
                             rpc_id,
-                            call_tool_result(payload, true),
+                            call_tool_result(Value::String(msg), true),
                         ));
                     }
                     let (payload, is_err) = if let Some(cap_labels) =
@@ -927,14 +937,17 @@ impl Engine {
                             &value,
                             &cap_labels.returns,
                             &cap_labels.return_fields,
-                            usize::MAX,
                         ) {
                             Ok(sanitized) => (sanitized, false),
                             Err(EnforceError::Denied) => (
                                 Value::String("tool output blocked by label policy".to_owned()),
                                 true,
                             ),
-                            Err(EnforceError::SizeLimit | EnforceError::DepthLimit) => (
+                            Err(
+                                EnforceError::SizeLimit
+                                | EnforceError::DepthLimit
+                                | EnforceError::InvalidValue,
+                            ) => (
                                 Value::String("tool output exceeded limits".to_owned()),
                                 true,
                             ),
@@ -1045,7 +1058,7 @@ impl Engine {
                 EffectResult::EventsPolled {
                     mut events,
                     cursor,
-                    truncated,
+                    mut truncated,
                     has_more,
                     invalid_cursor,
                 } => {
@@ -1060,30 +1073,39 @@ impl Engine {
                         && ev_labels.has_payload_labels()
                     {
                         let empty = psychoscript::Labels::default();
-                        for ev in &mut events {
+                        let mut filtered = Vec::with_capacity(events.len());
+                        let mut total_bytes = 0usize;
+                        for mut ev in events {
                             match self.label_policy.enforce_json_tool_return(
                                 &ev.data,
                                 &empty,
                                 &ev_labels.payload_fields,
-                                usize::MAX,
                             ) {
-                                Ok(sanitized) => ev.data = sanitized,
-                                Err(EnforceError::Denied) => {
-                                    return StepOutput::done(json_rpc_error(
-                                        rpc_id,
-                                        ERR_INTERNAL,
-                                        "event output blocked by label policy",
-                                    ));
+                                Ok(sanitized) => {
+                                    ev.data = sanitized;
+                                    let item_bytes = serde_json::to_vec(&ev)
+                                        .map(|b| b.len())
+                                        .unwrap_or(usize::MAX);
+                                    if total_bytes.saturating_add(item_bytes)
+                                        > self.max_event_poll_bytes
+                                    {
+                                        truncated = true;
+                                        continue;
+                                    }
+                                    total_bytes = total_bytes.saturating_add(item_bytes);
+                                    filtered.push(ev);
                                 }
-                                Err(EnforceError::SizeLimit | EnforceError::DepthLimit) => {
-                                    return StepOutput::done(json_rpc_error(
-                                        rpc_id,
-                                        ERR_INTERNAL,
-                                        "event output exceeded limits",
-                                    ));
+                                Err(EnforceError::Denied) => {}
+                                Err(
+                                    EnforceError::SizeLimit
+                                    | EnforceError::DepthLimit
+                                    | EnforceError::InvalidValue,
+                                ) => {
+                                    truncated = true;
                                 }
                             }
                         }
+                        events = filtered;
                     }
                     StepOutput::done(json_rpc_result(
                         rpc_id,
@@ -2058,12 +2080,10 @@ impl Engine {
                                 "workflow exceeded validation error limit",
                             );
                         }
-                        match state.session.resume(
-                            false,
-                            &Value::String(sanitize_error(&format!(
-                                "unknown event type: {event_name}"
-                            ))),
-                        ) {
+                        match state
+                            .session
+                            .resume(false, &Value::String("unknown event type".to_owned()))
+                        {
                             Ok(next) => {
                                 turn = next;
                                 continue;
@@ -2155,12 +2175,10 @@ impl Engine {
                                 "workflow exceeded validation error limit",
                             );
                         }
-                        match state.session.resume(
-                            false,
-                            &Value::String(sanitize_error(&format!(
-                                "unknown event type: {event_name}"
-                            ))),
-                        ) {
+                        match state
+                            .session
+                            .resume(false, &Value::String("unknown event type".to_owned()))
+                        {
                             Ok(next) => {
                                 turn = next;
                                 continue;
@@ -2176,7 +2194,7 @@ impl Engine {
                         .as_ref()
                         .is_some_and(|f| !ev.filter_validator.is_valid(f))
                     {
-                        format!("waitEvent filter does not match {event_name} inputSchema")
+                        "waitEvent filter does not match event inputSchema".to_owned()
                     } else {
                         let snapshot_b64 = match state.session.save() {
                             Ok(bytes) => BASE64.encode(bytes),
@@ -2398,7 +2416,15 @@ impl Engine {
                         self.resume_workflow_ok(state, &value)
                     }
                 } else {
-                    self.resume_workflow_with_error(state, &value_to_message(&value))
+                    let msg = if self
+                        .label_policy
+                        .capability_restricts_public_errors(&capability)
+                    {
+                        "capability failed".to_owned()
+                    } else {
+                        value_to_message(&value)
+                    };
+                    self.resume_workflow_with_error(state, &msg)
                 }
             }
             (
@@ -2759,11 +2785,11 @@ impl Engine {
             return if for_direct_tool {
                 Ok(())
             } else {
-                Err(format!("capability not allowed: {capability}"))
+                Err("capability not allowed".to_owned())
             };
         };
         if !for_direct_tool && !cap.workflow_callable {
-            return Err(format!("capability not allowed: {capability}"));
+            return Err("capability not allowed".to_owned());
         }
         if let Some(validator) = &cap.input_validator
             && !validator.is_valid(args)

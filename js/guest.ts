@@ -88,11 +88,18 @@ export interface GuestCapability {
 export interface EventDefinition {
   readonly description?: string;
   readonly payload?: Schema;
-  /** Payload properties usable in `events/poll` arguments and `waitEvent` filters (default: all). */
+  /**
+   * Payload properties usable in `events/poll` arguments and `waitEvent` filters (default: all
+   * properties not restricted by `payloadFieldLabels`; `events/poll` omits fields whose label
+   * disallows tool return and `waitEvent` omits fields with `controlFlow: "deny"`).
+   */
   readonly filterable?: readonly string[];
   /** Dot/wildcard field paths on incoming event payloads to label (e.g. `{ actorEmail: ["pii"] }`). */
   readonly payloadFieldLabels?: Readonly<Record<string, readonly string[]>>;
-  /** Labels allowed to flow into emitted events of this type. */
+  /**
+   * Labels allowed to flow into emitted events of this type; each non-globally-allowed label must
+   * have a matching `payloadFieldLabels` rule and may only be emitted into those labeled paths.
+   */
   readonly acceptsLabels?: readonly string[];
 }
 

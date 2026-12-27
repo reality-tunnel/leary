@@ -16,6 +16,7 @@
   },
   "files": [
     "dist",
+    "skills",
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "README.md"

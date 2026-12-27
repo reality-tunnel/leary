@@ -131,6 +131,7 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
         default_stream_heartbeat_ms: 30_000,
         min_stream_heartbeat_ms: 1_000,
         max_stream_heartbeat_ms: 60_000,
+        webhooks: Default::default(),
     })
 }
 

@@ -171,11 +171,15 @@ const leary = await createLeary({
 - Use `returnsLabels` to label an entire capability result, or `returnFieldLabels` / `payloadFieldLabels` for dot/wildcard field paths (`*` matches one segment).
 - Capabilities returning labeled values with restricted sinks redact even `LearyError` messages to `"capability failed"` so error text cannot bypass labels.
 
-### Events (`events/list`, `events/poll`, `events/stream`)
+### Events (`events/list`, `events/poll`, `events/stream`, `events/subscribe`)
 
-- Declare events with `defineEvents(...)`, setting `delivery: ["poll", "push"]` (defaults to `["poll"]`) and optional `title` / `description`.
-- `createHttpHandler` serves `events/stream` as `text/event-stream` SSE (`notifications/events/{active,event,heartbeat,error,terminated}`) and enforces `Mcp-Name` on `events/poll` and `events/stream` (`-32020 HeaderMismatch` on missing/mismatched headers). Use `onStreamOpen` to close streams on shutdown or call `terminate(...)` on access revocation.
+- Declare events with `defineEvents(...)`, setting `delivery: ["poll", "push", "webhook"]` (defaults to `["poll"]`) and optional `title` / `description`.
+- `createHttpHandler` serves `events/stream` as `text/event-stream` SSE (`notifications/events/{active,event,heartbeat,error,terminated}`) and enforces `Mcp-Name` on `events/poll`, `events/stream`, `events/subscribe`, and `events/unsubscribe` (`-32020 HeaderMismatch` on missing/mismatched headers). Use `onStreamOpen` to close streams on shutdown or call `terminate(...)` on access revocation.
 - Programmatic hosts can call `leary.openEventStream(caller, request, { signal })` directly; set `streamPollIntervalMs` when sibling processes append events to a shared store.
+- **Outbound webhooks (`"webhook"` delivery):**
+  - Requires a `WebhookSubscriptionStore` (`InMemoryStore` implements both `LearyStore` and `WebhookSubscriptionStore`; pass `subscriptionStore` if your custom `LearyStore` keeps subscriptions separate).
+  - Node and Bun default to `createNodeWebhookDeliverer()`, which validates resolved IPs at delivery time against IANA special-purpose blocklists, pins TLS connections to the validated IP with original `Host` + SNI, disables redirects, and bounds timeouts/response size. On Cloudflare Workers or custom transports, pass your own `deliverWebhook`.
+  - Configure `webhooks: { allowedUrlPrefixes, requireAllowlist, allowNoExpiry, defaultTtlMs, maxTtlMs, secretRotationGraceMs, ... }` as needed; use `onWebhookDispatch` + `leary.dispatchWebhooks(scope, eventId)` to offload delivery to a queue, `leary.terminateWebhookSubscription(subId, error)` on access revocation, and `leary.flushWebhooks()` / `leary.closeWebhooks()` on shutdown.
 
 ### Implementing a durable `LearyStore`
 

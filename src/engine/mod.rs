@@ -8,11 +8,18 @@ mod host;
 mod requests;
 mod steps;
 mod wakes;
+mod webhooks;
 mod workflow;
 
-pub use config::{CapabilityConfig, ConfigError, EventConfig, ServerConfig, ToolConfig, ToolKind};
+pub use config::{
+    CapabilityConfig, ConfigError, EventConfig, ServerConfig, ToolConfig, ToolKind, WebhookConfig,
+};
 pub use effect::{CapabilityError, Effect, EffectResult, StepOutput};
-pub use host::{execute_store_effect, run_in_memory};
+pub use host::{execute_store_effect, execute_subscription_effect, run_in_memory};
+
+pub(crate) fn canonical_json_str(value: &Value) -> String {
+    canonical::canonical_json(value)
+}
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,7 +40,7 @@ use crate::store::{
 };
 use crate::time::format_iso8601;
 use crate::vm::VmLimits;
-use compile::{CompiledCapability, CompiledEvent, CompiledTool};
+use compile::{CompiledCapability, CompiledEvent, CompiledTool, CompiledWebhookConfig};
 use errors::{rejected, sanitize_error, value_to_message};
 use steps::PendingStep;
 use wakes::{WakeLoop, WakeOrigin, WakeToken};
@@ -56,6 +63,7 @@ pub struct Engine {
     default_stream_heartbeat_ms: u64,
     min_stream_heartbeat_ms: u64,
     max_stream_heartbeat_ms: u64,
+    webhooks: CompiledWebhookConfig,
     tools: BTreeMap<String, CompiledTool>,
     capabilities: HashMap<String, CompiledCapability>,
     events: BTreeMap<String, CompiledEvent>,
@@ -174,6 +182,26 @@ impl Engine {
                     "Unsupported",
                     json!({ "feature": "deliveryMode", "value": "push" }),
                 ))
+            }
+            "events/subscribe" => {
+                if self.events.is_empty() {
+                    return StepOutput::done(json_rpc_error(
+                        rpc_id,
+                        ERR_METHOD_NOT_FOUND,
+                        "method not found",
+                    ));
+                }
+                self.start_event_subscribe(rpc_id, caller, params, now_ms)
+            }
+            "events/unsubscribe" => {
+                if self.events.is_empty() {
+                    return StepOutput::done(json_rpc_error(
+                        rpc_id,
+                        ERR_METHOD_NOT_FOUND,
+                        "method not found",
+                    ));
+                }
+                self.start_event_unsubscribe(rpc_id, caller, params, now_ms)
             }
             _ => StepOutput::done(json_rpc_error(
                 rpc_id,
@@ -717,21 +745,136 @@ impl Engine {
                 *wake,
                 result,
             ),
+
+            PendingStep::WebhookSubscribeLoad(state) => {
+                self.handle_webhook_subscribe_loaded(*state, result)
+            }
+
+            PendingStep::WebhookSubscribeVerifyCheck(state) => {
+                self.handle_webhook_subscribe_verify_checked(*state, result)
+            }
+
+            PendingStep::WebhookSubscribeVerifyPost { state, nonce } => {
+                self.handle_webhook_subscribe_verify_posted(*state, nonce, result)
+            }
+
+            PendingStep::WebhookSubscribeVerifyStored(state) => {
+                self.handle_webhook_subscribe_verify_stored(*state, result)
+            }
+
+            PendingStep::WebhookSubscribeInitialPoll(state) => {
+                self.handle_webhook_subscribe_initial_polled(*state, result)
+            }
+
+            PendingStep::WebhookSubscribeRefreshPoll { state, existing } => {
+                self.handle_webhook_subscribe_refresh_polled(*state, *existing, result)
+            }
+
+            PendingStep::WebhookSubscribePersist(reply) => {
+                self.handle_webhook_subscribe_persisted(*reply, result)
+            }
+
+            PendingStep::WebhookUnsubscribeLoad {
+                rpc_id,
+                caller,
+                sub_id,
+                now_ms,
+            } => self.handle_webhook_unsubscribe_loaded(rpc_id, caller, sub_id, now_ms, result),
+
+            PendingStep::WebhookUnsubscribeDelete { rpc_id } => {
+                self.handle_webhook_unsubscribe_deleted(rpc_id, result)
+            }
+
+            PendingStep::WebhookDispatchEvent {
+                scope,
+                event_id,
+                after_id,
+                now_ms,
+            } => self.handle_webhook_dispatch_event(scope, event_id, after_id, now_ms, result),
+
+            PendingStep::WebhookDispatchSubs {
+                stored,
+                sanitized_data,
+                after_id,
+                limit,
+                now_ms,
+            } => self.handle_webhook_dispatch_subs(
+                stored,
+                sanitized_data,
+                after_id,
+                limit,
+                now_ms,
+                result,
+            ),
+
+            PendingStep::WebhookReplayLoad {
+                after_cursor,
+                max_age_ms,
+                now_ms,
+            } => self.handle_webhook_replay_loaded(after_cursor, max_age_ms, now_ms, result),
+
+            PendingStep::WebhookReplayPoll {
+                subscription,
+                after_cursor,
+                now_ms,
+            } => self.handle_webhook_replay_polled(*subscription, after_cursor, now_ms, result),
+
+            PendingStep::WebhookResignLoad {
+                webhook_id,
+                body,
+                now_ms,
+            } => self.handle_webhook_resign_loaded(webhook_id, body, now_ms, result),
+
+            PendingStep::WebhookOutcomeLoad {
+                event_cursor,
+                status,
+                error,
+                attempt,
+                now_ms,
+            } => self.handle_webhook_outcome_loaded(
+                event_cursor,
+                status,
+                error,
+                attempt,
+                now_ms,
+                result,
+            ),
+
+            PendingStep::WebhookOutcomePersist {
+                retry,
+                retry_delay_ms,
+                suspended,
+            } => self.handle_webhook_outcome_persisted(retry, retry_delay_ms, suspended, result),
+
+            PendingStep::WebhookTerminateLoad {
+                code,
+                message,
+                data,
+                now_ms,
+            } => self.handle_webhook_terminate_loaded(code, message, data, now_ms, result),
+
+            PendingStep::WebhookTerminateDelete { delivery } => {
+                self.handle_webhook_terminate_deleted(delivery, result)
+            }
         }
     }
 
     fn park(&mut self, step: PendingStep, effect: Effect) -> StepOutput {
-        const MAX_ACTIVE_STREAM_STEPS: usize = 4_096;
-        if step.is_stream_step() {
-            let active_stream = self.pending.values().filter(|s| s.is_stream_step()).count();
-            if active_stream >= MAX_ACTIVE_STREAM_STEPS {
+        const MAX_ACTIVE_BACKGROUND_STEPS: usize = 4_096;
+        if step.is_background_step() {
+            let active_bg = self
+                .pending
+                .values()
+                .filter(|s| s.is_background_step())
+                .count();
+            if active_bg >= MAX_ACTIVE_BACKGROUND_STEPS {
                 return StepOutput::done(step.busy_response());
             }
         } else {
             let active_general = self
                 .pending
                 .values()
-                .filter(|s| !s.is_stream_step())
+                .filter(|s| !s.is_background_step())
                 .count();
             if active_general >= self.max_active_steps {
                 return StepOutput::done(step.busy_response());
@@ -743,7 +886,7 @@ impl Engine {
         StepOutput::NeedEffect { step_id, effect }
     }
 
-    fn filter_polled_events(
+    pub(super) fn filter_polled_events(
         &self,
         event_name: &str,
         events: Vec<EventRecord>,
@@ -836,15 +979,18 @@ impl Engine {
     }
 }
 
-struct FilteredEvents {
-    events: Vec<EventRecord>,
-    event_cursors: Vec<String>,
-    cursor: String,
-    truncated: bool,
-    has_more: bool,
+pub(super) struct FilteredEvents {
+    pub(super) events: Vec<EventRecord>,
+    pub(super) event_cursors: Vec<String>,
+    pub(super) cursor: String,
+    pub(super) truncated: bool,
+    pub(super) has_more: bool,
 }
 
-fn compute_active_cursor(after_cursor: Option<&str>, filtered: &FilteredEvents) -> String {
+pub(super) fn compute_active_cursor(
+    after_cursor: Option<&str>,
+    filtered: &FilteredEvents,
+) -> String {
     let Some(req_cursor) = after_cursor else {
         return filtered.cursor.clone();
     };

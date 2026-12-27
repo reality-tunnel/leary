@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::config::{de_some, unwrap_non_null_default};
+use crate::mcp::WebhookErrorCategory;
 use crate::store::{
     Caller, EventAppendInput, EventAppended, EventRecord, EventScope, StoredEvent, TaskRecord,
-    WaiterPage,
+    WaiterPage, WebhookSubscriptionPage, WebhookSubscriptionRecord,
 };
 
 /// Capability failure classification so internal host exceptions never leak across the boundary.
@@ -77,6 +80,44 @@ pub enum Effect {
         #[serde(rename = "idempotencyKey")]
         idempotency_key: String,
     },
+    SubscriptionGet {
+        id: String,
+    },
+    SubscriptionPut {
+        subscription: Box<WebhookSubscriptionRecord>,
+        #[serde(rename = "maxPerCaller")]
+        max_per_caller: usize,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
+    },
+    SubscriptionDelete {
+        id: String,
+    },
+    SubscriptionFindMatching {
+        #[serde(rename = "eventName")]
+        event_name: String,
+        scope: EventScope,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
+        limit: usize,
+        #[serde(rename = "afterId", default, skip_serializing_if = "Option::is_none")]
+        after_id: Option<String>,
+    },
+    VerificationGet {
+        key: String,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
+    },
+    VerificationPut {
+        key: String,
+        #[serde(rename = "verifiedUntilMs")]
+        verified_until_ms: u64,
+    },
+    WebhookPost {
+        url: String,
+        headers: BTreeMap<String, String>,
+        body: String,
+    },
 }
 
 /// Host's reply to an [`Effect`].
@@ -114,6 +155,28 @@ pub enum EffectResult {
         ok: bool,
         value: Value,
     },
+    Subscription {
+        subscription: Option<Box<WebhookSubscriptionRecord>>,
+    },
+    SubscriptionPut {
+        ok: bool,
+    },
+    SubscriptionDeleted {
+        deleted: bool,
+    },
+    Subscriptions(WebhookSubscriptionPage),
+    Verification {
+        verified: bool,
+    },
+    VerificationStored,
+    WebhookResponse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<WebhookErrorCategory>,
+    },
 }
 
 impl<'de> Deserialize<'de> for EffectResult {
@@ -148,6 +211,20 @@ impl<'de> Deserialize<'de> for EffectResult {
             invalid_cursor: Option<Option<bool>>,
             #[serde(default, deserialize_with = "de_some")]
             value: Option<Value>,
+            #[serde(default)]
+            subscription: Option<Box<WebhookSubscriptionRecord>>,
+            #[serde(default)]
+            deleted: Option<bool>,
+            #[serde(default)]
+            subscriptions: Option<Vec<WebhookSubscriptionRecord>>,
+            #[serde(default)]
+            verified: Option<bool>,
+            #[serde(default)]
+            status: Option<u16>,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            error: Option<WebhookErrorCategory>,
         }
 
         let raw = RawEffectResult::deserialize(deserializer)?;
@@ -196,6 +273,36 @@ impl<'de> Deserialize<'de> for EffectResult {
                     .value
                     .ok_or_else(|| serde::de::Error::missing_field("value"))?,
             }),
+            "subscription" => Ok(Self::Subscription {
+                subscription: raw.subscription,
+            }),
+            "subscription_put" => Ok(Self::SubscriptionPut {
+                ok: raw
+                    .ok
+                    .ok_or_else(|| serde::de::Error::missing_field("ok"))?,
+            }),
+            "subscription_deleted" => Ok(Self::SubscriptionDeleted {
+                deleted: raw
+                    .deleted
+                    .ok_or_else(|| serde::de::Error::missing_field("deleted"))?,
+            }),
+            "subscriptions" => Ok(Self::Subscriptions(WebhookSubscriptionPage {
+                subscriptions: raw
+                    .subscriptions
+                    .ok_or_else(|| serde::de::Error::missing_field("subscriptions"))?,
+                has_more: unwrap_non_null_default(raw.has_more, "hasMore")?,
+            })),
+            "verification" => Ok(Self::Verification {
+                verified: raw
+                    .verified
+                    .ok_or_else(|| serde::de::Error::missing_field("verified"))?,
+            }),
+            "verification_stored" => Ok(Self::VerificationStored),
+            "webhook_response" => Ok(Self::WebhookResponse {
+                status: raw.status,
+                body: raw.body,
+                error: raw.error,
+            }),
             other => Err(serde::de::Error::unknown_variant(
                 other,
                 &[
@@ -206,6 +313,13 @@ impl<'de> Deserialize<'de> for EffectResult {
                     "event",
                     "events_polled",
                     "capability",
+                    "subscription",
+                    "subscription_put",
+                    "subscription_deleted",
+                    "subscriptions",
+                    "verification",
+                    "verification_stored",
+                    "webhook_response",
                 ],
             )),
         }

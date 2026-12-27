@@ -159,6 +159,24 @@ fn collect_abort_state(
         | PendingStep::EventStreamPoll { .. }
         | PendingStep::IngestAppend { .. }
         | PendingStep::ContinueGet { .. }
-        | PendingStep::IngestFindWaiters { .. } => (None, Vec::new(), Vec::new()),
+        | PendingStep::IngestFindWaiters { .. }
+        | PendingStep::WebhookSubscribeLoad(_)
+        | PendingStep::WebhookSubscribeVerifyCheck(_)
+        | PendingStep::WebhookSubscribeVerifyPost { .. }
+        | PendingStep::WebhookSubscribeVerifyStored(_)
+        | PendingStep::WebhookSubscribeInitialPoll(_)
+        | PendingStep::WebhookSubscribeRefreshPoll { .. }
+        | PendingStep::WebhookSubscribePersist(_)
+        | PendingStep::WebhookUnsubscribeLoad { .. }
+        | PendingStep::WebhookUnsubscribeDelete { .. }
+        | PendingStep::WebhookDispatchEvent { .. }
+        | PendingStep::WebhookDispatchSubs { .. }
+        | PendingStep::WebhookReplayLoad { .. }
+        | PendingStep::WebhookReplayPoll { .. }
+        | PendingStep::WebhookResignLoad { .. }
+        | PendingStep::WebhookOutcomeLoad { .. }
+        | PendingStep::WebhookOutcomePersist { .. }
+        | PendingStep::WebhookTerminateLoad { .. }
+        | PendingStep::WebhookTerminateDelete { .. } => (None, Vec::new(), Vec::new()),
     }
 }

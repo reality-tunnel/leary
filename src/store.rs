@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::mcp::{TaskStatus, elicit_input_request};
+use crate::mcp::{TaskStatus, WebhookErrorCategory, elicit_input_request};
 
 const MAX_IDENTITY_BYTES: usize = 512;
 
@@ -379,6 +379,88 @@ pub trait Store {
     fn event_get(&self, scope: &EventScope, event_id: &str) -> Option<StoredEvent>;
 }
 
+/// Persisted webhook subscription state for `events/subscribe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookSubscriptionRecord {
+    pub id: String,
+    pub caller: Caller,
+    pub scope: EventScope,
+    pub event_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
+    pub url: String,
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret_until_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    /// `None` means no expiry (`refreshBefore: null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// Safe-to-persist cursor watermark.
+    pub cursor: String,
+    pub active: bool,
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<WebhookErrorCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_since_ms: Option<u64>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+}
+
+impl WebhookSubscriptionRecord {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookSubscriptionPage {
+    pub subscriptions: Vec<WebhookSubscriptionRecord>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Optional persistence port for SEP-3415 webhook subscriptions (`events/subscribe`).
+/// Existing [`Store`] implementations remain unchanged unless webhook delivery is enabled.
+pub trait WebhookSubscriptionStore {
+    fn subscription_get(&self, id: &str) -> Option<WebhookSubscriptionRecord>;
+
+    /// Upserts `record`. When inserting a new subscription (or replacing an expired one), returns
+    /// `false` if the caller already holds at least `max_per_caller` live subscriptions at `now_ms`.
+    fn subscription_put(
+        &self,
+        record: WebhookSubscriptionRecord,
+        max_per_caller: usize,
+        now_ms: u64,
+    ) -> bool;
+
+    fn subscription_delete(&self, id: &str) -> bool;
+
+    /// Active, verified, non-expired subscriptions for `event_name` in `scope`, ordered strictly
+    /// by `id > after_id`.
+    fn subscription_find_matching(
+        &self,
+        event_name: &str,
+        scope: &EventScope,
+        now_ms: u64,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> WebhookSubscriptionPage;
+
+    /// True if `(principal, url)` verification key is cached and valid at `now_ms`.
+    fn verification_get(&self, key: &str, now_ms: u64) -> bool;
+
+    fn verification_put(&self, key: String, verified_until_ms: u64);
+}
+
 #[derive(Debug, Clone)]
 struct EventRow {
     seq: u64,
@@ -393,6 +475,8 @@ struct InnerStore {
     events: Vec<EventRow>,
     seq_by_key: HashMap<String, u64>,
     next_seq: u64,
+    subscriptions: BTreeMap<String, WebhookSubscriptionRecord>,
+    verifications: HashMap<String, u64>,
 }
 
 /// Thread-safe in-memory store for native Rust usage and tests.
@@ -612,6 +696,87 @@ impl Store for InMemoryStore {
             record: row.record.clone(),
             cursor: row.seq.to_string(),
         })
+    }
+}
+
+impl WebhookSubscriptionStore for InMemoryStore {
+    fn subscription_get(&self, id: &str) -> Option<WebhookSubscriptionRecord> {
+        self.lock().subscriptions.get(id).cloned()
+    }
+
+    fn subscription_put(
+        &self,
+        record: WebhookSubscriptionRecord,
+        max_per_caller: usize,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = self.lock();
+        let already_live = guard
+            .subscriptions
+            .get(&record.id)
+            .is_some_and(|existing| !existing.is_expired(now_ms));
+        if !already_live {
+            let live_for_caller = guard
+                .subscriptions
+                .values()
+                .filter(|s| s.caller == record.caller && !s.is_expired(now_ms))
+                .count();
+            if live_for_caller >= max_per_caller {
+                return false;
+            }
+        }
+        guard.subscriptions.insert(record.id.clone(), record);
+        true
+    }
+
+    fn subscription_delete(&self, id: &str) -> bool {
+        self.lock().subscriptions.remove(id).is_some()
+    }
+
+    fn subscription_find_matching(
+        &self,
+        event_name: &str,
+        scope: &EventScope,
+        now_ms: u64,
+        limit: usize,
+        after_id: Option<&str>,
+    ) -> WebhookSubscriptionPage {
+        let mut page = WebhookSubscriptionPage {
+            subscriptions: Vec::new(),
+            has_more: false,
+        };
+        if !scope.is_valid() || limit == 0 {
+            return page;
+        }
+        let guard = self.lock();
+        for sub in guard.subscriptions.values() {
+            if after_id.is_some_and(|after| sub.id.as_str() <= after)
+                || sub.event_name != event_name
+                || sub.scope != *scope
+                || !sub.active
+                || !sub.verified
+                || sub.is_expired(now_ms)
+            {
+                continue;
+            }
+            if page.subscriptions.len() >= limit {
+                page.has_more = true;
+                break;
+            }
+            page.subscriptions.push(sub.clone());
+        }
+        page
+    }
+
+    fn verification_get(&self, key: &str, now_ms: u64) -> bool {
+        self.lock()
+            .verifications
+            .get(key)
+            .is_some_and(|until| now_ms < *until)
+    }
+
+    fn verification_put(&self, key: String, verified_until_ms: u64) {
+        self.lock().verifications.insert(key, verified_until_ms);
     }
 }
 

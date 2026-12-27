@@ -85,7 +85,7 @@ export interface GuestCapability {
   readonly handler: (args: never, ctx: never) => unknown;
 }
 
-export type EventDeliveryMode = "poll" | "push";
+export type EventDeliveryMode = "poll" | "push" | "webhook";
 
 export interface EventDefinition {
   readonly title?: string;

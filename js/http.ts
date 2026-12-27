@@ -254,27 +254,30 @@ export function createHttpHandler(
           throw err;
         }
         const iterator = opened.events[Symbol.asyncIterator]();
-        const sse = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            try {
-              const next = await iterator.next();
-              if (next.done) {
+        const sse = new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              try {
+                const next = await iterator.next();
+                if (next.done) {
+                  request.signal.removeEventListener("abort", onReqAbort);
+                  controller.close();
+                  return;
+                }
+                controller.enqueue(utf8Encoder.encode(`data: ${JSON.stringify(next.value)}\n\n`));
+              } catch {
                 request.signal.removeEventListener("abort", onReqAbort);
                 controller.close();
-                return;
               }
-              controller.enqueue(utf8Encoder.encode(`data: ${JSON.stringify(next.value)}\n\n`));
-            } catch {
+            },
+            async cancel() {
+              streamController.abort(new Error("stream cancelled"));
               request.signal.removeEventListener("abort", onReqAbort);
-              controller.close();
-            }
+              await iterator.return?.().catch(() => {});
+            },
           },
-          async cancel() {
-            streamController.abort(new Error("stream cancelled"));
-            request.signal.removeEventListener("abort", onReqAbort);
-            await iterator.return?.().catch(() => {});
-          },
-        });
+          { highWaterMark: 0 },
+        );
         return new Response(sse, {
           status: 200,
           headers: {
@@ -362,7 +365,10 @@ function validateMcpRoutingHeaders(headers: Headers, body: Record<string, unknow
   const rawMcpName = headers.get("mcp-name");
   if (rawMcpName === null) {
     if (
-      (bodyMethod === "events/poll" || bodyMethod === "events/stream") &&
+      (bodyMethod === "events/poll" ||
+        bodyMethod === "events/stream" ||
+        bodyMethod === "events/subscribe" ||
+        bodyMethod === "events/unsubscribe") &&
       typeof params?.["name"] === "string" &&
       params["name"].length > 0
     ) {
@@ -376,7 +382,11 @@ function validateMcpRoutingHeaders(headers: Headers, body: Record<string, unknow
     return "invalid Mcp-Name header encoding";
   }
   const expectedName =
-    bodyMethod === "tools/call" || bodyMethod === "events/poll" || bodyMethod === "events/stream"
+    bodyMethod === "tools/call" ||
+    bodyMethod === "events/poll" ||
+    bodyMethod === "events/stream" ||
+    bodyMethod === "events/subscribe" ||
+    bodyMethod === "events/unsubscribe"
       ? typeof params?.["name"] === "string"
         ? params["name"]
         : null

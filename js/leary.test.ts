@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -10,7 +11,9 @@ import {
   capability,
   createHttpHandler,
   createLeary,
+  createNodeWebhookDeliverer,
   defineEvents,
+  isGloballyRoutableIp,
   matchesFilter,
   workflow,
   type Caller,
@@ -18,6 +21,8 @@ import {
   type Infer,
   type LearyGuestContext,
   type LearyOptions,
+  type WebhookDeliveryRequest,
+  type WebhookDeliveryResponse,
 } from "./index.js";
 import { createWasiImports } from "./wasi.js";
 
@@ -3880,4 +3885,662 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
   await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 6 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(pollCalls, callsAfterThrow);
+
+  // 8) terminate() overrides a prior graceful close() so buffered events are not drained after revocation.
+  const closeThenTerm = await fanLeary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "close-then-term",
+    method: "events/stream",
+    params: { name: "fan.ev", cursor: "0", heartbeatMs: 10_000 },
+  });
+  assert.equal(closeThenTerm.ok, true);
+  closeThenTerm.close();
+  closeThenTerm.terminate({ code: -32024, message: "Forbidden" });
+  const cttFrames: Array<Record<string, unknown>> = [];
+  for await (const frame of closeThenTerm.events) {
+    cttFrames.push(frame);
+  }
+  assert.equal(cttFrames.length, 2);
+  assert.equal(cttFrames[0]?.["method"], "notifications/events/terminated");
+  assert.equal(cttFrames[1]?.["id"], "close-then-term");
+});
+
+test("SEP-3415 webhook SSRF IP classification and Node deliverer defenses", async () => {
+  const blockedIps = [
+    "0.0.0.0",
+    "0.1.2.3",
+    "10.0.0.1",
+    "100.64.0.1",
+    "100.127.255.254",
+    "127.0.0.1",
+    "127.255.255.254",
+    "169.254.169.254",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.0.0.1",
+    "192.0.2.1",
+    "192.88.99.1",
+    "192.168.1.1",
+    "198.18.0.1",
+    "198.19.255.254",
+    "198.51.100.1",
+    "203.0.113.1",
+    "224.0.0.1",
+    "240.0.0.1",
+    "255.255.255.255",
+    "::",
+    "::1",
+    "::ffff:127.0.0.1",
+    "::ffff:93.184.216.34",
+    "64:ff9b::127.0.0.1",
+    "100::1",
+    "fc00::1",
+    "fd12:3456::1",
+    "fe80::1",
+    "fe80::1%en0",
+    "ff02::1",
+    "2001::1",
+    "2001:2::1",
+    "2001:db8::1",
+    "2002:5db8::1",
+    "3fff::1",
+    "3fff:0fff::1",
+    "0177.0.0.1",
+    "2130706433",
+    "",
+    " 93.184.216.34",
+  ];
+  for (const ip of blockedIps) {
+    assert.equal(isGloballyRoutableIp(ip), false, `expected blocked: ${ip}`);
+  }
+  const publicIps = [
+    "1.1.1.1",
+    "8.8.8.8",
+    "93.184.216.34",
+    "100.63.255.255",
+    "100.128.0.1",
+    "172.15.255.255",
+    "172.32.0.1",
+    "2001:4860:4860::8888",
+    "2606:4700:4700::1111",
+    "3fff:1000::1",
+  ];
+  for (const ip of publicIps) {
+    assert.equal(isGloballyRoutableIp(ip), true, `expected routable: ${ip}`);
+  }
+
+  let lookupCalls = 0;
+  const blockedDeliverer = createNodeWebhookDeliverer({
+    timeoutMs: 1_000,
+    lookup: async (host) => {
+      lookupCalls += 1;
+      if (host === "metadata.attacker.test") {
+        return [{ address: "169.254.169.254", family: 4 }];
+      }
+      if (host === "rebind.attacker.test") {
+        return [
+          { address: "93.184.216.34", family: 4 },
+          { address: "127.0.0.1", family: 4 },
+        ];
+      }
+      if (host === "slow.attacker.test") {
+        return await new Promise(() => {});
+      }
+      throw new Error("internal ENOTFOUND secret details");
+    },
+  });
+
+  // Scheme, userinfo, fragment, trailing dot, and private IP literals rejected without DNS lookup.
+  for (const url of [
+    "http://hooks.example.com/cb",
+    "https://user:pass@hooks.example.com/cb",
+    "https://hooks.example.com/cb#frag",
+    "https://hooks.example.com./cb",
+    "https://127.0.0.1/cb",
+    "https://[::1]/cb",
+    "https://2130706433/cb",
+  ]) {
+    const res = await blockedDeliverer({ url, headers: {}, body: "{}" });
+    assert.deepEqual(res, { error: "connection_refused" }, `expected block for ${url}`);
+  }
+  assert.equal(lookupCalls, 0);
+
+  // Delivery-time DNS resolving to private IP or mixed public+private IPs is rejected.
+  assert.deepEqual(
+    await blockedDeliverer({
+      url: "https://metadata.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "connection_refused" },
+  );
+  assert.deepEqual(
+    await blockedDeliverer({
+      url: "https://rebind.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "connection_refused" },
+  );
+
+  // DNS error sanitization never exposes raw errors; timeout returns fixed "timeout".
+  assert.deepEqual(
+    await blockedDeliverer({
+      url: "https://missing.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "connection_refused" },
+  );
+  const fastTimeoutDeliverer = createNodeWebhookDeliverer({
+    timeoutMs: 25,
+    lookup: async () => await new Promise(() => {}),
+  });
+  assert.deepEqual(
+    await fastTimeoutDeliverer({
+      url: "https://slow.attacker.test/cb",
+      headers: {},
+      body: "{}",
+    }),
+    { error: "timeout" },
+  );
+});
+
+test("SEP-3415 webhooks end-to-end over dist/leary.wasm and HTTP with HMAC, rotation, retry, suspension, and labels", async () => {
+  const wasm = await loadTestWasm();
+  const makeSecret = () => `whsec_${randomBytes(32).toString("base64")}`;
+  const verifyStandardWebhook = (req: WebhookDeliveryRequest, secret: string): boolean => {
+    const id = req.headers["webhook-id"];
+    const ts = req.headers["webhook-timestamp"];
+    const sigHeader = req.headers["webhook-signature"];
+    if (!id || !ts || !sigHeader) return false;
+    const key = Buffer.from(secret.slice("whsec_".length), "base64");
+    const expected = `v1,${createHmac("sha256", key).update(`${id}.${ts}.${req.body}`).digest("base64")}`;
+    return sigHeader.split(" ").includes(expected);
+  };
+
+  const events = defineEvents({
+    "incident.webhook": {
+      title: "Incident Webhooks",
+      description: "Incidents delivered by poll, push, or webhook",
+      delivery: ["poll", "push", "webhook"],
+      payload: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          severity: { type: "string" },
+          email: { type: "string" },
+          secret: { type: "string" },
+        },
+        required: ["id"],
+      },
+      payloadFieldLabels: {
+        email: ["pii"],
+        secret: ["secret"],
+      },
+    },
+  });
+
+  // Fail-fast when webhook events are configured with a store missing WebhookSubscriptionStore.
+  const baseStore = new InMemoryStore();
+  const sixMethodOnlyStore = {
+    taskGet: (id: string) => baseStore.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      baseStore.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => baseStore.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) => baseStore.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) =>
+      baseStore.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => baseStore.eventPoll(q),
+  };
+  await assert.rejects(
+    createLeary({
+      name: "missing-sub-store",
+      version: "0.1.0",
+      wasm,
+      store: sixMethodOnlyStore,
+      events,
+      tools: {},
+    }),
+    /WebhookSubscriptionStore/,
+  );
+
+  const clock = { now: 1_700_000_000_000 };
+  const store = new InMemoryStore();
+  const received: Array<{ req: WebhookDeliveryRequest; parsed: Record<string, unknown> }> = [];
+  let nextResponses: WebhookDeliveryResponse[] = [];
+
+  const deliverWebhook = async (req: WebhookDeliveryRequest): Promise<WebhookDeliveryResponse> => {
+    const parsed = JSON.parse(req.body) as Record<string, unknown>;
+    received.push({ req, parsed });
+    if (parsed["type"] === "verification") {
+      return {
+        status: 200,
+        body: JSON.stringify({ challenge: parsed["challenge"] }),
+      };
+    }
+    const scripted = nextResponses.shift();
+    if (scripted !== undefined) {
+      return scripted;
+    }
+    return { status: 200, body: "ok" };
+  };
+
+  const leary = await createLeary({
+    name: "webhook-e2e",
+    version: "0.1.0",
+    wasm,
+    store,
+    now: () => clock.now,
+    deliverWebhook,
+    webhookRetryDelayMs: () => 5,
+    webhooks: {
+      defaultTtlMs: 300_000,
+      minTtlMs: 10_000,
+      maxTtlMs: 600_000,
+      secretRotationGraceMs: 60_000,
+      maxDeliveryAttempts: 3,
+      suspendAfterFailures: 3,
+    },
+    labels: {
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+        onEmitEvent: "deny",
+        onCapabilityCall: "deny",
+      },
+      secret: {},
+    },
+    events,
+    tools: {
+      emit_incident: workflow({
+        input: {
+          type: "object",
+          properties: { id: { type: "string" }, severity: { type: "string" } },
+          required: ["id", "severity"],
+        },
+        run: async (input, g: Guest<Record<string, never>, typeof events>) =>
+          await g.emitEvent("incident.webhook", {
+            id: input.id,
+            severity: input.severity,
+          }),
+      }),
+    },
+  });
+
+  const alice: Caller = { subject: "alice", tenant: "acme" };
+  const handle = createHttpHandler(leary, {
+    authenticate: () => alice,
+  });
+  const postMcp = async (body: Record<string, unknown>, mcpName?: string) => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": String(body["method"]),
+    };
+    if (mcpName !== undefined) {
+      headers["Mcp-Name"] = mcpName;
+    }
+    return await handle(
+      new Request("https://api.example.com/mcp", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      }),
+    );
+  };
+
+  try {
+    const secret1 = makeSecret();
+    const secret2 = makeSecret();
+    const cbUrl = "https://receiver.example.com/hooks/mcp";
+
+    // Missing or mismatched Mcp-Name on events/subscribe & events/unsubscribe -> HTTP 400 -32020.
+    const noHdr = await postMcp({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "incident.webhook",
+        delivery: { mode: "webhook", url: cbUrl, secret: secret1 },
+      },
+    });
+    assert.equal(noHdr.status, 400);
+    assert.equal(
+      ((await noHdr.json()) as Record<string, Record<string, unknown>>)["error"]?.["code"],
+      -32020,
+    );
+
+    const badHdrUnsub = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "events/unsubscribe",
+        params: {
+          name: "incident.webhook",
+          delivery: { url: cbUrl },
+        },
+      },
+      "wrong.event",
+    );
+    assert.equal(badHdrUnsub.status, 400);
+    assert.equal(
+      ((await badHdrUnsub.json()) as Record<string, Record<string, unknown>>)["error"]?.["code"],
+      -32020,
+    );
+
+    // 1. Subscribe via HTTP triggers signed verification challenge & verifies with node:crypto HMAC-SHA256.
+    const subHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret1 },
+        },
+      },
+      "incident.webhook",
+    );
+    assert.equal(subHttp.status, 200);
+    const subJson = (await subHttp.json()) as {
+      result: { id: string; cursor: string; refreshBefore: string; truncated: boolean };
+    };
+    const subId = subJson.result.id;
+    assert.ok(subId.startsWith("sub_"));
+    assert.equal(received.length, 1);
+    const verifyMsg = received[0];
+    assert.ok(verifyMsg);
+    assert.equal(verifyMsg.parsed["type"], "verification");
+    assert.equal(verifyMsg.req.headers["X-MCP-Subscription-Id"], subId);
+    assert.equal(verifyStandardWebhook(verifyMsg.req, secret1), true);
+
+    // 2. Live ingestEvent + workflow emitEvent deliver signed POSTs; PII redacted; secret denied.
+    received.length = 0;
+    clock.now += 1_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-1",
+      severity: "P1",
+      email: "oncall@acme.test",
+    });
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-secret",
+      severity: "P1",
+      secret: "top-secret-token",
+    });
+    await leary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "emit_incident",
+        arguments: { id: "inc-wf", severity: "P1" },
+        _meta: TASKS_META,
+      },
+    });
+    await leary.flushWebhooks();
+
+    assert.equal(received.length, 2);
+    const live0 = received[0];
+    const live1 = received[1];
+    assert.ok(live0 && live1);
+    assert.deepEqual(live0.parsed["data"], {
+      id: "inc-1",
+      severity: "P1",
+      email: "[REDACTED]",
+    });
+    assert.equal(verifyStandardWebhook(live0.req, secret1), true);
+    assert.deepEqual(live1.parsed["data"], {
+      id: "inc-wf",
+      severity: "P1",
+    });
+    assert.equal(verifyStandardWebhook(live1.req, secret1), true);
+
+    // 3. Refresh active subscription with persisted cursor & rotated secret: NO duplicate replay, dual-signed deliveries.
+    received.length = 0;
+    clock.now += 2_000;
+    const refreshHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret2 },
+          cursor: "0",
+        },
+      },
+      "incident.webhook",
+    );
+    assert.equal(refreshHttp.status, 200);
+    const refreshJson = (await refreshHttp.json()) as {
+      result: { id: string; deliveryStatus: { active: boolean; lastError: string | null } };
+    };
+    assert.equal(refreshJson.result.id, subId);
+    assert.equal(refreshJson.result.deliveryStatus.active, true);
+    assert.equal(refreshJson.result.deliveryStatus.lastError, null);
+    await leary.flushWebhooks();
+    assert.equal(received.length, 0, "active refresh must not re-replay old events");
+
+    // Next delivery verifies under BOTH secret2 (new) and secret1 (old) during grace window.
+    clock.now += 1_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-rot",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 1);
+    const rot0 = received[0];
+    assert.ok(rot0);
+    assert.equal(verifyStandardWebhook(rot0.req, secret2), true);
+    assert.equal(verifyStandardWebhook(rot0.req, secret1), true);
+
+    // 4. Retry on 503 preserves webhook-id, updates timestamp/signature; 410 & 413 do not retry or suspend.
+    received.length = 0;
+    nextResponses = [
+      { status: 503, body: "busy" },
+      { status: 200, body: "ok" },
+    ];
+    clock.now += 1_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-retry",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 2);
+    const ret0 = received[0];
+    const ret1 = received[1];
+    assert.ok(ret0 && ret1);
+    assert.equal(ret0.req.headers["webhook-id"], ret1.req.headers["webhook-id"]);
+    assert.equal(verifyStandardWebhook(ret1.req, secret2), true);
+
+    received.length = 0;
+    nextResponses = [
+      { status: 410, body: "gone" },
+      { status: 413, body: "too big" },
+    ];
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-410",
+      severity: "P1",
+    });
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-413",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 2);
+
+    // 5. Three 500s suspend subscription; refresh reports active: false and auto-replays missed event.
+    received.length = 0;
+    nextResponses = [{ status: 500 }, { status: 500 }, { status: 500 }];
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-fail",
+      severity: "P1",
+    });
+    await leary.flushWebhooks();
+    assert.equal(received.length, 3);
+
+    // While suspended, refresh reactivates and replays inc-fail automatically!
+    received.length = 0;
+    const reactHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret2 },
+        },
+      },
+      "incident.webhook",
+    );
+    const reactJson = (await reactHttp.json()) as {
+      result: { deliveryStatus: { active: boolean; lastError: string | null } };
+    };
+    assert.equal(reactJson.result.deliveryStatus.active, false);
+    assert.equal(reactJson.result.deliveryStatus.lastError, "http_5xx");
+    await leary.flushWebhooks();
+    assert.equal(received.length, 1);
+    const reactMsg = received[0];
+    assert.ok(reactMsg);
+    assert.equal((reactMsg.parsed["data"] as Record<string, unknown>)["id"], "inc-fail");
+
+    // 6. Unsubscribe + resubscribe with cursor + maxAgeMs replays only recent events without duplicate gap.
+    const unsubHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "events/unsubscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { url: cbUrl },
+        },
+      },
+      "incident.webhook",
+    );
+    assert.equal(unsubHttp.status, 200);
+
+    clock.now += 10_000;
+    await leary.ingestEvent({ tenant: "acme" }, "incident.webhook", {
+      id: "inc-recent",
+      severity: "P1",
+    });
+    received.length = 0;
+    const resubHttp = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "events/subscribe",
+        params: {
+          name: "incident.webhook",
+          arguments: { severity: "P1" },
+          delivery: { mode: "webhook", url: cbUrl, secret: secret2 },
+          cursor: "0",
+          maxAgeMs: 2_000,
+        },
+      },
+      "incident.webhook",
+    );
+    const resubJson = (await resubHttp.json()) as { result: { truncated: boolean } };
+    assert.equal(resubJson.result.truncated, true);
+    await leary.flushWebhooks();
+    assert.equal(received.length, 1);
+    const resubMsg = received[0];
+    assert.ok(resubMsg);
+    assert.equal(resubMsg.parsed["type"], undefined);
+    assert.equal((resubMsg.parsed["data"] as Record<string, unknown>)["id"], "inc-recent");
+
+    // 7. terminateWebhookSubscription posts signed terminated envelope and deletes subscription.
+    received.length = 0;
+    const terminated = await leary.terminateWebhookSubscription(subId, {
+      code: -32024,
+      message: "Forbidden",
+      data: { reason: "Access revoked" },
+    });
+    assert.equal(terminated, true);
+    assert.equal(received.length, 1);
+    const termMsg = received[0];
+    assert.ok(termMsg);
+    assert.equal(termMsg.parsed["type"], "terminated");
+    assert.equal((termMsg.parsed["error"] as Record<string, unknown>)["code"], -32024);
+    assert.equal(verifyStandardWebhook(termMsg.req, secret2), true);
+    assert.equal(leary.activeSteps(), 0);
+  } finally {
+    leary.closeWebhooks();
+  }
+
+  // 8. onWebhookDispatch offload hook + manual dispatchWebhooks.
+  const offloaded: Array<{ scope: { tenant?: string; subject?: string }; eventId: string }> = [];
+  const offloadedPosts: WebhookDeliveryRequest[] = [];
+  const offloadLeary = await createLeary({
+    name: "webhook-offload",
+    version: "0.1.0",
+    wasm,
+    labels: {
+      pii: {
+        controlFlow: "allow",
+        onToolReturn: "redact",
+        onElicit: "redact",
+        onEmitEvent: "deny",
+        onCapabilityCall: "deny",
+      },
+      secret: {},
+    },
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      offloadedPosts.push(req);
+      return { status: 200, body: "ok" };
+    },
+    onWebhookDispatch: (ev) => {
+      offloaded.push(ev);
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    await offloadLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: {
+        name: "incident.webhook",
+        delivery: { mode: "webhook", url: "https://offload.example.com/cb", secret: s },
+      },
+    });
+    await offloadLeary.ingestEvent({ tenant: "acme" }, "incident.webhook", { id: "off-1" });
+    await offloadLeary.flushWebhooks();
+    assert.equal(offloaded.length, 1);
+    assert.equal(offloadedPosts.length, 0);
+    const firstOffload = offloaded[0];
+    assert.ok(firstOffload);
+
+    const dispatched = await offloadLeary.dispatchWebhooks(
+      firstOffload.scope,
+      firstOffload.eventId,
+    );
+    assert.equal(dispatched.queued, 1);
+    await offloadLeary.flushWebhooks();
+    assert.equal(offloadedPosts.length, 1);
+    const firstPost = offloadedPosts[0];
+    assert.ok(firstPost);
+    assert.equal(verifyStandardWebhook(firstPost, s), true);
+  } finally {
+    offloadLeary.closeWebhooks();
+  }
 });

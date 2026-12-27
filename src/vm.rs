@@ -172,8 +172,7 @@ const $Promise = Promise; \
 const $resolve = $Promise.resolve.bind($Promise); \
 const $reject = $Promise.reject.bind($Promise); \
 const $then = $Promise.prototype.then; \
-const $call = Function.prototype.call; \
-const $apply = Function.prototype.apply; \
+const $call = Function.prototype.call.bind(Function.prototype.call); \
 const $Error = Error; \
 const $String = String; \
 $freeze($Promise.prototype); \
@@ -212,7 +211,7 @@ return pollState(); \
 } \
 const exports = $create(null); \
 exports.start = async function(input) { \
-$call.call($then, $call.call($then, $resolve(), () => factory()(input, ctx)), \
+$call($then, $call($then, $resolve(), () => factory()(input, ctx)), \
 (value) => { const d = $create(null); d.status = \"done\"; d.value = value === undefined ? null : value; outcome = d; }, \
 (err) => { outcome = mkError(errMsg(err)); }, \
 ); \
@@ -246,8 +245,8 @@ const $PromiseProto = $Promise.prototype; \
 const $resolve = $Promise.resolve.bind($Promise); \
 const $reject = $Promise.reject.bind($Promise); \
 const $then = $PromiseProto.then; \
-const $call = Function.prototype.call; \
-const $apply = Function.prototype.apply; \
+const $call = Function.prototype.call.bind(Function.prototype.call); \
+const $apply = Function.prototype.call.bind(Function.prototype.apply); \
 const $Error = Error; \
 const $ErrorProto = $Error.prototype; \
 const $SyntaxError = SyntaxError; \
@@ -303,7 +302,7 @@ if (src === null || src === undefined) { continue; } \
 const ks = $keys(src); \
 for (let j = 0; j < ks.length; j++) { const k = ks[j]; to[k] = src[k]; } \
 const syms = $getOwnSymbols(src); \
-for (let j = 0; j < syms.length; j++) { const s = syms[j]; if ($call.call($propEnum, src, s)) { to[s] = src[s]; } } \
+for (let j = 0; j < syms.length; j++) { const s = syms[j]; if ($call($propEnum, src, s)) { to[s] = src[s]; } } \
 } \
 return to; \
 }; \
@@ -312,58 +311,58 @@ try { return arguments.length > 1 ? $jsonParse(text, reviver) : $jsonParse(text)
 catch { throw arguments.length > 1 ? new $Error(\"JSON.parse failed\") : new $SyntaxError(\"invalid JSON\"); } \
 }; \
 $StringProto.normalize = function normalize(form) { \
-try { return arguments.length > 0 ? $call.call($normalize, this, form) : $call.call($normalize, this); } \
+try { return arguments.length > 0 ? $call($normalize, this, form) : $call($normalize, this); } \
 catch { throw new $RangeError(\"invalid normalization form\"); } \
 }; \
 $StringProto.match = function match(re) { \
-try { return arguments.length > 0 ? $call.call($strMatch, this, re) : $call.call($strMatch, this); } \
+try { return arguments.length > 0 ? $call($strMatch, this, re) : $call($strMatch, this); } \
 catch { throw new $SyntaxError(\"invalid regular expression\"); } \
 }; \
 $StringProto.search = function search(re) { \
-try { return arguments.length > 0 ? $call.call($strSearch, this, re) : $call.call($strSearch, this); } \
+try { return arguments.length > 0 ? $call($strSearch, this, re) : $call($strSearch, this); } \
 catch { throw new $SyntaxError(\"invalid regular expression\"); } \
 }; \
 $StringProto.matchAll = function matchAll(re) { \
-try { return arguments.length > 0 ? $call.call($strMatchAll, this, re) : $call.call($strMatchAll, this); } \
+try { return arguments.length > 0 ? $call($strMatchAll, this, re) : $call($strMatchAll, this); } \
 catch { throw new $TypeError(\"invalid regular expression\"); } \
 }; \
 $ArrayProto.pop = function pop() { \
-try { return $call.call($arrPop, this); } \
+try { return $call($arrPop, this); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.shift = function shift() { \
-try { return $call.call($arrShift, this); } \
+try { return $call($arrShift, this); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.reverse = function reverse() { \
-try { return $call.call($arrReverse, this); } \
+try { return $call($arrReverse, this); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.push = __leary_arr_push; \
 $ArrayProto.unshift = function unshift() { \
-try { return $apply.call($arrUnshift, this, arguments); } \
+try { return $apply($arrUnshift, this, arguments); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.splice = function splice() { \
-try { return $apply.call($arrSplice, this, arguments); } \
+try { return $apply($arrSplice, this, arguments); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.fill = function fill() { \
-try { return $apply.call($arrFill, this, arguments); } \
+try { return $apply($arrFill, this, arguments); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 $ArrayProto.copyWithin = function copyWithin() { \
-try { return $apply.call($arrCopyWithin, this, arguments); } \
+try { return $apply($arrCopyWithin, this, arguments); } \
 catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 function errVal(err) { try { return err !== null && (typeof err === \"object\" || typeof err === \"function\") && \"message\" in err ? err.message : err; } catch { return \"workflow error\"; } } \
 function classify(u) { \
 const p = $getProto(u); \
 if (p === $ObjProto || p === null) { return 0; } \
-try { $call.call($SetHas, u, undefined); return 1; } catch {} \
-try { $call.call($MapHas, u, undefined); return 2; } catch {} \
-try { $call.call($HeadersHas, u, \"x\"); return 5; } catch {} \
-try { $call.call($ParamsHas, u, \"x\"); return 6; } catch {} \
+try { $call($SetHas, u, undefined); return 1; } catch {} \
+try { $call($MapHas, u, undefined); return 2; } catch {} \
+try { $call($HeadersHas, u, \"x\"); return 5; } catch {} \
+try { $call($ParamsHas, u, \"x\"); return 6; } catch {} \
 for (let q = p; q !== null; q = $getProto(q)) { \
 if (q === $PromiseProto) { return 3; } \
 if (q === $ErrorProto) { return 4; } \
@@ -388,13 +387,13 @@ $helpers.create = $create; \
 $helpers.toStr = $String; \
 $helpers.classify = classify; \
 $helpers.findProp = findProp; \
-$helpers.setValues = function(v, max) { const out = []; try { $call.call($SetForEach, v, (x) => { if (out.length >= max) { throw $LIMIT; } $push(out, x); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
-$helpers.mapEntries = function(v, max) { const out = []; try { $call.call($MapForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
-$helpers.newMap = function(pairs) { const m = new $Map(); for (let i = 0; i < pairs.length; i++) { $call.call($MapSet, m, pairs[i][0], pairs[i][1]); } return m; }; \
-$helpers.headersEntries = function(v, max) { const out = []; try { $call.call($HeadersForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
-$helpers.paramsEntries = function(v, max) { const out = []; try { $call.call($ParamsForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
-$helpers.mapHas = function(m, k) { return $call.call($MapHas, m, k); }; \
-$helpers.mapGet = function(m, k) { return $call.call($MapGet, m, k); }; \
+$helpers.setValues = function(v, max) { const out = []; try { $call($SetForEach, v, (x) => { if (out.length >= max) { throw $LIMIT; } $push(out, x); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.mapEntries = function(v, max) { const out = []; try { $call($MapForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.newMap = function(pairs) { const m = new $Map(); for (let i = 0; i < pairs.length; i++) { $call($MapSet, m, pairs[i][0], pairs[i][1]); } return m; }; \
+$helpers.headersEntries = function(v, max) { const out = []; try { $call($HeadersForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.paramsEntries = function(v, max) { const out = []; try { $call($ParamsForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.mapHas = function(m, k) { return $call($MapHas, m, k); }; \
+$helpers.mapGet = function(m, k) { return $call($MapGet, m, k); }; \
 $freeze($helpers); \
 async function prepare(v) { \
 const resolved = new $Map(); \
@@ -405,8 +404,8 @@ const out = $prepareTurn(cur, $helpers, resolved, batch); \
 if (batch.length === 0) { return out; } \
 for (let i = 0; i < batch.length; i++) { \
 const p = batch[i]; \
-const val = await $call.call($then, p, (x) => x); \
-$call.call($MapSet, resolved, p, val); \
+const val = await $call($then, p, (x) => x); \
+$call($MapSet, resolved, p, val); \
 } \
 cur = out; \
 } \
@@ -437,7 +436,7 @@ return emitState(); \
 } \
 const exports = $create(null); \
 exports.start = async function(input) { \
-$call.call($then, $call.call($then, $resolve(), () => factory()(input, ctx)), \
+$call($then, $call($then, $resolve(), () => factory()(input, ctx)), \
 (value) => { const d = $create(null); d.status = \"done\"; d.arg1 = value; outcome = d; }, \
 (err) => { const d = $create(null); d.status = \"error\"; d.arg1 = errVal(err); outcome = d; }, \
 ); \
@@ -1688,11 +1687,7 @@ fn make_labeled_runtime(
                     max_heap_bytes,
                 )
             });
-            let bridge_push = Arc::clone(&bridge);
-            let policy_push = Arc::clone(&policy);
-            let arr_push = HostFunction::direct(move |ctx, args| {
-                arr_push_direct(ctx, args, &policy_push, &bridge_push)
-            });
+            let arr_push = HostFunction::direct(arr_push_direct);
             let bridge_out = Arc::clone(&bridge);
             let policy_out = Arc::clone(&policy);
             let emit_turn = HostFunction::new(move |args, _call| -> HostResult {
@@ -1714,36 +1709,15 @@ fn make_labeled_runtime(
         })
 }
 
-fn arr_push_direct<'a>(
-    ctx: &mut HostCtx<'a>,
-    args: Args<'a>,
-    policy: &LabelPolicy,
-    bridge: &Arc<Mutex<LabelBridge>>,
-) -> Result<Val<'a>, Val<'a>> {
+fn arr_push_direct<'a>(ctx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
     let this = args.this();
+    if !ctx.is_array(this) {
+        return Err(ctx.type_error("cannot modify array"));
+    }
     let own_labels = ctx.labels(this);
-    if ctx.is_array(this) {
-        if args.is_empty() {
-            if ctx.is_frozen(this) {
-                return Err(ctx.type_error("cannot modify array"));
-            }
-            return match ctx.array_len(this) {
-                Some(n) => {
-                    let v = Val::num(n as f64);
-                    Ok(match own_labels {
-                        Some(lbls) => ctx.label(v, &lbls),
-                        None => v,
-                    })
-                }
-                None => ctx.get(this, "length"),
-            };
-        }
-        for i in 0..args.len() {
-            match ctx.array_push(this, args.get(i)) {
-                Ok(_) => {}
-                Err(_) if ctx.is_fatal() => return Err(Val::undefined()),
-                Err(_) => return Err(ctx.type_error("cannot modify array")),
-            }
+    if args.is_empty() {
+        if ctx.is_frozen(this) {
+            return Err(ctx.type_error("cannot modify array"));
         }
         return match ctx.array_len(this) {
             Some(n) => {
@@ -1756,50 +1730,23 @@ fn arr_push_direct<'a>(
             None => ctx.get(this, "length"),
         };
     }
-
-    let len_val = match ctx.get(this, "length") {
-        Ok(v) => v,
-        Err(_) if ctx.is_fatal() => return Err(Val::undefined()),
-        Err(_) => return Err(ctx.type_error("cannot modify array")),
-    };
-    let mut combined = own_labels.unwrap_or_default();
-    if let Some(ll) = ctx.labels(len_val) {
-        combined = combined.union(&ll);
-    }
-    if !combined.is_empty() && !policy.allows_control_flow(&combined) {
-        if let Ok(mut guard) = bridge.lock()
-            && guard.preflight_err.is_none()
-        {
-            guard.preflight_err = Some(VmError::LabelPolicy(
-                "workflow blocked by label policy".to_owned(),
-            ));
-        }
-        return Err(ctx.error("workflow blocked by label policy"));
-    }
-    let mut len = len_val.as_f64().unwrap_or(0.0).max(0.0) as u64;
     for i in 0..args.len() {
-        let key = len.to_string();
-        if ctx.set(this, &key, args.get(i)).is_err() {
-            if ctx.is_fatal() {
-                return Err(Val::undefined());
-            }
-            return Err(ctx.type_error("cannot modify array"));
+        match ctx.array_push(this, args.get(i)) {
+            Ok(_) => {}
+            Err(_) if ctx.is_fatal() => return Err(Val::undefined()),
+            Err(_) => return Err(ctx.type_error("cannot modify array")),
         }
-        len = len.saturating_add(1);
     }
-    let out_len = Val::num(len as f64);
-    let out_len = if combined.is_empty() {
-        out_len
-    } else {
-        ctx.label(out_len, &combined)
-    };
-    if ctx.set(this, "length", out_len).is_err() {
-        if ctx.is_fatal() {
-            return Err(Val::undefined());
+    match ctx.array_len(this) {
+        Some(n) => {
+            let v = Val::num(n as f64);
+            Ok(match own_labels {
+                Some(lbls) => ctx.label(v, &lbls),
+                None => v,
+            })
         }
-        return Err(ctx.type_error("cannot modify array"));
+        None => ctx.get(this, "length"),
     }
-    Ok(out_len)
 }
 
 fn new_label_bridge() -> Arc<Mutex<LabelBridge>> {

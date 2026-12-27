@@ -2793,8 +2793,17 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
         input: { type: "object" },
         async run(_i, g: AdvG) {
           const s = await g.call("get_secret", {});
+          // Overwriting Function.prototype.{call,apply,bind} cannot steal unwrapped prelude natives.
+          let stolen = false;
+          const origCallDesc = Object.getOwnPropertyDescriptor(Function.prototype, "call");
+          Function.prototype.call = function hijack() {
+            stolen = true;
+            return undefined;
+          };
           let matchErr = "";
           let popErr = "";
+          let unshiftErr = "";
+          let nonArrErr = "";
           try {
             "x".match(`(${s.token}`);
           } catch (e) {
@@ -2806,7 +2815,20 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
           } catch (e) {
             popErr = (e as Error).message;
           }
-          return { matchErr, popErr };
+          try {
+            s.arr.unshift(1);
+          } catch (e) {
+            unshiftErr = (e as Error).message;
+          }
+          if (origCallDesc !== undefined) {
+            Object.defineProperty(Function.prototype, "call", origCallDesc);
+          }
+          try {
+            Array.prototype.push.call({ length: 5 }, "hello");
+          } catch (e) {
+            nonArrErr = (e as Error).message;
+          }
+          return { stolen, matchErr, popErr, unshiftErr, nonArrErr };
         },
       }),
       sparse_hole_oracle: workflow({
@@ -2890,8 +2912,11 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
 
   const matchPopRes = await callAdv(19, "match_and_pop_leaks");
   assert.deepEqual((matchPopRes["result"] as Record<string, unknown>)["structuredContent"], {
+    stolen: false,
     matchErr: "invalid regular expression",
     popErr: "cannot modify array",
+    unshiftErr: "cannot modify array",
+    nonArrErr: "cannot modify array",
   });
 
   const holeOracleRes = await callAdv(20, "sparse_hole_oracle");

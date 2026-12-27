@@ -82,6 +82,9 @@ export function createNodeWebhookDeliverer(
   return async function deliverWebhook(
     req: WebhookDeliveryRequest,
   ): Promise<WebhookDeliveryResponse> {
+    if (req.signal?.aborted) {
+      return { error: "timeout" };
+    }
     if (req.url.includes("\\") || hasControlOrSpace(req.url)) {
       return { error: "connection_refused" };
     }
@@ -146,6 +149,10 @@ export function createNodeWebhookDeliverer(
       return { error: "connection_refused" };
     }
     const pinnedFamily = parseCanonicalIpv4(pinned.address) !== null ? 4 : 6;
+
+    if (req.signal?.aborted) {
+      return { error: "timeout" };
+    }
 
     const remainingMs = Math.max(1, deadline - Date.now());
     const bodyBytes = utf8Encoder.encode(req.body);
@@ -222,6 +229,11 @@ export function createNodeWebhookDeliverer(
         },
       );
 
+      // Attach error listener immediately so an early destroy() can never emit an uncaught error.
+      httpReq.on("error", (err) => {
+        finish({ error: classifyError(err) });
+      });
+
       const timer = setTimeout(() => {
         httpReq.destroy();
         finish({ error: "timeout" });
@@ -241,10 +253,6 @@ export function createNodeWebhookDeliverer(
         }
         req.signal.addEventListener("abort", onAbort, { once: true });
       }
-
-      httpReq.on("error", (err) => {
-        finish({ error: classifyError(err) });
-      });
 
       httpReq.end(bodyBytes);
     });

@@ -177,9 +177,9 @@ const leary = await createLeary({
 - `createHttpHandler` serves `events/stream` as `text/event-stream` SSE (`notifications/events/{active,event,heartbeat,error,terminated}`) and enforces `Mcp-Name` on `events/poll`, `events/stream`, `events/subscribe`, and `events/unsubscribe` (`-32020 HeaderMismatch` on missing/mismatched headers). Use `onStreamOpen` to close streams on shutdown or call `terminate(...)` on access revocation.
 - Programmatic hosts can call `leary.openEventStream(caller, request, { signal })` directly; set `streamPollIntervalMs` when sibling processes append events to a shared store.
 - **Outbound webhooks (`"webhook"` delivery):**
-  - Requires a `WebhookSubscriptionStore` (`InMemoryStore` implements both `LearyStore` and `WebhookSubscriptionStore`; pass `subscriptionStore` if your custom `LearyStore` keeps subscriptions separate).
+  - Requires a `WebhookSubscriptionStore` (`InMemoryStore` implements both `LearyStore` and `WebhookSubscriptionStore`; custom stores must implement atomic `subscriptionPutIfVersion` CAS and `subscriptionCount`).
   - Node and Bun default to `createNodeWebhookDeliverer()`, which validates resolved IPs at delivery time against IANA special-purpose blocklists, pins TLS connections to the validated IP with original `Host` + SNI, disables redirects, and bounds timeouts/response size. On Cloudflare Workers or custom transports, pass your own `deliverWebhook`.
-  - Configure `webhooks: { allowedUrlPrefixes, requireAllowlist, allowNoExpiry, defaultTtlMs, maxTtlMs, secretRotationGraceMs, ... }` as needed; use `onWebhookDispatch` + `leary.dispatchWebhooks(scope, eventId)` to offload delivery to a queue, `leary.terminateWebhookSubscription(subId, error)` on access revocation, and `leary.flushWebhooks()` / `leary.closeWebhooks()` on shutdown.
+  - Configure `webhooks: { allowedUrlPrefixes, requireAllowlist, allowNoExpiry, defaultTtlMs, maxTtlMs, secretRotationGraceMs, maxVerificationsPerHostPerMinute, ... }` as needed; use `onWebhookDispatch` + `leary.dispatchWebhooks(scope, eventId)` to offload delivery to a queue, `leary.resumeWebhookSubscription(subId)` after restarts for durable `allowNoExpiry` subscriptions, `leary.terminateWebhookSubscription(subId, error)` on access revocation, and `leary.flushWebhooks()` / `leary.closeWebhooks()` on shutdown.
 
 ### Implementing a durable `LearyStore`
 

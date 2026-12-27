@@ -4103,7 +4103,14 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         max_delivery_attempts: 3,
         suspend_after_failures: 3,
         max_body_bytes: 1024,
+        max_verifications_per_host_per_minute: 10,
     };
+
+    // allowedUrlPrefixes rejects query strings at config compile time.
+    let mut bad_prefix_cfg = cfg.clone();
+    bad_prefix_cfg.webhooks.allowed_url_prefixes =
+        vec!["https://trusted.example.com/hooks?tenant=allowed".to_owned()];
+    assert!(Engine::new(bad_prefix_cfg).is_err());
 
     let mut engine = Engine::new(cfg.clone())?;
     let store = InMemoryStore::new();
@@ -4165,11 +4172,15 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         "http://hooks.example.com/a",
         "https://user:pass@hooks.example.com/a",
         "https://127.0.0.1/a",
+        "https://127.0x.0x.1/a",
+        "https://0x/a",
+        "https://169.254.0x.1/a",
         "https://169.254.169.254/latest",
         "https://[::1]/a",
         "https://[::ffff:127.0.0.1]/a",
         "https://[3fff::1]/a",
         "https://localhost/a",
+        "https://metadata/computeMetadata/v1/",
         "https://hooks.example.com./a",
         "https://hooks.example.com/../a",
     ] {
@@ -4355,7 +4366,8 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
     assert_eq!(verify_calls.get(), 1);
     assert_ne!(sub2_res["result"]["id"], sub_id);
 
-    // Quota: 3rd subscription for Alice fails with -32025 ResourceExhausted.
+    // Quota: 3rd subscription for Alice (even to a brand-new unverified URL) fails with -32025 BEFORE sending any outbound verification POST.
+    let calls_before_quota = verify_calls.get();
     let step = engine.start_request(
         alice.clone(),
         rpc(
@@ -4364,7 +4376,7 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
             json!({
                 "name": "alert.hook",
                 "arguments": { "severity": "P3" },
-                "delivery": { "mode": "webhook", "url": "https://hooks.example.com/cb", "secret": sec1 },
+                "delivery": { "mode": "webhook", "url": "https://unverified-victim.example.com/cb", "secret": sec1 },
             }),
         ),
         t0 + 1_000,
@@ -4373,6 +4385,45 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
     assert_eq!(quota_res["error"]["code"], -32025);
     assert_eq!(quota_res["error"]["data"]["limit"], "subscriptions");
     assert_eq!(quota_res["error"]["data"]["max"], 2);
+    assert_eq!(verify_calls.get(), calls_before_quota);
+
+    // Per-host verification rate limit stops flooding a non-consenting host with -32025.
+    let mut flood_cfg = cfg.clone();
+    flood_cfg.webhooks.max_verifications_per_host_per_minute = 2;
+    let mut flood_engine = Engine::new(flood_cfg)?;
+    let flood_store = InMemoryStore::new();
+    let mut flood_posts = 0usize;
+    let mut reject_challenge =
+        |_: &str, _: &std::collections::BTreeMap<String, String>, _: &str| {
+            flood_posts += 1;
+            (Some(200), Some(r#"{"challenge":"wrong"}"#.to_owned()), None)
+        };
+    for i in 0..4u64 {
+        let step = flood_engine.start_request(
+            alice.clone(),
+            rpc(
+                90 + i,
+                "events/subscribe",
+                json!({
+                    "name": "alert.hook",
+                    "delivery": {
+                        "mode": "webhook",
+                        "url": format!("https://victim.example.com/cb?n={i}"),
+                        "secret": sec1
+                    },
+                }),
+            ),
+            t0 + 1_000,
+        );
+        let r = run_with_webhooks(&mut flood_engine, step, &flood_store, &mut reject_challenge);
+        if i < 2 {
+            assert_eq!(r["error"]["code"], -32027);
+        } else {
+            assert_eq!(r["error"]["code"], -32025);
+            assert_eq!(r["error"]["data"]["limit"], "verifications");
+        }
+    }
+    assert_eq!(flood_posts, 2);
 
     // Different caller (Bob) subscribing to the SAME URL is NOT covered by Alice's verification cache.
     let step = engine.start_request(
@@ -4426,7 +4477,7 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         Value::Null
     );
 
-    // 6. Dispatch enforces confidentiality labels (pii redacted, secret denied), dual-signs during grace, and sends gap when > max_body_bytes.
+    // 6. Dispatch returns matching subscriptionIds; replay enforces confidentiality labels (pii redacted, secret denied), dual-signs during grace, and sends gap when > max_body_bytes.
     let step = engine.start_ingest_event(
         acme(),
         "alert.hook".to_owned(),
@@ -4442,23 +4493,38 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         .to_owned();
     let step = engine.start_webhook_dispatch(acme(), ev_pii_id, None, t0 + 4_100);
     let disp_pii = run_with_webhooks(&mut engine, step, &store, &mut no_post);
-    let deliveries = disp_pii["deliveries"]
-        .as_array()
-        .ok_or("missing deliveries")?;
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0]["subscriptionId"], sub_id);
-    assert_eq!(deliveries[0]["isGap"], false);
-    let sig_header = deliveries[0]["headers"]["webhook-signature"]
+    assert_eq!(disp_pii["subscriptionIds"], json!([sub_id]));
+
+    let step = engine.start_webhook_replay(sub_id.clone(), None, None, t0 + 4_100);
+    let rep_pii = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(rep_pii["stop"], false);
+    let pii_d = &rep_pii["delivery"];
+    assert_eq!(pii_d["subscriptionId"], sub_id);
+    assert_eq!(pii_d["isGap"], false);
+    let sig_header = pii_d["headers"]["webhook-signature"]
         .as_str()
         .ok_or("missing sig")?;
     // Dual-signed with new + old secret inside the 60s grace window!
     assert_eq!(sig_header.split(' ').count(), 2);
-    let payload_body: Value =
-        serde_json::from_str(deliveries[0]["body"].as_str().ok_or("missing body")?)?;
+    let payload_body: Value = serde_json::from_str(pii_d["body"].as_str().ok_or("missing body")?)?;
     assert_eq!(payload_body["data"]["email"], "[REDACTED]");
     assert_eq!(payload_body["cursor"], "2");
 
-    // Denied secret event produces 0 deliveries.
+    // Record 200 OK advancing watermark to "2".
+    let step = engine.start_webhook_record_outcome(
+        sub_id.clone(),
+        "2".to_owned(),
+        Some(200),
+        None,
+        1,
+        t0 + 4_150,
+    );
+    let out_ok = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(out_ok["retry"], false);
+    assert_eq!(out_ok["stop"], false);
+    assert_eq!(out_ok["suspended"], false);
+
+    // Denied secret event produces 0 matching subscriptionIds on dispatch and null delivery on replay.
     let step = engine.start_ingest_event(
         acme(),
         "alert.hook".to_owned(),
@@ -4474,7 +4540,12 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         .to_owned();
     let step = engine.start_webhook_dispatch(acme(), ev_sec_id, None, t0 + 4_300);
     let disp_sec = run_with_webhooks(&mut engine, step, &store, &mut no_post);
-    assert_eq!(disp_sec["deliveries"], json!([]));
+    assert_eq!(disp_sec["subscriptionIds"], json!([]));
+
+    let step = engine.start_webhook_replay(sub_id.clone(), None, None, t0 + 4_300);
+    let rep_sec = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    assert_eq!(rep_sec["delivery"], Value::Null);
+    assert_eq!(rep_sec["nextCursor"], "3");
 
     // Oversized event (> 1024 bytes) produces a signed gap envelope; after grace window only single signature.
     let step = engine.start_ingest_event(
@@ -4492,15 +4563,16 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         .to_owned();
     let step = engine.start_webhook_dispatch(acme(), ev_big_id, None, t0 + 70_100);
     let disp_big = run_with_webhooks(&mut engine, step, &store, &mut no_post);
-    let big_d = disp_big["deliveries"]
-        .as_array()
-        .ok_or("missing gap deliveries")?;
-    assert_eq!(big_d.len(), 1);
-    assert_eq!(big_d[0]["isGap"], true);
-    let gap_body: Value = serde_json::from_str(big_d[0]["body"].as_str().ok_or("missing body")?)?;
+    assert_eq!(disp_big["subscriptionIds"], json!([sub_id]));
+
+    let step = engine.start_webhook_replay(sub_id.clone(), Some("3".to_owned()), None, t0 + 70_100);
+    let rep_big = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+    let big_d = &rep_big["delivery"];
+    assert_eq!(big_d["isGap"], true);
+    let gap_body: Value = serde_json::from_str(big_d["body"].as_str().ok_or("missing body")?)?;
     assert_eq!(gap_body["type"], "gap");
     assert_eq!(
-        big_d[0]["headers"]["webhook-signature"]
+        big_d["headers"]["webhook-signature"]
             .as_str()
             .ok_or("missing sig")?
             .split(' ')
@@ -4508,19 +4580,7 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         1
     );
 
-    // 7. Outcomes: 200 advances cursor, 410/413 abandon without penalizing, 3x 503 suspends, refresh reactivates.
-    let step = engine.start_webhook_record_outcome(
-        sub_id.clone(),
-        "2".to_owned(),
-        Some(200),
-        None,
-        1,
-        t0 + 71_000,
-    );
-    let out_ok = run_with_webhooks(&mut engine, step, &store, &mut no_post);
-    assert_eq!(out_ok["retry"], false);
-    assert_eq!(out_ok["suspended"], false);
-
+    // 7. Outcomes: 410/413 abandon without penalizing, 3x 503 suspends, refresh reactivates.
     for code in [410u16, 413u16] {
         let step = engine.start_webhook_record_outcome(
             sub_id.clone(),
@@ -4532,7 +4592,20 @@ fn sep3415_webhooks_subscribe_verify_deliver_rotate_suspend_and_labels()
         );
         let out_drop = run_with_webhooks(&mut engine, step, &store, &mut no_post);
         assert_eq!(out_drop["retry"], false);
+        assert_eq!(out_drop["stop"], false);
         assert_eq!(out_drop["suspended"], false);
+    }
+
+    // Resign rejects invalid webhookId containing `.` or CRLF header injection.
+    for bad_wid in ["msg_1.injected", "msg_1\r\nX-Evil: 1", ""] {
+        let step = engine.start_webhook_resign(
+            sub_id.clone(),
+            bad_wid.to_owned(),
+            "{}".to_owned(),
+            t0 + 72_500,
+        );
+        let bad_resign = run_with_webhooks(&mut engine, step, &store, &mut no_post);
+        assert_eq!(bad_resign["ok"], false);
     }
 
     // 3 consecutive 503s suspend the subscription (suspend_after_failures: 3).

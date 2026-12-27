@@ -6,8 +6,9 @@ use serde_json::Value;
 use super::config::{de_some, unwrap_non_null_default};
 use crate::mcp::WebhookErrorCategory;
 use crate::store::{
-    Caller, EventAppendInput, EventAppended, EventRecord, EventScope, StoredEvent, TaskRecord,
-    WaiterPage, WebhookSubscriptionPage, WebhookSubscriptionRecord,
+    Caller, EventAppendInput, EventAppended, EventRecord, EventScope, StoredEvent,
+    SubscriptionPutStatus, TaskRecord, WaiterPage, WebhookSubscriptionPage,
+    WebhookSubscriptionRecord,
 };
 
 /// Capability failure classification so internal host exceptions never leak across the boundary.
@@ -83,7 +84,9 @@ pub enum Effect {
     SubscriptionGet {
         id: String,
     },
-    SubscriptionPut {
+    SubscriptionPutIfVersion {
+        #[serde(rename = "expectedVersion")]
+        expected_version: u64,
         subscription: Box<WebhookSubscriptionRecord>,
         #[serde(rename = "maxPerCaller")]
         max_per_caller: usize,
@@ -92,6 +95,11 @@ pub enum Effect {
     },
     SubscriptionDelete {
         id: String,
+    },
+    SubscriptionCount {
+        caller: Caller,
+        #[serde(rename = "nowMs")]
+        now_ms: u64,
     },
     SubscriptionFindMatching {
         #[serde(rename = "eventName")]
@@ -159,10 +167,14 @@ pub enum EffectResult {
         subscription: Option<Box<WebhookSubscriptionRecord>>,
     },
     SubscriptionPut {
-        ok: bool,
+        #[serde(rename = "putStatus")]
+        status: SubscriptionPutStatus,
     },
     SubscriptionDeleted {
         deleted: bool,
+    },
+    SubscriptionCount {
+        count: usize,
     },
     Subscriptions(WebhookSubscriptionPage),
     Verification {
@@ -214,7 +226,11 @@ impl<'de> Deserialize<'de> for EffectResult {
             #[serde(default)]
             subscription: Option<Box<WebhookSubscriptionRecord>>,
             #[serde(default)]
+            put_status: Option<SubscriptionPutStatus>,
+            #[serde(default)]
             deleted: Option<bool>,
+            #[serde(default)]
+            count: Option<usize>,
             #[serde(default)]
             subscriptions: Option<Vec<WebhookSubscriptionRecord>>,
             #[serde(default)]
@@ -277,14 +293,19 @@ impl<'de> Deserialize<'de> for EffectResult {
                 subscription: raw.subscription,
             }),
             "subscription_put" => Ok(Self::SubscriptionPut {
-                ok: raw
-                    .ok
-                    .ok_or_else(|| serde::de::Error::missing_field("ok"))?,
+                status: raw
+                    .put_status
+                    .ok_or_else(|| serde::de::Error::missing_field("putStatus"))?,
             }),
             "subscription_deleted" => Ok(Self::SubscriptionDeleted {
                 deleted: raw
                     .deleted
                     .ok_or_else(|| serde::de::Error::missing_field("deleted"))?,
+            }),
+            "subscription_count" => Ok(Self::SubscriptionCount {
+                count: raw
+                    .count
+                    .ok_or_else(|| serde::de::Error::missing_field("count"))?,
             }),
             "subscriptions" => Ok(Self::Subscriptions(WebhookSubscriptionPage {
                 subscriptions: raw
@@ -316,6 +337,7 @@ impl<'de> Deserialize<'de> for EffectResult {
                     "subscription",
                     "subscription_put",
                     "subscription_deleted",
+                    "subscription_count",
                     "subscriptions",
                     "verification",
                     "verification_stored",

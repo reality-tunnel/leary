@@ -16,7 +16,8 @@ pub use labels::{ControlFlowPolicy, LabelConfig, OutputLabelAction, SinkLabelAct
 pub use mcp::{EventDeliveryMode, TaskStatus, WebhookErrorCategory};
 pub use store::{
     Caller, EventAppendInput, EventAppended, EventPollQuery, EventRecord, EventScope,
-    InMemoryStore, PollPage, Store, StoredEvent, TaskRecord, WaitCondition, WaiterPage,
-    WebhookSubscriptionPage, WebhookSubscriptionRecord, WebhookSubscriptionStore, matches_filter,
+    InMemoryStore, PollPage, Store, StoredEvent, SubscriptionPutStatus, TaskRecord, WaitCondition,
+    WaiterPage, WebhookSubscriptionPage, WebhookSubscriptionRecord, WebhookSubscriptionStore,
+    matches_filter,
 };
 pub use vm::{VmError, VmLimits};

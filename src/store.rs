@@ -384,6 +384,8 @@ pub trait Store {
 #[serde(rename_all = "camelCase")]
 pub struct WebhookSubscriptionRecord {
     pub id: String,
+    #[serde(default)]
+    pub version: u64,
     pub caller: Caller,
     pub scope: EventScope,
     pub event_name: String,
@@ -420,6 +422,15 @@ impl WebhookSubscriptionRecord {
     }
 }
 
+/// Outcome of a conditional compare-and-set write to [`WebhookSubscriptionStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionPutStatus {
+    Ok,
+    Conflict,
+    QuotaExceeded,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebhookSubscriptionPage {
@@ -433,16 +444,24 @@ pub struct WebhookSubscriptionPage {
 pub trait WebhookSubscriptionStore {
     fn subscription_get(&self, id: &str) -> Option<WebhookSubscriptionRecord>;
 
-    /// Upserts `record`. When inserting a new subscription (or replacing an expired one), returns
-    /// `false` if the caller already holds at least `max_per_caller` live subscriptions at `now_ms`.
-    fn subscription_put(
+    /// Conditionally writes `record`:
+    /// - `expected_version == 0`: creates or replaces an expired record; returns `Conflict` if a
+    ///   live non-expired record exists, or `QuotaExceeded` if the caller already holds at least
+    ///   `max_per_caller` live subscriptions at `now_ms`.
+    /// - `expected_version > 0`: updates only if the record exists, is not expired at `now_ms`,
+    ///   and its stored `version == expected_version`; otherwise returns `Conflict`.
+    fn subscription_put_if_version(
         &self,
+        expected_version: u64,
         record: WebhookSubscriptionRecord,
         max_per_caller: usize,
         now_ms: u64,
-    ) -> bool;
+    ) -> SubscriptionPutStatus;
 
     fn subscription_delete(&self, id: &str) -> bool;
+
+    /// Counts live (non-expired at `now_ms`) subscriptions belonging to `caller`.
+    fn subscription_count(&self, caller: &Caller, now_ms: u64) -> usize;
 
     /// Active, verified, non-expired subscriptions for `event_name` in `scope`, ordered strictly
     /// by `id > after_id`.
@@ -704,33 +723,55 @@ impl WebhookSubscriptionStore for InMemoryStore {
         self.lock().subscriptions.get(id).cloned()
     }
 
-    fn subscription_put(
+    fn subscription_put_if_version(
         &self,
+        expected_version: u64,
         record: WebhookSubscriptionRecord,
         max_per_caller: usize,
         now_ms: u64,
-    ) -> bool {
+    ) -> SubscriptionPutStatus {
         let mut guard = self.lock();
-        let already_live = guard
-            .subscriptions
-            .get(&record.id)
-            .is_some_and(|existing| !existing.is_expired(now_ms));
-        if !already_live {
+        guard.subscriptions.retain(|_, s| !s.is_expired(now_ms));
+        guard.verifications.retain(|_, until| now_ms < *until);
+        if expected_version == 0 {
+            if guard.subscriptions.contains_key(&record.id) {
+                return SubscriptionPutStatus::Conflict;
+            }
             let live_for_caller = guard
                 .subscriptions
                 .values()
-                .filter(|s| s.caller == record.caller && !s.is_expired(now_ms))
+                .filter(|s| s.caller == record.caller)
                 .count();
             if live_for_caller >= max_per_caller {
-                return false;
+                return SubscriptionPutStatus::QuotaExceeded;
             }
+            guard.subscriptions.insert(record.id.clone(), record);
+            SubscriptionPutStatus::Ok
+        } else {
+            let matches = guard
+                .subscriptions
+                .get(&record.id)
+                .is_some_and(|existing| existing.version == expected_version);
+            if !matches {
+                return SubscriptionPutStatus::Conflict;
+            }
+            guard.subscriptions.insert(record.id.clone(), record);
+            SubscriptionPutStatus::Ok
         }
-        guard.subscriptions.insert(record.id.clone(), record);
-        true
     }
 
     fn subscription_delete(&self, id: &str) -> bool {
         self.lock().subscriptions.remove(id).is_some()
+    }
+
+    fn subscription_count(&self, caller: &Caller, now_ms: u64) -> usize {
+        let mut guard = self.lock();
+        guard.subscriptions.retain(|_, s| !s.is_expired(now_ms));
+        guard
+            .subscriptions
+            .values()
+            .filter(|s| s.caller == *caller)
+            .count()
     }
 
     fn subscription_find_matching(
@@ -748,14 +789,14 @@ impl WebhookSubscriptionStore for InMemoryStore {
         if !scope.is_valid() || limit == 0 {
             return page;
         }
-        let guard = self.lock();
+        let mut guard = self.lock();
+        guard.subscriptions.retain(|_, s| !s.is_expired(now_ms));
         for sub in guard.subscriptions.values() {
             if after_id.is_some_and(|after| sub.id.as_str() <= after)
                 || sub.event_name != event_name
                 || sub.scope != *scope
                 || !sub.active
                 || !sub.verified
-                || sub.is_expired(now_ms)
             {
                 continue;
             }
@@ -769,10 +810,9 @@ impl WebhookSubscriptionStore for InMemoryStore {
     }
 
     fn verification_get(&self, key: &str, now_ms: u64) -> bool {
-        self.lock()
-            .verifications
-            .get(key)
-            .is_some_and(|until| now_ms < *until)
+        let mut guard = self.lock();
+        guard.verifications.retain(|_, until| now_ms < *until);
+        guard.verifications.contains_key(key)
     }
 
     fn verification_put(&self, key: String, verified_until_ms: u64) {

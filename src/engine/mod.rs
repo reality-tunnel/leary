@@ -21,7 +21,7 @@ pub(crate) fn canonical_json_str(value: &Value) -> String {
     canonical::canonical_json(value)
 }
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -70,6 +70,7 @@ pub struct Engine {
     last_now_ms: u64,
     next_step_id: u64,
     pending: HashMap<u64, PendingStep>,
+    verify_rate: BTreeMap<String, VecDeque<u64>>,
 }
 
 impl Engine {
@@ -754,6 +755,10 @@ impl Engine {
                 self.handle_webhook_subscribe_verify_checked(*state, result)
             }
 
+            PendingStep::WebhookSubscribeQuotaCheck(state) => {
+                self.handle_webhook_subscribe_quota_checked(*state, result)
+            }
+
             PendingStep::WebhookSubscribeVerifyPost { state, nonce } => {
                 self.handle_webhook_subscribe_verify_posted(*state, nonce, result)
             }
@@ -770,8 +775,8 @@ impl Engine {
                 self.handle_webhook_subscribe_refresh_polled(*state, *existing, result)
             }
 
-            PendingStep::WebhookSubscribePersist(reply) => {
-                self.handle_webhook_subscribe_persisted(*reply, result)
+            PendingStep::WebhookSubscribePersist { state, reply } => {
+                self.handle_webhook_subscribe_persisted(*state, *reply, result)
             }
 
             PendingStep::WebhookUnsubscribeLoad {
@@ -825,26 +830,22 @@ impl Engine {
                 now_ms,
             } => self.handle_webhook_resign_loaded(webhook_id, body, now_ms, result),
 
-            PendingStep::WebhookOutcomeLoad {
-                event_cursor,
-                status,
-                error,
-                attempt,
-                now_ms,
-            } => self.handle_webhook_outcome_loaded(
-                event_cursor,
-                status,
-                error,
-                attempt,
-                now_ms,
-                result,
-            ),
+            PendingStep::WebhookOutcomeLoad(state) => {
+                self.handle_webhook_outcome_loaded(*state, result)
+            }
 
             PendingStep::WebhookOutcomePersist {
+                state,
                 retry,
                 retry_delay_ms,
                 suspended,
-            } => self.handle_webhook_outcome_persisted(retry, retry_delay_ms, suspended, result),
+            } => self.handle_webhook_outcome_persisted(
+                *state,
+                retry,
+                retry_delay_ms,
+                suspended,
+                result,
+            ),
 
             PendingStep::WebhookTerminateLoad {
                 code,

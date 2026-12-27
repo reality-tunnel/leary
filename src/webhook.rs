@@ -210,11 +210,27 @@ pub(crate) fn derive_subscription_id(
     format!("sub_{}", &digest[..32])
 }
 
-/// Deterministic verification cache key over `(principal, url)`.
-pub(crate) fn derive_verification_key(caller: &Caller, url: &str) -> String {
-    let key = serde_json::json!(["mcp-vfy/v1", caller.tenant, caller.subject, url]);
+/// Deterministic verification cache key over `(principal, canonical_host, port, path)`.
+pub(crate) fn derive_verification_key(caller: &Caller, parsed: &ParsedHttpsUrl) -> String {
+    let key = serde_json::json!([
+        "mcp-vfy/v1",
+        caller.tenant,
+        caller.subject,
+        parsed.host,
+        parsed.port,
+        parsed.path
+    ]);
     let digest = hex::encode(Sha256::digest(canonical_json_str(&key).as_bytes()));
     format!("vfy_{}", &digest[..32])
+}
+
+/// Validates a Standard Webhooks `webhook-id` (ASCII letters, digits, `_`, `-`; no `.` or CTL).
+pub(crate) fn is_valid_webhook_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn parse_authority(authority: &str) -> Result<(String, u16), &'static str> {
@@ -305,20 +321,29 @@ fn is_valid_dns_hostname(host: &str) -> bool {
     true
 }
 
-/// Rejects hex/octal/integer-encoded IPv4 literals (e.g. `2130706433`, `0x7f000001`, `0177.0.0.1`).
+/// Rejects hex/octal/integer-encoded IPv4 literals (including WHATWG bare `0x` labels such as
+/// `127.0x.0x.1`, `0x`, `0177.0x.1`) and hostnames with a numeric/hex final TLD label.
 fn looks_like_obfuscated_ipv4(host: &str) -> bool {
     let trimmed = host.strip_suffix('.').unwrap_or(host);
     let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
+    if parts.is_empty() {
         return false;
     }
-    parts.iter().all(|p| {
-        if let Some(hex) = p.strip_prefix("0x") {
-            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        } else {
-            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
-        }
-    })
+    if parts
+        .last()
+        .is_some_and(|last| is_numeric_or_hex_label(last))
+    {
+        return true;
+    }
+    parts.len() <= 4 && parts.iter().all(|p| is_numeric_or_hex_label(p))
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    if let Some(hex) = label.strip_prefix("0x") {
+        hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
+    }
 }
 
 fn is_statically_allowed_host(host: &str) -> bool {
@@ -329,6 +354,9 @@ fn is_statically_allowed_host(host: &str) -> bool {
         return is_globally_routable_v4(v4);
     }
     let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if !trimmed.contains('.') {
+        return false;
+    }
     !(trimmed == "localhost" || trimmed.ends_with(".localhost"))
 }
 
@@ -430,11 +458,20 @@ mod tests {
         assert!(validate_callback_url("https://[::ffff:127.0.0.1]/hook", &[], false).is_err());
         assert!(validate_callback_url("https://2130706433/hook", &[], false).is_err());
         assert!(validate_callback_url("https://0x7f000001/hook", &[], false).is_err());
+        assert!(validate_callback_url("https://127.0x.0x.1/hook", &[], false).is_err());
+        assert!(validate_callback_url("https://127.0X.0X.1/hook", &[], false).is_err());
+        assert!(validate_callback_url("https://0x/hook", &[], false).is_err());
+        assert!(validate_callback_url("https://169.254.0x.1/hook", &[], false).is_err());
+        assert!(validate_callback_url("https://metadata/computeMetadata/v1/", &[], false).is_err());
+        assert!(validate_callback_url("https://kubernetes/api", &[], false).is_err());
         assert!(validate_callback_url("https://localhost/hook", &[], false).is_err());
         assert!(validate_callback_url("https://sub.localhost./hook", &[], false).is_err());
         assert!(validate_callback_url("https://hooks.example.com/../secret", &[], false).is_err());
         assert!(validate_callback_url("https://hooks.example.com/hooks/a", &[], false).is_ok());
         assert!(validate_callback_url("https://93.184.216.34/hooks/a", &[], false).is_ok());
+        assert!(is_valid_webhook_id("msg_abc-123"));
+        assert!(!is_valid_webhook_id("msg_1.injected"));
+        assert!(!is_valid_webhook_id("msg_1\r\nX-Evil: 1"));
 
         // Allowlist prefix matching does not suffer host-prefix confusion
         let allow =

@@ -83,15 +83,24 @@ pub fn execute_subscription_effect(
         Effect::SubscriptionGet { id } => EffectResult::Subscription {
             subscription: subscriptions.subscription_get(&id).map(Box::new),
         },
-        Effect::SubscriptionPut {
+        Effect::SubscriptionPutIfVersion {
+            expected_version,
             subscription,
             max_per_caller,
             now_ms,
         } => EffectResult::SubscriptionPut {
-            ok: subscriptions.subscription_put(*subscription, max_per_caller, now_ms),
+            status: subscriptions.subscription_put_if_version(
+                expected_version,
+                *subscription,
+                max_per_caller,
+                now_ms,
+            ),
         },
         Effect::SubscriptionDelete { id } => EffectResult::SubscriptionDeleted {
             deleted: subscriptions.subscription_delete(&id),
+        },
+        Effect::SubscriptionCount { caller, now_ms } => EffectResult::SubscriptionCount {
+            count: subscriptions.subscription_count(&caller, now_ms),
         },
         Effect::SubscriptionFindMatching {
             event_name,

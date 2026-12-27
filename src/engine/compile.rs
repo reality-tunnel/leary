@@ -48,6 +48,7 @@ pub(super) struct CompiledWebhookConfig {
     pub(super) max_delivery_attempts: u32,
     pub(super) suspend_after_failures: u32,
     pub(super) max_body_bytes: usize,
+    pub(super) max_verifications_per_host_per_minute: u32,
 }
 
 pub(super) struct CompiledCapability {
@@ -131,8 +132,20 @@ impl Engine {
                 "webhooks.maxBodyBytes must be in 1024..=1048576".to_owned(),
             ));
         }
+        if wh.max_verifications_per_host_per_minute == 0
+            || wh.max_verifications_per_host_per_minute > 1_000
+        {
+            return Err(ConfigError(
+                "webhooks.maxVerificationsPerHostPerMinute must be in 1..=1000".to_owned(),
+            ));
+        }
         let mut allowed_url_prefixes = Vec::with_capacity(wh.allowed_url_prefixes.len());
         for raw_prefix in &wh.allowed_url_prefixes {
+            if raw_prefix.contains('?') {
+                return Err(ConfigError(format!(
+                    "invalid webhooks.allowedUrlPrefixes entry `{raw_prefix}`: query strings are not permitted"
+                )));
+            }
             let parsed = parse_https_url(raw_prefix).map_err(|err| {
                 ConfigError(format!(
                     "invalid webhooks.allowedUrlPrefixes entry `{raw_prefix}`: {err}"
@@ -159,6 +172,7 @@ impl Engine {
             max_delivery_attempts: wh.max_delivery_attempts,
             suspend_after_failures: wh.suspend_after_failures,
             max_body_bytes: wh.max_body_bytes,
+            max_verifications_per_host_per_minute: wh.max_verifications_per_host_per_minute,
         };
 
         let label_policy = Arc::new(
@@ -348,6 +362,7 @@ impl Engine {
             last_now_ms: 0,
             next_step_id: 0,
             pending: HashMap::new(),
+            verify_rate: BTreeMap::new(),
         })
     }
 }

@@ -155,6 +155,8 @@ pub struct WebhookConfig {
     pub suspend_after_failures: u32,
     #[serde(default = "default_webhook_max_body_bytes")]
     pub max_body_bytes: usize,
+    #[serde(default = "default_webhook_max_verifications_per_host_per_minute")]
+    pub max_verifications_per_host_per_minute: u32,
 }
 
 impl Default for WebhookConfig {
@@ -172,6 +174,8 @@ impl Default for WebhookConfig {
             max_delivery_attempts: default_webhook_max_attempts(),
             suspend_after_failures: default_webhook_suspend_after_failures(),
             max_body_bytes: default_webhook_max_body_bytes(),
+            max_verifications_per_host_per_minute:
+                default_webhook_max_verifications_per_host_per_minute(),
         }
     }
 }
@@ -301,6 +305,10 @@ fn default_webhook_suspend_after_failures() -> u32 {
 
 fn default_webhook_max_body_bytes() -> usize {
     256 * 1024
+}
+
+fn default_webhook_max_verifications_per_host_per_minute() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

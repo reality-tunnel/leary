@@ -66,7 +66,7 @@ fn is_valid_identity(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_IDENTITY_BYTES && !value.chars().any(char::is_control)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WaitCondition {
     InputRequired {
@@ -88,6 +88,54 @@ pub enum WaitCondition {
         )]
         after_cursor: Option<String>,
     },
+}
+
+impl<'de> Deserialize<'de> for WaitCondition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut obj) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("expected WaitCondition object"));
+        };
+        let Some(Value::String(kind)) = obj.remove("kind") else {
+            return Err(serde::de::Error::missing_field("kind"));
+        };
+        let req_str = |m: &mut serde_json::Map<String, Value>, k: &'static str| match m.remove(k) {
+            Some(Value::String(s)) => Ok(s),
+            Some(_) => Err(serde::de::Error::custom(format!("expected string `{k}`"))),
+            None => Err(serde::de::Error::missing_field(k)),
+        };
+        match kind.as_str() {
+            "input_required" => Ok(Self::InputRequired {
+                key: req_str(&mut obj, "key")?,
+                message: req_str(&mut obj, "message")?,
+                requested_schema: obj
+                    .remove("requestedSchema")
+                    .ok_or_else(|| serde::de::Error::missing_field("requestedSchema"))?,
+            }),
+            "event" => {
+                let event_name = req_str(&mut obj, "eventName")?;
+                let filter = match obj.remove("filter") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v),
+                };
+                let after_cursor = match obj.remove("afterCursor") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s),
+                    Some(_) => {
+                        return Err(serde::de::Error::custom("expected string `afterCursor`"));
+                    }
+                };
+                Ok(Self::Event {
+                    event_name,
+                    filter,
+                    after_cursor,
+                })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["input_required", "event"],
+            )),
+        }
+    }
 }
 
 impl WaitCondition {
@@ -210,7 +258,7 @@ impl TaskRecord {
         map.insert("taskId".to_owned(), json!(self.task_id));
         map.insert(
             "status".to_owned(),
-            serde_json::to_value(status).unwrap_or_else(|_| json!("working")),
+            Value::String(status.as_str().to_owned()),
         );
         if let Some(msg) = &self.status_message {
             map.insert("statusMessage".to_owned(), json!(msg));

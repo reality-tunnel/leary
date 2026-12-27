@@ -26,7 +26,7 @@ pub(crate) enum IncomingMessage {
 }
 
 pub(crate) fn parse_incoming_message(raw: Value) -> Result<IncomingMessage, &'static str> {
-    let Some(mut obj) = raw.as_object().cloned() else {
+    let Value::Object(mut obj) = raw else {
         return Err("invalid JSON-RPC request");
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -135,6 +135,16 @@ pub enum TaskStatus {
 impl TaskStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::InputRequired => "input_required",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
     }
 }
 

@@ -28,7 +28,25 @@ rmcp = { version = "3.17.0", features = ["server", "transport-io", "client"] }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "io-util"] }
 
 [profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
 strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.serde]
+opt-level = "s"
+
+[profile.release.package.serde_core]
+opt-level = "s"
+
+[profile.release.package.serde_json]
+opt-level = "s"
+
+[profile.release.package.psychoscript]
+opt-level = "s"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value};
 
 const MAX_REGEX_BYTES: usize = 64 * 1024;
 const MAX_DEPTH: usize = 64;
+const MAX_NODES: usize = 4_096;
 
 const TYPE_NULL: u8 = 1 << 0;
 const TYPE_BOOL: u8 = 1 << 1;
@@ -84,7 +85,7 @@ struct ObjectNode {
     unevaluated_items: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Decimal {
     mantissa: i128,
     scale: i32,
@@ -488,10 +489,15 @@ struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn alloc(&mut self, node: Node) -> usize {
+    fn alloc(&mut self, node: Node) -> Result<usize, SchemaError> {
+        if self.nodes.len() >= MAX_NODES {
+            return Err(SchemaError(
+                "schema exceeds maximum compiled node count".to_owned(),
+            ));
+        }
         let id = self.nodes.len();
         self.nodes.push(node);
-        id
+        Ok(id)
     }
 
     fn compile_node(&mut self, schema: &'a Value, depth: usize) -> Result<usize, SchemaError> {
@@ -501,9 +507,12 @@ impl<'a> Compiler<'a> {
             ));
         }
         match schema {
-            Value::Bool(b) => Ok(self.alloc(Node::Bool(*b))),
+            Value::Bool(b) => self.alloc(Node::Bool(*b)),
             Value::Object(map) => {
-                let id = self.alloc(Node::Bool(true));
+                let id = self.alloc(Node::Bool(true))?;
+                if depth == 0 {
+                    self.refs.insert("#".to_owned(), id);
+                }
                 let compiled = self.compile_object(map, depth)?;
                 if let Some(slot) = self.nodes.get_mut(id) {
                     *slot = Node::Object(Box::new(compiled));
@@ -515,11 +524,16 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_ref(&mut self, ptr: &str, depth: usize) -> Result<usize, SchemaError> {
+        if depth > MAX_DEPTH {
+            return Err(SchemaError(
+                "schema nesting exceeds maximum depth".to_owned(),
+            ));
+        }
         if let Some(&id) = self.refs.get(ptr) {
             return Ok(id);
         }
         let target = resolve_pointer(self.root_doc, ptr)?;
-        let id = self.alloc(Node::Bool(true));
+        let id = self.alloc(Node::Bool(true))?;
         self.refs.insert(ptr.to_owned(), id);
         let node = match target {
             Value::Bool(b) => Node::Bool(*b),
@@ -543,6 +557,18 @@ impl<'a> Compiler<'a> {
                 return Err(SchemaError("$schema must be a string".to_owned()));
             };
             parse_draft(uri)?;
+        }
+        for unsupported in [
+            "$dynamicRef",
+            "$dynamicAnchor",
+            "$recursiveRef",
+            "$recursiveAnchor",
+        ] {
+            if map.contains_key(unsupported) {
+                return Err(SchemaError(format!(
+                    "unsupported JSON Schema keyword `{unsupported}`"
+                )));
+            }
         }
         if let Some(ref_val) = map.get("$ref") {
             let Some(ptr) = ref_val.as_str() else {
@@ -968,6 +994,8 @@ fn json_eq(a: &Value, b: &Value) -> bool {
                 xi == yi
             } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
                 xu == yu
+            } else if let (Some(dx), Some(dy)) = (parse_decimal(x), parse_decimal(y)) {
+                dx == dy
             } else {
                 x.as_f64() == y.as_f64()
             }
@@ -1007,12 +1035,14 @@ fn parse_decimal(num: &Number) -> Option<Decimal> {
             scale: 0,
         });
     }
-    let mut mantissa = trimmed.parse::<i128>().ok()?;
+    let stripped = trimmed.trim_end_matches('0');
+    let trailing = i32::try_from(trimmed.len().saturating_sub(stripped.len())).ok()?;
+    let mut mantissa = stripped.parse::<i128>().ok()?;
     if neg {
         mantissa = mantissa.checked_neg()?;
     }
     let frac_len = i32::try_from(frac_part.len()).ok()?;
-    let scale = exp_part.checked_sub(frac_len)?;
+    let scale = exp_part.checked_sub(frac_len)?.checked_add(trailing)?;
     Some(Decimal { mantissa, scale })
 }
 
@@ -1141,5 +1171,42 @@ mod tests {
             rec.as_ref()
                 .is_some_and(|v| !v.is_valid(&json!({ "next": 42 })))
         );
+
+        // Reject unsupported dynamic referencing keywords fail-closed.
+        assert!(Validator::compile(&json!({ "$dynamicRef": "#node" })).is_err());
+        assert!(Validator::compile(&json!({ "$recursiveRef": "#" })).is_err());
+
+        // Exact integer vs float equality in const/enum (1 == 1.0, 2^53+1 != 2^53).
+        let eq_v = Validator::compile(&json!({ "const": 9_007_199_254_740_993_i64 })).ok();
+        assert!(
+            eq_v.as_ref()
+                .is_some_and(|v| v.is_valid(&json!(9_007_199_254_740_993_i64)))
+        );
+        assert!(
+            eq_v.as_ref()
+                .is_some_and(|v| !v.is_valid(&json!(9_007_199_254_740_992.0)))
+        );
+        let one_v = Validator::compile(&json!({ "enum": [1] })).ok();
+        assert!(one_v.as_ref().is_some_and(|v| v.is_valid(&json!(1.0))));
+
+        // Bound total compiled node count to prevent huge-schema DoS.
+        let mut huge_props = serde_json::Map::new();
+        for i in 0..=MAX_NODES {
+            huge_props.insert(format!("p{i}"), json!({ "type": "string" }));
+        }
+        assert!(
+            Validator::compile(&json!({ "type": "object", "properties": huge_props })).is_err()
+        );
+
+        // Bound chained $ref compile recursion depth.
+        let mut ref_defs = serde_json::Map::new();
+        for i in 0..=(MAX_DEPTH + 2) {
+            ref_defs.insert(
+                format!("r{i}"),
+                json!({ "$ref": format!("#/$defs/r{}", i + 1) }),
+            );
+        }
+        ref_defs.insert(format!("r{}", MAX_DEPTH + 3), json!({ "type": "string" }));
+        assert!(Validator::compile(&json!({ "$ref": "#/$defs/r0", "$defs": ref_defs })).is_err());
     }
 }

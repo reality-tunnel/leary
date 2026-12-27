@@ -3605,7 +3605,7 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
       }
       if (delayPollMs > 0) {
         return new Promise<typeof res>((resolve, reject) => {
-          setTimeout(() => {
+          const timer = setTimeout(() => {
             if (failFanOnce) {
               failFanOnce = false;
               reject(new Error("transient store outage"));
@@ -3613,6 +3613,9 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
             }
             resolve(fanStore.eventPoll(q));
           }, delayPollMs);
+          if (typeof timer === "object" && "unref" in timer) {
+            timer.unref();
+          }
         });
       }
       if (failFanOnce) {
@@ -3797,4 +3800,84 @@ test("SEP-3415 events/stream pushes live events, heartbeats, labels, and SSE ove
   await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 4 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(pollCalls, callsBefore);
+
+  // 6) terminate() stops buffered replay frames immediately and aborts an in-flight slow poll.
+  const bufferedHandle = await fanLeary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "term-buffered",
+    method: "events/stream",
+    params: { name: "fan.ev", cursor: "0", heartbeatMs: 10_000 },
+  });
+  assert.equal(bufferedHandle.ok, true);
+  bufferedHandle.terminate({
+    code: -32024,
+    message: "Forbidden",
+    data: { reason: "Access revoked" },
+  });
+  const bufferedFrames: Array<Record<string, unknown>> = [];
+  for await (const frame of bufferedHandle.events) {
+    bufferedFrames.push(frame);
+  }
+  assert.equal(bufferedFrames.length, 2);
+  assert.equal(bufferedFrames[0]?.["method"], "notifications/events/terminated");
+  assert.equal(bufferedFrames[1]?.["id"], "term-buffered");
+
+  // Slow in-flight poll is aborted promptly by terminate() without delivering the new event.
+  const slowHandle = await fanLeary.openEventStream(alice, {
+    jsonrpc: "2.0",
+    id: "term-slow",
+    method: "events/stream",
+    params: { name: "fan.ev", cursor: null, heartbeatMs: 10_000 },
+  });
+  assert.equal(slowHandle.ok, true);
+  const slowIter = slowHandle.events[Symbol.asyncIterator]();
+  const slowActive = await slowIter.next();
+  assert.equal(slowActive.value?.["method"], "notifications/events/active");
+
+  delayPollMs = 3_000;
+  const slowStart = Date.now();
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 5 });
+  const slowPending = slowIter.next();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  slowHandle.terminate({ code: -32024, message: "Forbidden" });
+  const slowFirst = await slowPending;
+  assert.equal(slowFirst.done, false);
+  assert.equal(slowFirst.value["method"], "notifications/events/terminated");
+  assert.ok(Date.now() - slowStart < 1_000, "terminate() should abort slow poll promptly");
+  const slowSecond = await slowIter.next();
+  assert.equal(slowSecond.done, false);
+  assert.equal(slowSecond.value["id"], "term-slow");
+  const slowEnd = await slowIter.next();
+  assert.equal(slowEnd.done, true);
+  delayPollMs = 0;
+
+  // 7) Throwing onStreamOpen cleans up the stream listener so later ingests trigger zero polls.
+  const throwingHttp = createHttpHandler(fanLeary, {
+    authenticate: () => alice,
+    onStreamOpen: () => {
+      throw new Error("boom in hook");
+    },
+  });
+  const throwRes = await throwingHttp(
+    new Request("https://api.example.com/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Mcp-Method": "events/stream",
+        "Mcp-Name": "fan.ev",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 601,
+        method: "events/stream",
+        params: { name: "fan.ev", cursor: null },
+      }),
+    }),
+  );
+  assert.equal(throwRes.status, 500);
+  const callsAfterThrow = pollCalls;
+  await fanLeary.ingestEvent({ tenant: "acme" }, "fan.ev", { n: 6 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(pollCalls, callsAfterThrow);
 });

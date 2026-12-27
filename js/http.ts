@@ -241,12 +241,18 @@ export function createHttpHandler(
             },
           });
         }
-        options.onStreamOpen?.({
-          caller,
-          subscriptionId: opened.subscriptionId,
-          close: () => opened.close(),
-          terminate: (error) => opened.terminate(error),
-        });
+        try {
+          options.onStreamOpen?.({
+            caller,
+            subscriptionId: opened.subscriptionId,
+            close: () => opened.close(),
+            terminate: (error) => opened.terminate(error),
+          });
+        } catch (err) {
+          opened.close();
+          request.signal.removeEventListener("abort", onReqAbort);
+          throw err;
+        }
         const iterator = opened.events[Symbol.asyncIterator]();
         const sse = new ReadableStream<Uint8Array>({
           async pull(controller) {

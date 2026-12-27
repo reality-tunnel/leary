@@ -776,7 +776,9 @@ export async function createLeary<
     if (signal?.aborted) {
       throw abortError(signal);
     }
-    if (inFlightStreamPolls >= MAX_CONCURRENT_STREAM_POLLS) {
+    if (inFlightStreamPolls < MAX_CONCURRENT_STREAM_POLLS) {
+      inFlightStreamPolls += 1;
+    } else {
       await new Promise<void>((resolve, reject) => {
         const grant = () => {
           if (signal !== undefined) {
@@ -797,13 +799,18 @@ export async function createLeary<
         }
       });
     }
-    inFlightStreamPolls += 1;
     try {
+      if (signal?.aborted) {
+        throw abortError(signal);
+      }
       return await run();
     } finally {
-      inFlightStreamPolls -= 1;
       const next = streamPollWaiters.shift();
-      next?.();
+      if (next !== undefined) {
+        next();
+      } else {
+        inFlightStreamPolls -= 1;
+      }
     }
   }
 
@@ -1224,8 +1231,11 @@ export async function createLeary<
         replayMaxAgeMs = undefined;
       }
 
+      const pollAbort = new AbortController();
+
       const onAbort = () => {
         cleanup();
+        pollAbort.abort(signal?.reason);
         triggerWake();
       };
       const cleanup = () => {
@@ -1241,6 +1251,7 @@ export async function createLeary<
 
       if (signal?.aborted) {
         cleanup();
+        pollAbort.abort(signal.reason);
       } else {
         if (registeredKey !== listenerKey) {
           registerListener(listenerKey);
@@ -1263,6 +1274,7 @@ export async function createLeary<
           terminationError = error;
           closedByServer = true;
           cleanup();
+          pollAbort.abort(new Error("stream terminated"));
           triggerWake();
         }
       };
@@ -1274,6 +1286,11 @@ export async function createLeary<
         try {
           for (const frame of initialFrames) {
             if (signal?.aborted) {
+              return;
+            }
+            if (terminationError !== null) {
+              yield streamTerminatedNotification(subscriptionId, terminationError);
+              yield streamCloseResult(subscriptionId);
               return;
             }
             lastActivityAt = Date.now();
@@ -1347,7 +1364,7 @@ export async function createLeary<
             const prevCursor = cursor;
 
             try {
-              const { response: pollRes } = await withStreamPollSlot(signal, () =>
+              const { response: pollRes } = await withStreamPollSlot(pollAbort.signal, () =>
                 drive(
                   {
                     cmd: "start_event_stream_poll",
@@ -1361,9 +1378,17 @@ export async function createLeary<
                     emitHeartbeatIfEmpty: heartbeatDue,
                     nowMs: replayMaxAgeMs !== undefined ? initialNowMs : now(),
                   },
-                  signal,
+                  pollAbort.signal,
                 ),
               );
+              if (signal?.aborted) {
+                return;
+              }
+              if (terminationError !== null) {
+                yield streamTerminatedNotification(subscriptionId, terminationError);
+                yield streamCloseResult(subscriptionId);
+                return;
+              }
               const polled = pollRes as StreamPollReply | null;
               if (polled === null || !polled.ok) {
                 throw new Error(polled?.error ?? "missing stream poll response");
@@ -1385,6 +1410,11 @@ export async function createLeary<
               }
               for (const frame of polled.frames) {
                 if (signal?.aborted) {
+                  return;
+                }
+                if (terminationError !== null) {
+                  yield streamTerminatedNotification(subscriptionId, terminationError);
+                  yield streamCloseResult(subscriptionId);
                   return;
                 }
                 lastActivityAt = Date.now();

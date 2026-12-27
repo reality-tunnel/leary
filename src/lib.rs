@@ -1,6 +1,7 @@
 mod engine;
 mod labels;
 mod mcp;
+mod schema;
 mod store;
 mod time;
 mod vm;

@@ -26,7 +26,7 @@ pub(crate) enum IncomingMessage {
 }
 
 pub(crate) fn parse_incoming_message(raw: Value) -> Result<IncomingMessage, &'static str> {
-    let Some(mut obj) = raw.as_object().cloned() else {
+    let Value::Object(mut obj) = raw else {
         return Err("invalid JSON-RPC request");
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -135,6 +135,16 @@ pub enum TaskStatus {
 impl TaskStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::InputRequired => "input_required",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
     }
 }
 
@@ -287,15 +297,8 @@ pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> V
 
 pub(crate) fn build_validator(
     schema: &Value,
-) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
-    const MAX_REGEX_BYTES: usize = 64 * 1024;
-    jsonschema::options()
-        .with_pattern_options(
-            jsonschema::PatternOptions::regex()
-                .size_limit(MAX_REGEX_BYTES)
-                .dfa_size_limit(MAX_REGEX_BYTES),
-        )
-        .build(schema)
+) -> Result<crate::schema::Validator, crate::schema::SchemaError> {
+    crate::schema::Validator::compile(schema)
 }
 
 pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
@@ -324,6 +327,9 @@ pub(crate) fn validate_elicit_schema(schema: &Value) -> bool {
         return false;
     }
     if obj.keys().any(|k| !ALLOWED_ROOT_KEYS.contains(&k.as_str())) {
+        return false;
+    }
+    if !validate_string_annotations(obj) {
         return false;
     }
     if let Some(meta) = obj.get("$schema")
@@ -390,6 +396,9 @@ fn validate_elicit_property(prop: &Value) -> bool {
     let Some(prop_obj) = prop.as_object() else {
         return false;
     };
+    if !validate_string_annotations(prop_obj) {
+        return false;
+    }
     let Some(ty) = prop_obj.get("type").and_then(Value::as_str) else {
         return false;
     };
@@ -448,6 +457,9 @@ fn validate_elicit_property(prop: &Value) -> bool {
             if items.keys().any(|k| !ITEM_KEYS.contains(&k.as_str())) {
                 return false;
             }
+            if !validate_string_annotations(items) {
+                return false;
+            }
             if items
                 .get("type")
                 .is_some_and(|t| t.as_str() != Some("string"))
@@ -468,11 +480,19 @@ fn validate_elicit_property(prop: &Value) -> bool {
     }
 }
 
+const MAX_ELICIT_OPTIONS: usize = 256;
+
+fn validate_string_annotations(obj: &Map<String, Value>) -> bool {
+    ["title", "description", "format"]
+        .into_iter()
+        .all(|k| obj.get(k).is_none_or(Value::is_string))
+}
+
 fn validate_string_enum(value: &Value) -> bool {
     let Some(arr) = value.as_array() else {
         return false;
     };
-    !arr.is_empty() && arr.iter().all(Value::is_string)
+    !arr.is_empty() && arr.len() <= MAX_ELICIT_OPTIONS && arr.iter().all(Value::is_string)
 }
 
 fn validate_const_title_options(value: &Value) -> bool {
@@ -480,6 +500,7 @@ fn validate_const_title_options(value: &Value) -> bool {
         return false;
     };
     !arr.is_empty()
+        && arr.len() <= MAX_ELICIT_OPTIONS
         && arr.iter().all(|item| {
             item.as_object().is_some_and(|m| {
                 m.get("const").is_some_and(Value::is_string)

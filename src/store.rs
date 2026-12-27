@@ -66,7 +66,7 @@ fn is_valid_identity(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_IDENTITY_BYTES && !value.chars().any(char::is_control)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WaitCondition {
     InputRequired {
@@ -88,6 +88,60 @@ pub enum WaitCondition {
         )]
         after_cursor: Option<String>,
     },
+}
+
+fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl<'de> Deserialize<'de> for WaitCondition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawWaitCondition {
+            kind: String,
+            #[serde(default)]
+            key: Option<String>,
+            #[serde(default)]
+            message: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            requested_schema: Option<Value>,
+            #[serde(default)]
+            event_name: Option<String>,
+            #[serde(default)]
+            filter: Option<Value>,
+            #[serde(default)]
+            after_cursor: Option<String>,
+        }
+
+        let raw = RawWaitCondition::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "input_required" => Ok(Self::InputRequired {
+                key: raw
+                    .key
+                    .ok_or_else(|| serde::de::Error::missing_field("key"))?,
+                message: raw
+                    .message
+                    .ok_or_else(|| serde::de::Error::missing_field("message"))?,
+                requested_schema: raw
+                    .requested_schema
+                    .ok_or_else(|| serde::de::Error::missing_field("requestedSchema"))?,
+            }),
+            "event" => Ok(Self::Event {
+                event_name: raw
+                    .event_name
+                    .ok_or_else(|| serde::de::Error::missing_field("eventName"))?,
+                filter: raw.filter,
+                after_cursor: raw.after_cursor,
+            }),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["input_required", "event"],
+            )),
+        }
+    }
 }
 
 impl WaitCondition {
@@ -210,7 +264,7 @@ impl TaskRecord {
         map.insert("taskId".to_owned(), json!(self.task_id));
         map.insert(
             "status".to_owned(),
-            serde_json::to_value(status).unwrap_or_else(|_| json!("working")),
+            Value::String(status.as_str().to_owned()),
         );
         if let Some(msg) = &self.status_message {
             map.insert("statusMessage".to_owned(), json!(msg));

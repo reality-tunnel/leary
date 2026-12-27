@@ -94,7 +94,7 @@ impl VmLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum VmTurn {
     Done {
@@ -105,7 +105,6 @@ pub(crate) enum VmTurn {
     },
     Call {
         name: String,
-        #[serde(default)]
         args: Value,
     },
     Elicit {
@@ -116,15 +115,58 @@ pub(crate) enum VmTurn {
     WaitEvent {
         #[serde(rename = "eventName")]
         event_name: String,
-        #[serde(default)]
         filter: Option<Value>,
     },
     EmitEvent {
         #[serde(rename = "eventName")]
         event_name: String,
-        #[serde(default)]
         payload: Value,
     },
+}
+
+impl VmTurn {
+    fn from_value(value: Value) -> Result<Self, &'static str> {
+        let Value::Object(mut obj) = value else {
+            return Err("expected object");
+        };
+        let Some(Value::String(status)) = obj.remove("status") else {
+            return Err("missing string `status`");
+        };
+        let take_str = |m: &mut serde_json::Map<String, Value>, k: &str| match m.remove(k) {
+            Some(Value::String(s)) => Ok(s),
+            _ => Err("missing or invalid string field"),
+        };
+        match status.as_str() {
+            "done" => Ok(Self::Done {
+                value: obj.remove("value").ok_or("missing `value`")?,
+            }),
+            "error" => Ok(Self::Error {
+                message: take_str(&mut obj, "message")?,
+            }),
+            "call" => Ok(Self::Call {
+                name: take_str(&mut obj, "name")?,
+                args: obj.remove("args").unwrap_or(Value::Null),
+            }),
+            "elicit" => Ok(Self::Elicit {
+                message: take_str(&mut obj, "message")?,
+                requested_schema: obj
+                    .remove("requestedSchema")
+                    .ok_or("missing `requestedSchema`")?,
+            }),
+            "wait_event" => Ok(Self::WaitEvent {
+                event_name: take_str(&mut obj, "eventName")?,
+                filter: match obj.remove("filter") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v),
+                },
+            }),
+            "emit_event" => Ok(Self::EmitEvent {
+                event_name: take_str(&mut obj, "eventName")?,
+                payload: obj.remove("payload").unwrap_or(Value::Null),
+            }),
+            _ => Err("unknown status"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3010,7 +3052,7 @@ fn parse_turn(outcome: psychoscript::Outcome) -> Result<VmTurn, VmError> {
     let json = outcome
         .json()
         .map_err(|diag| classify_diagnostic(&diag, false))?;
-    serde_json::from_value(json)
+    VmTurn::from_value(json)
         .map_err(|err| VmError::Runtime(format!("invalid workflow yield payload: {err}")))
 }
 

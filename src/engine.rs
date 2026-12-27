@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::schema::Validator;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64URL};
-use jsonschema::Validator;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ const MAX_INLINE_WAKE_DEPTH: usize = 4;
 const MAX_WAITER_PAGE_BYTES: usize = 3 * 1024 * 1024;
 const WAITER_RECORD_OVERHEAD_BYTES: usize = 4_096;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolKind {
     Direct {
@@ -48,6 +48,57 @@ pub enum ToolKind {
         #[serde(default)]
         typescript: bool,
     },
+}
+
+fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+fn unwrap_non_null_default<T: Default, E: serde::de::Error>(
+    field: Option<Option<T>>,
+    name: &'static str,
+) -> Result<T, E> {
+    match field {
+        None => Ok(T::default()),
+        Some(Some(v)) => Ok(v),
+        Some(None) => Err(E::custom(format!("expected non-null `{name}`"))),
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawToolKind {
+            kind: String,
+            #[serde(default)]
+            capability: Option<String>,
+            #[serde(default)]
+            source: Option<String>,
+            #[serde(default, deserialize_with = "de_some")]
+            typescript: Option<Option<bool>>,
+        }
+
+        let raw = RawToolKind::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "direct" => Ok(Self::Direct {
+                capability: raw
+                    .capability
+                    .ok_or_else(|| serde::de::Error::missing_field("capability"))?,
+            }),
+            "workflow" => Ok(Self::Workflow {
+                source: raw
+                    .source
+                    .ok_or_else(|| serde::de::Error::missing_field("source"))?,
+                typescript: unwrap_non_null_default(raw.typescript, "typescript")?,
+            }),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["direct", "workflow"],
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,7 +305,7 @@ pub enum Effect {
 }
 
 /// Host's reply to an [`Effect`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EffectResult {
     Task {
@@ -288,6 +339,102 @@ pub enum EffectResult {
         ok: bool,
         value: Value,
     },
+}
+
+impl<'de> Deserialize<'de> for EffectResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawEffectResult {
+            kind: String,
+            #[serde(default)]
+            task: Option<Box<TaskRecord>>,
+            #[serde(default)]
+            ok: Option<bool>,
+            #[serde(default)]
+            tasks: Option<Vec<TaskRecord>>,
+            #[serde(default, deserialize_with = "de_some")]
+            has_more: Option<Option<bool>>,
+            #[serde(default)]
+            record: Option<EventRecord>,
+            #[serde(default)]
+            cursor: Option<String>,
+            #[serde(default)]
+            duplicate: Option<bool>,
+            #[serde(default)]
+            event: Option<StoredEvent>,
+            #[serde(default)]
+            events: Option<Vec<EventRecord>>,
+            #[serde(default, deserialize_with = "de_some")]
+            event_cursors: Option<Option<Vec<String>>>,
+            #[serde(default, deserialize_with = "de_some")]
+            truncated: Option<Option<bool>>,
+            #[serde(default, deserialize_with = "de_some")]
+            invalid_cursor: Option<Option<bool>>,
+            #[serde(default, deserialize_with = "de_some")]
+            value: Option<Value>,
+        }
+
+        let raw = RawEffectResult::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "task" => Ok(Self::Task { task: raw.task }),
+            "cas" => Ok(Self::Cas {
+                ok: raw
+                    .ok
+                    .ok_or_else(|| serde::de::Error::missing_field("ok"))?,
+            }),
+            "tasks" => Ok(Self::Tasks(WaiterPage {
+                tasks: raw
+                    .tasks
+                    .ok_or_else(|| serde::de::Error::missing_field("tasks"))?,
+                has_more: unwrap_non_null_default(raw.has_more, "hasMore")?,
+            })),
+            "event_appended" => Ok(Self::EventAppended(EventAppended {
+                record: raw
+                    .record
+                    .ok_or_else(|| serde::de::Error::missing_field("record"))?,
+                cursor: raw
+                    .cursor
+                    .ok_or_else(|| serde::de::Error::missing_field("cursor"))?,
+                duplicate: raw
+                    .duplicate
+                    .ok_or_else(|| serde::de::Error::missing_field("duplicate"))?,
+            })),
+            "event" => Ok(Self::Event { event: raw.event }),
+            "events_polled" => Ok(Self::EventsPolled {
+                events: raw
+                    .events
+                    .ok_or_else(|| serde::de::Error::missing_field("events"))?,
+                event_cursors: unwrap_non_null_default(raw.event_cursors, "eventCursors")?,
+                cursor: raw
+                    .cursor
+                    .ok_or_else(|| serde::de::Error::missing_field("cursor"))?,
+                truncated: unwrap_non_null_default(raw.truncated, "truncated")?,
+                has_more: unwrap_non_null_default(raw.has_more, "hasMore")?,
+                invalid_cursor: unwrap_non_null_default(raw.invalid_cursor, "invalidCursor")?,
+            }),
+            "capability" => Ok(Self::Capability {
+                ok: raw
+                    .ok
+                    .ok_or_else(|| serde::de::Error::missing_field("ok"))?,
+                value: raw
+                    .value
+                    .ok_or_else(|| serde::de::Error::missing_field("value"))?,
+            }),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[
+                    "task",
+                    "cas",
+                    "tasks",
+                    "event_appended",
+                    "event",
+                    "events_polled",
+                    "capability",
+                ],
+            )),
+        }
+    }
 }
 
 /// Result of advancing the sans-IO engine by one turn.

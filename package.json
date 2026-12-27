@@ -1,8 +1,38 @@
 {
   "name": "@realitytunnel/leary",
   "version": "0.1.0",
+  "description": "Embeddable, Wasm-first MCP (2026-07-28) server library for durable tasks, events, and PII redaction.",
   "type": "module",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/reality-tunnel/leary.git"
+  },
+  "homepage": "https://github.com/reality-tunnel/leary#readme",
+  "bugs": {
+    "url": "https://github.com/reality-tunnel/leary/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "mcp-tasks",
+    "mcp-events",
+    "model-context-protocol",
+    "wasm",
+    "webassembly",
+    "psychoscript",
+    "workflows",
+    "durable-execution",
+    "pii-redaction",
+    "confidentiality",
+    "sep-3415"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

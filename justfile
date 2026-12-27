@@ -1,7 +1,11 @@
 default:
     @just --list
 
-check: fmt-check lint wasm-build test ts-check
+check: fmt-check lint wasm-build test ts-check pack-check
+
+pack-check:
+    cargo package --list --locked --allow-dirty >/dev/null
+    node -e 'const out=JSON.parse(require("node:child_process").execFileSync("npm",["pack","--dry-run","--json"],{encoding:"utf8"}));const files=new Set(out[0].files.map(f=>f.path));for(const req of["dist/leary.wasm","dist/index.js","dist/index.d.ts","dist/guest.d.ts","skills/leary/SKILL.md","README.md","LICENSE-MIT","LICENSE-APACHE"]){if(!files.has(req)){console.error("missing packed file:",req);process.exit(1);}}'
 
 fmt-check:
     cargo fmt --all -- --check

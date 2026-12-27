@@ -7,6 +7,30 @@ name = "leary"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "Embeddable, sans-IO Wasm-first MCP server library for durable tasks, events, and PII redaction."
+repository = "https://github.com/reality-tunnel/leary"
+homepage = "https://github.com/reality-tunnel/leary"
+readme = "README.md"
+keywords = ["mcp", "mcp-server", "wasm", "psychoscript", "workflows"]
+categories = ["wasm", "network-programming", "web-programming"]
+exclude = [
+    ".agents/",
+    ".github/",
+    ".oxfmtrc.json",
+    ".oxlintrc.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CODING_STANDARDS.md",
+    "assets/",
+    "dist/",
+    "dist-*/",
+    "examples/",
+    "js/",
+    "justfile",
+    "package*.json",
+    "skills/",
+    "tsconfig*.json",
+]
 
 [dependencies]
 base64 = "0.23.1"

@@ -1,31 +1,31 @@
 # Design
 
-`leary` is an embeddable, sans-IO Rust MCP server library focused on **Events and Tasks**, compiled to **Core Wasm (`wasm32-wasip1`)** so any Wasm-capable runtime (Node/Bun/Workers, Java/Chicory, Go/wazero, Rust/wasmtime) can embed it.
+`leary` is an embeddable, sans-IO Rust MCP server library focused on **Events, Tasks, and declarative confidentiality labels**, compiled to **Core Wasm (`wasm32-wasip1`, ~6.1 MiB raw / ~2.0 MiB gzip)** so any Wasm-capable runtime (Node, Bun, Cloudflare Workers, Java/Chicory, Go/wazero, Rust/wasmtime) can embed it.
 
 ## Boundary
 
 | Layer | Owns |
 |---|---|
-| `leary` (Rust core / `leary.wasm`) | MCP `2026-07-28`+ JSON-RPC wire types (minimal `serde`, zero `tokio`), Tasks & Events state machine, schema validation, Psychoscript VM |
-| Host app / host SDK | Transport (HTTP/stdio), authentication (verified `Caller`), storage, domain capability execution |
+| `leary` (Rust core / `leary.wasm`) | MCP `2026-07-28`+ JSON-RPC wire types (minimal `serde`, zero `tokio`), Tasks & Events state machine, in-tree JSON Schema validator (`regex-automata`), Psychoscript VM + confidentiality label enforcement |
+| Host app / host SDK | Transport (HTTP/Fetch/stdio), authentication (verified `Caller`), durable `Store`, domain capability execution, webhook signature verification |
 
 ## Architecture Decisions
 
-- **Hybrid execution (incremental):**
-  1. Direct host tools (simple operations run on the host without Psychoscript).
-  2. Developer-authored Psychoscript workflows (multi-step tools that suspend for `input_required` or server Events).
+- **Hybrid execution:**
+  1. Direct host tools (`capability`): simple single-shot operations run on the host without Psychoscript and inherit the capability's input schema.
+  2. Developer-authored Psychoscript workflows (`workflow`): multi-step tools that suspend for `input_required` (`elicit`) or server Events (`waitEvent`).
   3. Opt-in agent-submitted ephemeral tasks & event triggers (Phase 2+).
-- **Protocol (`MCP 2026-07-28`+ only):** Stateless core + `io.modelcontextprotocol/tasks` + `io.modelcontextprotocol/events` (SEP-3415). No legacy 2025 stateful session support. Wire compatibility is verified against real official MCP clients in tests.
-- **Tasks-only suspend/resume:** Fast tools return inline; suspending operations run as MCP Tasks (`working` / `input_required` / `completed` / `failed` / `cancelled`) with the Psychoscript snapshot stored **server-side** on the task record (tagged with runtime/workflow build version so stale post-deploy snapshots fail cleanly). No client-carried MRTR `requestState`.
-- **Events (SEP-3415):** `events/list` + `events/poll` first; shaped to add `events/subscribe` webhooks in Phase 2. No `events/stream` unless needed.
-- **Wasm ABI & state:** `wasm32-wasip1` + tiny bytes/JSON step loop (input → `Done(response)` or `NeedEffects([...])`, zero Asyncify/JSPI/Component Model). Native Rust calls the same step API directly. Wasm instances are stateless across calls (poolable and disposable) behind a tiny host `Store` port (`task.get`, `task.put_if_version`, `event.append`, `event.poll`, plus `task.find_waiters` for event wakeups). Host SDKs include a minimal in-memory default `Store` for dev.
-- **Caller isolation:** Host passes verified `Caller { subject, tenant?: string }` on every call. Tasks isolate by `(tenant, subject)`; Events default to `tenant` scope (or `subject` without `tenant`); `Caller` is passed verbatim to host capability callbacks.
-- **Script authoring:** Plain modern JS/TS (`async`/`await`) inside Psychoscript calling injected capabilities and `leary` primitives (`elicit`, `waitEvent`, `emitEvent`). Elicitations return MCP's `{ action, content }` union; host errors throw structured errors. No custom DSL.
+- **Protocol (`MCP 2026-07-28`+ only):** Stateless core + `io.modelcontextprotocol/tasks` + `io.modelcontextprotocol/events` (SEP-3415). No legacy 2025 stateful session support. Wire compatibility is verified against official `rmcp` clients in tests.
+- **Tasks-only suspend/resume:** Fast tools return inline; suspending operations run as MCP Tasks (`working` / `input_required` / `completed` / `failed` / `cancelled`) with the Psychoscript snapshot stored **server-side** on the task record (tagged with runtime + workflow `buildTag` so stale post-deploy snapshots fail cleanly, plus `claimToken` / lease CAS for crash recovery). No client-carried MRTR `requestState`.
+- **Events (SEP-3415):** `events/list` + `events/poll` shipped, with idempotent `ingestEvent` + bounded wake fan-out (`maxWake` / `continueWake` / `onWakeContinuation`) and `afterCursor` stale-waiter protection. Next pre-1.0 milestone: `events/subscribe` push webhooks.
+- **Wasm ABI & state:** `wasm32-wasip1` + tiny bytes/JSON step loop (input → `Done(response, wakes)` or `NeedEffect`, zero Asyncify/JSPI/Component Model). Native Rust calls the same step API directly. Wasm instances are stateless across calls behind a 6-method host `Store` port (`task.get`, `task.put_if_version`, `task.find_waiters`, `event.append`, `event.poll`, `event.get`). Host SDKs include an in-memory `InMemoryStore` for dev/tests and a runtime-agnostic Web Fetch handler (`createHttpHandler`).
+- **Caller isolation & confidentiality labels:** Host passes verified `Caller { subject, tenant? }` on every call. Tasks isolate by `(tenant, subject)`; Events partition by `{ tenant }` (or `{ subject }` without `tenant`). Declarative VM-level `labels` track secrets and PII across variables, strings, and snapshots to block or redact leaks at tool returns, elicitations, capability calls, and emitted/polled events (default fail-closed `"deny"`).
+- **Script authoring:** Plain modern JS/TS (`async`/`await`) inside Psychoscript calling injected capabilities and `leary` primitives (`call`, `elicit`, `waitEvent`, `emitEvent`). Inline `workflow({ input, run })` functions (serialized via `run.toString()` and checked by `oxc` at startup for captures/imports) and standalone `.workflow.ts` modules (`source`) both share `Guest<typeof capabilities, typeof events>` type inference directly from JSON Schema literals.
 
-## Packages & Milestones
+## Packages & Roadmap
 
-- **Rust crate (`crates.io`):** `leary` (core library; internal Wasm target produces `leary.wasm`).
-- **JS/TS host SDK (`npm`):** `@realitytunnel/leary` — bundles `leary.wasm`, tiny WASI clock shim, in-memory `Store`, and guest script `.d.ts` types.
+- **Rust crate (`crates.io`):** `leary` (core sans-IO library; internal `leary-wasm` crate produces `leary.wasm`).
+- **JS/TS host SDK (`npm`):** `@realitytunnel/leary` — bundles `leary.wasm`, WASI clock/random shim, Fetch `createHttpHandler`, `InMemoryStore`, `Guest`/`Infer` types, and the [`skills/leary/SKILL.md`](skills/leary/SKILL.md) agent skill.
 
-1. **Milestone 1 (Thin vertical proof):** Rust core + `leary.wasm` + JS/TS host SDK in Node — direct host tool, 1 Psychoscript workflow suspending on both `input_required` and an event and resuming from server-side snapshot, `events/list` + `events/poll`, and an end-to-end test against a real MCP client.
-2. **Phase 2+:** Java/Chicory host proof, SEP-3415 webhooks (`events/subscribe`), opt-in agent-submitted ephemeral tasks/triggers, reference SQL/Postgres `Store` adapters.
+1. **Milestone 1 (Shipped):** Rust core, `~6.1 MiB` `leary.wasm`, `@realitytunnel/leary` SDK + Fetch HTTP handler, in-tree JSON Schema validator, declarative confidentiality labels, `rmcp` integration test, PagerDuty reference server (`examples/pagerduty/`), and agent skill.
+2. **Pre-1.0 roadmap:** `0.1.0` npm + crates.io publish, reference Postgres `LearyStore` adapter, non-Node Wasm host proof (Bun / Workers), SEP-3415 `events/subscribe` webhooks, and opt-in agent-submitted ephemeral tasks/triggers.

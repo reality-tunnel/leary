@@ -1119,6 +1119,8 @@ export async function createLeary<
   const webhookTasks = new Set<Promise<void>>();
   const activeWebhookPumps = new Set<string>();
   const dirtyWebhookPumps = new Set<string>();
+  const dirtyWebhookEpochs = new Map<string, number>();
+  let wakeEpochCounter = 0;
   const pendingReplayOpts = new Map<string, { maxAgeMs?: number; nowMs: number }>();
   const webhookSubAborts = new Map<string, AbortController>();
   const deliverySlotPool = createFairSlotPool(MAX_CONCURRENT_WEBHOOK_DELIVERIES);
@@ -1177,14 +1179,22 @@ export async function createLeary<
     }
   }
 
-  function cancelSubscriptionPump(subId: string, expectedAbort?: AbortController): void {
-    if (expectedAbort !== undefined) {
-      expectedAbort.abort(new Error("subscription cancelled"));
-      if (webhookSubAborts.get(subId) !== expectedAbort) {
+  function cancelSubscriptionPump(
+    subId: string,
+    snapshot?: { abort: AbortController | undefined; epoch: number },
+  ): void {
+    if (snapshot !== undefined) {
+      snapshot.abort?.abort(new Error("subscription cancelled"));
+      const currentEpoch = dirtyWebhookEpochs.get(subId) ?? 0;
+      if (currentEpoch > snapshot.epoch) {
+        return;
+      }
+      if (snapshot.abort !== undefined && webhookSubAborts.get(subId) !== snapshot.abort) {
         return;
       }
     }
     dirtyWebhookPumps.delete(subId);
+    dirtyWebhookEpochs.delete(subId);
     pendingReplayOpts.delete(subId);
     const activeAbort = webhookSubAborts.get(subId);
     if (activeAbort !== undefined) {
@@ -1193,8 +1203,11 @@ export async function createLeary<
     }
   }
 
-  function snapshotSubscriptionPump(subId: string): AbortController | undefined {
-    return webhookSubAborts.get(subId);
+  function snapshotSubscriptionPump(subId: string): {
+    abort: AbortController | undefined;
+    epoch: number;
+  } {
+    return { abort: webhookSubAborts.get(subId), epoch: wakeEpochCounter };
   }
 
   function wakeSubscription(
@@ -1204,6 +1217,8 @@ export async function createLeary<
     if (!hasWebhookEvents || webhooksClosed || webhookDeliverer === undefined) {
       return;
     }
+    wakeEpochCounter += 1;
+    dirtyWebhookEpochs.set(subId, wakeEpochCounter);
     if (replayOpts !== undefined) {
       pendingReplayOpts.set(subId, replayOpts);
     }
@@ -1389,6 +1404,7 @@ export async function createLeary<
                 const { response: resignRaw } = await drive({
                   cmd: "start_webhook_resign",
                   subscriptionId: subId,
+                  ...(item.generation !== undefined ? { expectedGeneration: item.generation } : {}),
                   webhookId: item.webhookId,
                   body: item.body,
                   nowMs: now(),
@@ -1411,7 +1427,13 @@ export async function createLeary<
             if (webhooksClosed || subAbort.signal.aborted) {
               return;
             }
-            if (resigned === null || !resigned.ok || resigned.stop) {
+            if (resigned === null || !resigned.ok) {
+              await reportWebhookError(new Error(resigned?.error ?? "webhook resign failed"), {
+                subscriptionId: subId,
+              });
+              return;
+            }
+            if (resigned.stop) {
               return;
             }
             currentUrl = resigned.url;
@@ -1434,6 +1456,8 @@ export async function createLeary<
       if (!webhooksClosed && dirtyWebhookPumps.has(subId)) {
         activeWebhookPumps.add(subId);
         trackWebhookTask(runSubscriptionPump(subId));
+      } else {
+        dirtyWebhookEpochs.delete(subId);
       }
     }
   }
@@ -1475,6 +1499,9 @@ export async function createLeary<
           }
           await waitWebhookDelay(50 * 2 ** (dispatchErrors - 1), signal);
         }
+      }
+      if (webhooksClosed || signal?.aborted) {
+        break;
       }
       if (page === null || !page.ok) {
         throw new Error(page?.error ?? "webhook dispatch failed");
@@ -2592,8 +2619,14 @@ async function executeEffect(
   capabilities: Map<string, CapabilityDefinition>,
   signal?: AbortSignal,
   onEventAppended?: (scope: EventScope, name: string, eventId: string) => void,
-  onSubscriptionDeleteStart?: (subscriptionId: string) => AbortController | undefined,
-  onSubscriptionDeleted?: (subscriptionId: string, expectedAbort?: AbortController) => void,
+  onSubscriptionDeleteStart?: (subscriptionId: string) => {
+    abort: AbortController | undefined;
+    epoch: number;
+  },
+  onSubscriptionDeleted?: (
+    subscriptionId: string,
+    snapshot?: { abort: AbortController | undefined; epoch: number },
+  ) => void,
   verifySlotPool?: FairSlotPool,
   fairKey = "default",
 ): Promise<Record<string, unknown>> {
@@ -2697,10 +2730,10 @@ async function executeEffect(
       if (subscriptionStore === undefined) {
         throw new Error("webhook subscription store not configured");
       }
-      const preDeleteAbort = onSubscriptionDeleteStart?.(effect.id);
+      const deleteSnapshot = onSubscriptionDeleteStart?.(effect.id);
       const deleted = await subscriptionStore.subscriptionDelete(effect.id);
-      if (deleted && preDeleteAbort !== undefined) {
-        onSubscriptionDeleted?.(effect.id, preDeleteAbort);
+      if (deleted && deleteSnapshot !== undefined) {
+        onSubscriptionDeleted?.(effect.id, deleteSnapshot);
       }
       return {
         kind: "subscription_deleted",

@@ -167,6 +167,7 @@ pub(super) enum PendingStep {
         now_ms: u64,
     },
     WebhookResignLoad {
+        expected_generation: Option<u64>,
         webhook_id: String,
         body: String,
         now_ms: u64,
@@ -192,24 +193,24 @@ pub(super) enum PendingStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepPool {
     General,
-    Subscribe,
+    Verify,
     Background,
 }
 
 impl PendingStep {
     pub(super) fn pool(&self) -> StepPool {
         match self {
-            Self::WebhookSubscribeLoad(_)
+            Self::WebhookSubscribeVerifyPost { .. } => StepPool::Verify,
+            Self::EventStreamOpen { .. }
+            | Self::EventStreamPoll { .. }
+            | Self::WebhookSubscribeLoad(_)
             | Self::WebhookSubscribeVerifyCheck(_)
             | Self::WebhookSubscribeQuotaCheck(_)
-            | Self::WebhookSubscribeVerifyPost { .. }
             | Self::WebhookSubscribeVerifyStored(_)
             | Self::WebhookSubscribeInitialPoll(_)
             | Self::WebhookSubscribeRefreshPoll { .. }
             | Self::WebhookSubscribeRefreshResetPoll { .. }
-            | Self::WebhookSubscribePersist { .. } => StepPool::Subscribe,
-            Self::EventStreamOpen { .. }
-            | Self::EventStreamPoll { .. }
+            | Self::WebhookSubscribePersist { .. }
             | Self::WebhookDispatchEvent { .. }
             | Self::WebhookDispatchSubs { .. }
             | Self::WebhookReplayLoad { .. }
@@ -221,6 +222,13 @@ impl PendingStep {
             | Self::WebhookTerminateLoad { .. }
             | Self::WebhookTerminateDelete { .. } => StepPool::Background,
             _ => StepPool::General,
+        }
+    }
+
+    pub(super) fn verify_caller(&self) -> Option<&Caller> {
+        match self {
+            Self::WebhookSubscribeVerifyPost { state, .. } => Some(&state.caller),
+            _ => None,
         }
     }
 

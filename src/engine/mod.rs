@@ -835,10 +835,17 @@ impl Engine {
             } => self.handle_webhook_replay_reset_polled(*subscription, now_ms, result),
 
             PendingStep::WebhookResignLoad {
+                expected_generation,
                 webhook_id,
                 body,
                 now_ms,
-            } => self.handle_webhook_resign_loaded(webhook_id, body, now_ms, result),
+            } => self.handle_webhook_resign_loaded(
+                expected_generation,
+                webhook_id,
+                body,
+                now_ms,
+                result,
+            ),
 
             PendingStep::WebhookOutcomeLoad(state) => {
                 self.handle_webhook_outcome_loaded(*state, result)
@@ -871,17 +878,28 @@ impl Engine {
     }
 
     fn park(&mut self, step: PendingStep, effect: Effect) -> StepOutput {
-        const MAX_ACTIVE_SUBSCRIBE_STEPS: usize = 64;
+        const MAX_ACTIVE_VERIFY_STEPS: usize = 64;
+        const MAX_ACTIVE_VERIFY_PER_CALLER: usize = 16;
         const MAX_ACTIVE_BACKGROUND_STEPS: usize = 4_096;
         let pool = step.pool();
         let cap = match pool {
             StepPool::General => self.max_active_steps,
-            StepPool::Subscribe => MAX_ACTIVE_SUBSCRIBE_STEPS,
+            StepPool::Verify => MAX_ACTIVE_VERIFY_STEPS,
             StepPool::Background => MAX_ACTIVE_BACKGROUND_STEPS,
         };
         let active_in_pool = self.pending.values().filter(|s| s.pool() == pool).count();
         if active_in_pool >= cap {
             return StepOutput::done(step.busy_response());
+        }
+        if let Some(caller) = step.verify_caller() {
+            let caller_active = self
+                .pending
+                .values()
+                .filter(|s| s.verify_caller() == Some(caller))
+                .count();
+            if caller_active >= MAX_ACTIVE_VERIFY_PER_CALLER {
+                return StepOutput::done(step.busy_response());
+            }
         }
         self.next_step_id = self.next_step_id.saturating_add(1);
         let step_id = self.next_step_id;

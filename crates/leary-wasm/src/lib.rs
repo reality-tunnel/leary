@@ -382,7 +382,15 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
                 Ok(v) => v,
                 Err(e) => return parse_err(e),
             };
-            with_engine_step(|engine| engine.start_webhook_resign(sub_id, webhook_id, body, now_ms))
+            with_engine_step(|engine| {
+                engine.start_webhook_resign_with_generation(
+                    sub_id,
+                    raw.expected_generation,
+                    webhook_id,
+                    body,
+                    now_ms,
+                )
+            })
         }
         "start_webhook_record_outcome" => {
             let sub_id = match req_field(

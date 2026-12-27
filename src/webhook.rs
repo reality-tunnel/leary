@@ -240,13 +240,15 @@ pub(crate) fn derive_delivery_webhook_id(
     generation: u64,
     event_cursor: &str,
     is_gap: bool,
+    reset_cursor: bool,
 ) -> String {
     let key = serde_json::json!([
         "mcp-msg/v1",
         subscription_id,
         generation,
         event_cursor,
-        is_gap
+        is_gap,
+        reset_cursor
     ]);
     let digest = hex::encode(Sha256::digest(canonical_json_str(&key).as_bytes()));
     if is_gap {

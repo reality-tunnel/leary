@@ -599,7 +599,7 @@ impl Engine {
                 filtered.truncated,
             )
         };
-        self.persist_webhook_refresh(state, existing, safe_cursor, out_truncated)
+        self.persist_webhook_refresh(state, existing, safe_cursor, out_truncated, false)
     }
 
     pub(super) fn handle_webhook_subscribe_refresh_reset_polled(
@@ -618,7 +618,7 @@ impl Engine {
                 ));
             }
         };
-        self.persist_webhook_refresh(state, existing, head_cursor, true)
+        self.persist_webhook_refresh(state, existing, head_cursor, true, true)
     }
 
     fn persist_webhook_refresh(
@@ -627,6 +627,7 @@ impl Engine {
         existing: WebhookSubscriptionRecord,
         safe_cursor: String,
         truncated: bool,
+        reset_generation: bool,
     ) -> StepOutput {
         let prior_status = build_delivery_status(&existing);
         let secret_changed = !ct_eq(existing.secret.as_bytes(), state.secret.as_bytes());
@@ -653,10 +654,15 @@ impl Engine {
         };
 
         let expected_version = existing.version;
+        let generation = if reset_generation {
+            next_distinct_id(existing.generation)
+        } else {
+            existing.generation
+        };
         let updated = WebhookSubscriptionRecord {
             id: existing.id,
             version: expected_version.saturating_add(1),
-            generation: existing.generation,
+            generation,
             caller: existing.caller,
             scope: existing.scope,
             event_name: existing.event_name,
@@ -1362,12 +1368,24 @@ impl Engine {
         body: String,
         now_ms: u64,
     ) -> StepOutput {
+        self.start_webhook_resign_with_generation(subscription_id, None, webhook_id, body, now_ms)
+    }
+
+    pub fn start_webhook_resign_with_generation(
+        &mut self,
+        subscription_id: String,
+        expected_generation: Option<u64>,
+        webhook_id: String,
+        body: String,
+        now_ms: u64,
+    ) -> StepOutput {
         self.last_now_ms = now_ms;
         if subscription_id.is_empty() || !is_valid_webhook_id(&webhook_id) {
             return StepOutput::done(json!({ "ok": false, "error": "invalid resign arguments" }));
         }
         self.park(
             PendingStep::WebhookResignLoad {
+                expected_generation,
                 webhook_id,
                 body,
                 now_ms,
@@ -1380,6 +1398,7 @@ impl Engine {
 
     pub(super) fn handle_webhook_resign_loaded(
         &self,
+        expected_generation: Option<u64>,
         webhook_id: String,
         body: String,
         now_ms: u64,
@@ -1398,6 +1417,9 @@ impl Engine {
                 );
             }
         };
+        if expected_generation.is_some_and(|expected| expected != sub.generation) {
+            return StepOutput::done(json!({ "ok": true, "stop": true }));
+        }
         let Some(event_def) = self.events.get(&sub.event_name) else {
             return StepOutput::done(json!({ "ok": true, "stop": true }));
         };
@@ -1531,16 +1553,19 @@ impl Engine {
         let mut retry = false;
         let mut retry_delay_ms: Option<u64> = None;
 
+        let mut watermark_reset = false;
         if state.error.is_none() && state.status.is_some_and(|code| (200..=299).contains(&code)) {
             sub.last_delivery_at_ms = Some(state.now_ms);
             sub.last_error = None;
             sub.failed_since_ms = None;
             sub.consecutive_failures = 0;
             apply_watermark(&mut sub.cursor, &state.event_cursor, state.reset_cursor);
+            watermark_reset = state.reset_cursor;
         } else if state.error.is_none() && matches!(state.status, Some(410 | 413)) {
             // 410 Gone and 413 Payload Too Large abandon this single delivery without penalizing
             // or suspending the subscription itself.
             apply_watermark(&mut sub.cursor, &state.event_cursor, state.reset_cursor);
+            watermark_reset = state.reset_cursor;
         } else {
             let category = state.error.unwrap_or(match state.status {
                 Some(400..=499) => WebhookErrorCategory::Http4xx,
@@ -1560,7 +1585,13 @@ impl Engine {
             } else {
                 // Retries exhausted: abandon this event for watermark purposes.
                 apply_watermark(&mut sub.cursor, &state.event_cursor, state.reset_cursor);
+                watermark_reset = state.reset_cursor;
             }
+        }
+        if watermark_reset {
+            // Bump generation on cursor reset so restarted numeric cursors mint fresh webhook-ids
+            // and reject any stale outcomes from before the reset.
+            sub.generation = next_distinct_id(sub.generation);
         }
 
         let suspended = !sub.active;
@@ -1846,6 +1877,15 @@ fn random_safe_id() -> u64 {
     (Uuid::new_v4().as_u128() as u64 & 0x0000_ffff_ffff_ffff).max(1)
 }
 
+fn next_distinct_id(previous: u64) -> u64 {
+    let candidate = random_safe_id();
+    if candidate == previous {
+        if previous == 1 { 2 } else { previous ^ 1 }
+    } else {
+        candidate
+    }
+}
+
 fn is_valid_webhook_cursor(cursor: &str) -> bool {
     !cursor.is_empty() && cursor.len() <= 256 && !cursor.chars().any(char::is_control)
 }
@@ -1957,7 +1997,8 @@ fn build_prepared_event_delivery(
     let Some(body) = body else {
         return build_prepared_gap_delivery(sub, event_cursor, false, now_ms, cfg);
     };
-    let webhook_id = derive_delivery_webhook_id(&sub.id, sub.generation, event_cursor, false);
+    let webhook_id =
+        derive_delivery_webhook_id(&sub.id, sub.generation, event_cursor, false, false);
     let secrets = active_signing_secrets(sub, now_ms);
     let headers = build_webhook_headers(
         &webhook_id,
@@ -1994,7 +2035,8 @@ fn build_prepared_gap_delivery(
         "cursor": gap_cursor,
     }))
     .ok()?;
-    let webhook_id = derive_delivery_webhook_id(&sub.id, sub.generation, gap_cursor, true);
+    let webhook_id =
+        derive_delivery_webhook_id(&sub.id, sub.generation, gap_cursor, true, reset_cursor);
     let secrets = active_signing_secrets(sub, now_ms);
     let headers = build_webhook_headers(
         &webhook_id,

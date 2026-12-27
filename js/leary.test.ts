@@ -5446,4 +5446,110 @@ test("SEP-3415 webhook resilience: CAS races, 400-event replay, unsubscribe/expi
   } finally {
     edgeLeary.closeWebhooks();
   }
+
+  // 9. Event-store reset with persistent subscriptionStore bumps generation so post-reset events
+  //    never reuse pre-reset webhook-ids on either pump recovery or refresh recovery (Opus R3 B1).
+  const persistSubStore = new InMemoryStore();
+  let currentEventStore = new InMemoryStore();
+  const seenPreResetIds = new Set<string>();
+  const seenPostResetIds = new Set<string>();
+  let phase: "pre" | "post" = "pre";
+  const resetSplitStore = {
+    taskGet: (id: string) => currentEventStore.taskGet(id),
+    taskPutIfVersion: (v: number, t: Parameters<InMemoryStore["taskPutIfVersion"]>[1]) =>
+      currentEventStore.taskPutIfVersion(v, t),
+    taskFindWaiters: (
+      e: string,
+      s: Parameters<InMemoryStore["taskFindWaiters"]>[1],
+      l: number,
+      a: string | null,
+      c?: string | null,
+    ) => currentEventStore.taskFindWaiters(e, s, l, a, c),
+    eventAppend: (i: Parameters<InMemoryStore["eventAppend"]>[0]) =>
+      currentEventStore.eventAppend(i),
+    eventGet: (s: Parameters<InMemoryStore["eventGet"]>[0], id: string) =>
+      currentEventStore.eventGet(s, id),
+    eventPoll: (q: Parameters<InMemoryStore["eventPoll"]>[0]) => currentEventStore.eventPoll(q),
+  };
+  const resetLeary = await createLeary({
+    name: "reset-wid",
+    version: "0.1.0",
+    wasm,
+    store: resetSplitStore,
+    subscriptionStore: persistSubStore,
+    deliverWebhook: (req) => {
+      const parsed = JSON.parse(req.body) as Record<string, unknown>;
+      if (parsed["type"] === "verification") {
+        return { status: 200, body: JSON.stringify({ challenge: parsed["challenge"] }) };
+      }
+      const wid = req.headers["webhook-id"] ?? "";
+      if (phase === "pre") {
+        seenPreResetIds.add(wid);
+      } else {
+        seenPostResetIds.add(wid);
+      }
+      return { status: 200, body: "ok" };
+    },
+    events,
+    tools: {},
+  });
+  try {
+    const s = makeSecret();
+    const cb = "https://reset.example.com/cb";
+    await resetLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    await resetLeary.flushWebhooks();
+    for (let i = 1; i <= 5; i++) {
+      await resetLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: i });
+    }
+    await resetLeary.flushWebhooks();
+    assert.equal(seenPreResetIds.size, 5);
+
+    // Reset the event store while keeping the subscription store intact (cursor is at "5").
+    currentEventStore = new InMemoryStore();
+    phase = "post";
+    for (let i = 1; i <= 5; i++) {
+      await resetLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 100 + i });
+    }
+    await resetLeary.flushWebhooks();
+    assert.ok(seenPostResetIds.size >= 4);
+    for (const wid of seenPostResetIds) {
+      assert.equal(
+        seenPreResetIds.has(wid),
+        false,
+        `post-reset webhook-id ${wid} must not collide with pre-reset webhook-id`,
+      );
+    }
+
+    // Refresh recovery path also bumps generation and avoids webhook-id collisions.
+    const prevIds = new Set([...seenPreResetIds, ...seenPostResetIds]);
+    seenPostResetIds.clear();
+    currentEventStore = new InMemoryStore();
+    const refReset = await resetLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/subscribe",
+      params: { name: "work.ev", delivery: { mode: "webhook", url: cb, secret: s } },
+    });
+    assert.ok(refReset);
+    assert.equal((refReset["result"] as Record<string, unknown>)["truncated"], true);
+    for (let i = 1; i <= 3; i++) {
+      await resetLeary.ingestEvent({ tenant: "acme" }, "work.ev", { n: 200 + i });
+    }
+    await resetLeary.flushWebhooks();
+    assert.equal(seenPostResetIds.size, 3);
+    for (const wid of seenPostResetIds) {
+      assert.equal(
+        prevIds.has(wid),
+        false,
+        `post-refresh-reset webhook-id ${wid} must not collide with earlier webhook-ids`,
+      );
+    }
+  } finally {
+    resetLeary.closeWebhooks();
+  }
 });

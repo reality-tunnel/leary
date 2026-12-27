@@ -189,6 +189,9 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
     if bytes.len() > MAX_ABI_BYTES {
         return DispatchReply::err("ABI payload exceeds size limit");
     }
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return DispatchReply::err("invalid command JSON: expected object");
+    }
     let raw: RawCommand = match serde_json::from_slice(bytes) {
         Ok(val) => val,
         Err(err) => {

@@ -9,15 +9,18 @@ use serde_json::{Map, Number, Value};
 
 const MAX_REGEX_PATTERN_BYTES: usize = 2_048;
 const MAX_REGEX_REPEAT: u64 = 256;
-const MAX_REGEX_REPEAT_BUDGET: u64 = 512;
+const MAX_REGEX_COMPLEXITY: u64 = 512;
 const MAX_REGEX_NFA_BYTES: usize = 512 * 1024;
 const MAX_REGEX_DFA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMPILE_DEPTH: usize = 96;
 const MAX_EVAL_DEPTH: usize = 128;
 const MAX_NODES: usize = 4_096;
-const MIN_EVAL_STEPS: usize = 250_000;
 const MAX_EVAL_STEPS: usize = 2_000_000;
 const ENUM_HASH_THRESHOLD: usize = 8;
+
+const ECMA_SPACE_CLASS: &str = r"[\t\n\x0B\f\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
+const ECMA_NON_SPACE_CLASS: &str = r"[^\t\n\x0B\f\r \u{00A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
+const ECMA_DOT_CLASS: &str = r"[^\n\r\u{2028}\u{2029}]";
 
 const TYPE_NULL: u8 = 1 << 0;
 const TYPE_BOOL: u8 = 1 << 1;
@@ -38,9 +41,16 @@ impl fmt::Display for SchemaError {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Draft {
+    Draft06,
     Draft07,
     Draft201909,
     Draft202012,
+}
+
+impl Draft {
+    fn is_legacy_ref(self) -> bool {
+        matches!(self, Self::Draft06 | Self::Draft07)
+    }
 }
 
 pub(crate) struct Validator {
@@ -53,6 +63,19 @@ enum Node {
     Bool(bool),
     Ref(usize),
     Object(Box<ObjectNode>),
+}
+
+struct CompiledRegex {
+    regex: Regex,
+    /// Per-chunk work multiplier charged against the eval budget before running `is_match`.
+    weight: usize,
+}
+
+impl CompiledRegex {
+    fn is_match(&self, text: &str, budget: &mut usize) -> Result<bool, EvalLimit> {
+        charge(budget, string_cost(text.len()).saturating_mul(self.weight))?;
+        Ok(self.regex.is_match(text))
+    }
 }
 
 enum CompiledEnum {
@@ -70,9 +93,16 @@ impl CompiledEnum {
         }
         let hash_builder = RandomState::new();
         let mut buckets: HashMap<u64, Vec<Value>> = HashMap::with_capacity(values.len());
+        let mut dummy = usize::MAX;
         for value in values {
             let hash = canonical_hash_unbounded(&value, &hash_builder);
-            buckets.entry(hash).or_default().push(value);
+            let bucket = buckets.entry(hash).or_default();
+            if !bucket
+                .iter()
+                .any(|existing| json_eq(existing, &value, &mut dummy).unwrap_or(false))
+            {
+                bucket.push(value);
+            }
         }
         Self::Hashed {
             hash_builder,
@@ -117,7 +147,7 @@ struct ObjectNode {
     const_value: Option<Value>,
     min_length: Option<u64>,
     max_length: Option<u64>,
-    pattern: Option<Regex>,
+    pattern: Option<CompiledRegex>,
     minimum: Option<Decimal>,
     maximum: Option<Decimal>,
     exclusive_minimum: Option<Decimal>,
@@ -125,7 +155,7 @@ struct ObjectNode {
     multiple_of: Option<Decimal>,
     /// BTreeMap keeps lookup O(log P) while preserving deterministic traversal order across builds.
     properties: BTreeMap<String, usize>,
-    pattern_properties: Vec<(Regex, usize)>,
+    pattern_properties: Vec<(CompiledRegex, usize)>,
     additional_properties: Option<usize>,
     required: Vec<String>,
     property_names: Option<usize>,
@@ -224,29 +254,12 @@ struct EvalCtx {
 }
 
 impl EvalCtx {
-    fn for_instance(instance: &Value) -> Self {
-        let budget = value_weight(instance)
-            .saturating_mul(16)
-            .clamp(MIN_EVAL_STEPS, MAX_EVAL_STEPS);
+    fn new() -> Self {
         Self {
-            budget,
+            budget: MAX_EVAL_STEPS,
             memo: HashMap::new(),
             hash_builder: RandomState::new(),
         }
-    }
-}
-
-fn value_weight(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 1,
-        Value::String(s) => 1 + s.len() / 64,
-        Value::Array(arr) => arr
-            .iter()
-            .fold(1usize, |acc, item| acc.saturating_add(value_weight(item))),
-        Value::Object(map) => map.iter().fold(1usize, |acc, (k, val)| {
-            acc.saturating_add(1 + k.len() / 64)
-                .saturating_add(value_weight(val))
-        }),
     }
 }
 
@@ -268,23 +281,35 @@ fn string_cost(len: usize) -> usize {
 }
 
 fn flatten_ref_chains(nodes: &mut [Node]) {
-    for i in 0..nodes.len() {
-        if !matches!(nodes[i], Node::Ref(_)) {
+    let len = nodes.len();
+    // 0 = unvisited, 1 = on current path, 2 = resolved (acyclic or marked cycle)
+    let mut state = vec![0u8; len];
+    let mut path = Vec::new();
+    for start in 0..len {
+        if state[start] != 0 || !matches!(nodes[start], Node::Ref(_)) {
             continue;
         }
-        let mut cur = i;
-        let mut steps = 0usize;
-        while let Some(Node::Ref(next)) = nodes.get(cur) {
-            cur = *next;
-            steps += 1;
-            if steps > nodes.len() {
-                // Pure cycle; leave intact so evaluation detects and fails closed.
-                cur = i;
-                break;
+        path.clear();
+        let mut cur = start;
+        let resolved = loop {
+            if state[cur] == 1 {
+                // Pure cycle; point all nodes on path to themselves so eval fails closed in O(1).
+                break None;
             }
-        }
-        if cur != i {
-            nodes[i] = Node::Ref(cur);
+            if let Node::Ref(next) = nodes[cur] {
+                if state[cur] == 2 {
+                    break if next == cur { None } else { Some(next) };
+                }
+                state[cur] = 1;
+                path.push(cur);
+                cur = next;
+            } else {
+                break Some(cur);
+            }
+        };
+        for &idx in &path {
+            state[idx] = 2;
+            nodes[idx] = Node::Ref(resolved.unwrap_or(idx));
         }
     }
 }
@@ -312,20 +337,20 @@ impl Validator {
     }
 
     pub(crate) fn is_valid(&self, instance: &Value) -> bool {
-        let mut ctx = EvalCtx::for_instance(instance);
+        let mut ctx = EvalCtx::new();
         matches!(
             self.eval(self.root, instance, 0, true, None, &mut ctx),
             Ok(true)
         )
     }
 
-    fn eval<'a>(
+    fn eval(
         &self,
         mut id: usize,
-        instance: &'a Value,
+        instance: &Value,
         depth: usize,
         cacheable: bool,
-        tracker: Option<&mut EvalTracker<'a>>,
+        tracker: Option<&mut EvalTracker>,
         ctx: &mut EvalCtx,
     ) -> Result<bool, EvalLimit> {
         tick(&mut ctx.budget)?;
@@ -342,7 +367,7 @@ impl Validator {
                 Node::Ref(target) => {
                     tick(&mut ctx.budget)?;
                     ref_hops += 1;
-                    if ref_hops > MAX_COMPILE_DEPTH {
+                    if *target == id || ref_hops > MAX_COMPILE_DEPTH {
                         return Err(EvalLimit);
                     }
                     id = *target;
@@ -381,14 +406,14 @@ impl Validator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_object_node<'a>(
+    fn eval_object_node(
         &self,
         obj: &ObjectNode,
-        instance: &'a Value,
+        instance: &Value,
         depth: usize,
         cacheable: bool,
         need_local: bool,
-        tracker: Option<&mut EvalTracker<'a>>,
+        tracker: Option<&mut EvalTracker>,
         ctx: &mut EvalCtx,
     ) -> Result<bool, EvalLimit> {
         let mut local = need_local.then(|| Box::new(EvalTracker::default()));
@@ -430,11 +455,10 @@ impl Validator {
                         return Ok(false);
                     }
                 }
-                if let Some(re) = &obj.pattern {
-                    charge(&mut ctx.budget, string_cost(s.len()))?;
-                    if !re.is_match(s) {
-                        return Ok(false);
-                    }
+                if let Some(re) = &obj.pattern
+                    && !re.is_match(s, &mut ctx.budget)?
+                {
+                    return Ok(false);
                 }
             }
             Value::Number(n) => {
@@ -501,7 +525,7 @@ impl Validator {
                 if ok {
                     matched = true;
                     if let (Some(st), Some(br)) = (local.as_deref_mut(), branch) {
-                        st.merge(*br);
+                        st.merge(*br, &mut ctx.budget)?;
                     } else {
                         break;
                     }
@@ -513,7 +537,7 @@ impl Validator {
         }
         if !obj.one_of.is_empty() {
             let mut matches = 0usize;
-            let mut winning: Option<Box<EvalTracker<'a>>> = None;
+            let mut winning: Option<Box<EvalTracker>> = None;
             for &sub in &obj.one_of {
                 let mut branch = local.is_some().then(|| Box::new(EvalTracker::default()));
                 let ok = self.eval(
@@ -536,7 +560,7 @@ impl Validator {
                 return Ok(false);
             }
             if let (Some(st), Some(win)) = (local.as_deref_mut(), winning) {
-                st.merge(*win);
+                st.merge(*win, &mut ctx.budget)?;
             }
         }
         if let Some(not_id) = obj.not
@@ -556,7 +580,7 @@ impl Validator {
             )?;
             if cond {
                 if let (Some(st), Some(br)) = (local.as_deref_mut(), if_branch) {
-                    st.merge(*br);
+                    st.merge(*br, &mut ctx.budget)?;
                 }
                 if let Some(then_id) = obj.then_schema
                     && !self.eval(
@@ -591,11 +615,12 @@ impl Validator {
             let mut extra_eval = Vec::new();
             for (k, v) in map {
                 tick(&mut ctx.budget)?;
-                if !st.props.contains(k.as_str()) {
+                let key_id = key_ptr_id(k);
+                if !st.props.contains(&key_id) {
                     if !self.eval(up_id, v, depth + 1, true, None, ctx)? {
                         return Ok(false);
                     }
-                    extra_eval.push(k.as_str());
+                    extra_eval.push(key_id);
                 }
             }
             st.props.extend(extra_eval);
@@ -618,18 +643,18 @@ impl Validator {
         }
 
         if let (Some(parent), Some(st)) = (tracker, local) {
-            parent.merge(*st);
+            parent.merge(*st, &mut ctx.budget)?;
         }
         Ok(true)
     }
 
-    fn eval_object<'a>(
+    fn eval_object(
         &self,
         obj: &ObjectNode,
-        instance: &'a Value,
-        map: &'a Map<String, Value>,
+        instance: &Value,
+        map: &Map<String, Value>,
         depth: usize,
-        mut tracker: Option<&mut EvalTracker<'a>>,
+        mut tracker: Option<&mut EvalTracker>,
         ctx: &mut EvalCtx,
     ) -> Result<bool, EvalLimit> {
         let len = map.len() as u64;
@@ -646,7 +671,7 @@ impl Validator {
         }
         if let Some(pn_id) = obj.property_names {
             for k in map.keys() {
-                tick(&mut ctx.budget)?;
+                charge(&mut ctx.budget, string_cost(k.len()))?;
                 // Transient stack Value: disable memo caching to avoid address reuse across keys.
                 let key_val = Value::String(k.clone());
                 if !self.eval(pn_id, &key_val, depth + 1, false, None, ctx)? {
@@ -692,7 +717,7 @@ impl Validator {
                                 return Ok(false);
                             }
                             if let Some(t) = tracker.as_deref_mut() {
-                                t.props.insert(k.as_str());
+                                t.props.insert(key_ptr_id(k));
                             }
                         }
                     }
@@ -704,7 +729,7 @@ impl Validator {
                                 return Ok(false);
                             }
                             if let Some(t) = tracker.as_deref_mut() {
-                                t.props.insert(k.as_str());
+                                t.props.insert(key_ptr_id(k));
                             }
                         }
                     }
@@ -720,18 +745,17 @@ impl Validator {
                         return Ok(false);
                     }
                     if let Some(t) = tracker.as_deref_mut() {
-                        t.props.insert(k.as_str());
+                        t.props.insert(key_ptr_id(k));
                     }
                 }
                 for (re, sub_id) in &obj.pattern_properties {
-                    charge(&mut ctx.budget, string_cost(k.len()))?;
-                    if re.is_match(k) {
+                    if re.is_match(k, &mut ctx.budget)? {
                         matched_known = true;
                         if !self.eval(*sub_id, v, depth + 1, true, None, ctx)? {
                             return Ok(false);
                         }
                         if let Some(t) = tracker.as_deref_mut() {
-                            t.props.insert(k.as_str());
+                            t.props.insert(key_ptr_id(k));
                         }
                     }
                 }
@@ -740,7 +764,7 @@ impl Validator {
                         return Ok(false);
                     }
                     if let Some(t) = tracker.as_deref_mut() {
-                        t.props.insert(k.as_str());
+                        t.props.insert(key_ptr_id(k));
                     }
                 }
             }
@@ -753,7 +777,7 @@ impl Validator {
         obj: &ObjectNode,
         arr: &[Value],
         depth: usize,
-        mut tracker: Option<&mut EvalTracker<'_>>,
+        mut tracker: Option<&mut EvalTracker>,
         ctx: &mut EvalCtx,
     ) -> Result<bool, EvalLimit> {
         let len = arr.len() as u64;
@@ -816,20 +840,37 @@ impl Validator {
     }
 }
 
+fn key_ptr_id(key: &String) -> usize {
+    std::ptr::from_ref(key) as usize
+}
+
 #[derive(Default)]
-struct EvalTracker<'a> {
-    props: HashSet<&'a str>,
+struct EvalTracker {
+    /// Identity-keyed by `&String` entry address inside the current `serde_json::Map` so merging
+    /// tracks evaluated properties in O(1) per key without re-hashing key bytes.
+    props: HashSet<usize>,
     items: HashSet<usize>,
     max_item_prefix: usize,
     eval_all_items: bool,
 }
 
-impl<'a> EvalTracker<'a> {
-    fn merge(&mut self, other: Self) {
+impl EvalTracker {
+    fn merge(&mut self, mut other: Self, budget: &mut usize) -> Result<(), EvalLimit> {
+        if other.props.len() > self.props.len() {
+            std::mem::swap(&mut self.props, &mut other.props);
+        }
+        charge(budget, other.props.len())?;
         self.props.extend(other.props);
+
+        if other.items.len() > self.items.len() {
+            std::mem::swap(&mut self.items, &mut other.items);
+        }
+        charge(budget, other.items.len())?;
+        self.items.extend(other.items);
+
         self.eval_all_items |= other.eval_all_items;
         self.max_item_prefix = self.max_item_prefix.max(other.max_item_prefix);
-        self.items.extend(other.items);
+        Ok(())
     }
 }
 
@@ -938,7 +979,7 @@ impl<'a> Compiler<'a> {
             if map.len() == 1 {
                 return Ok(Node::Ref(target));
             }
-            if self.draft == Draft::Draft07 {
+            if self.draft.is_legacy_ref() {
                 self.compile_defs(map, depth)?;
                 return Ok(Node::Ref(target));
             }
@@ -951,6 +992,9 @@ impl<'a> Compiler<'a> {
             let Some(arr) = en.as_array() else {
                 return Err(SchemaError("enum must be an array".to_owned()));
             };
+            if arr.len() > MAX_NODES {
+                return Err(SchemaError("enum exceeds maximum element count".to_owned()));
+            }
             out.enum_values = Some(CompiledEnum::from_values(arr.clone()));
         }
         if let Some(c) = map.get("const") {
@@ -1033,7 +1077,7 @@ impl<'a> Compiler<'a> {
         if let Some(v) = map.get("maxProperties") {
             out.max_properties = Some(parse_non_neg_u64(v, "maxProperties")?);
         }
-        if self.draft != Draft::Draft07 {
+        if !self.draft.is_legacy_ref() {
             if let Some(v) = map.get("dependentRequired") {
                 let Some(obj) = v.as_object() else {
                     return Err(SchemaError(
@@ -1101,7 +1145,7 @@ impl<'a> Compiler<'a> {
         if let Some(v) = map.get("contains") {
             out.contains = Some(self.compile_node(v, depth + 1)?);
         }
-        if self.draft != Draft::Draft07 {
+        if !self.draft.is_legacy_ref() {
             if let Some(v) = map.get("minContains") {
                 out.min_contains = Some(parse_non_neg_u64(v, "minContains")?);
             }
@@ -1133,16 +1177,18 @@ impl<'a> Compiler<'a> {
         if let Some(v) = map.get("not") {
             out.not = Some(self.compile_node(v, depth + 1)?);
         }
-        if let Some(v) = map.get("if") {
-            out.if_schema = Some(self.compile_node(v, depth + 1)?);
+        if self.draft != Draft::Draft06 {
+            if let Some(v) = map.get("if") {
+                out.if_schema = Some(self.compile_node(v, depth + 1)?);
+            }
+            if let Some(v) = map.get("then") {
+                out.then_schema = Some(self.compile_node(v, depth + 1)?);
+            }
+            if let Some(v) = map.get("else") {
+                out.else_schema = Some(self.compile_node(v, depth + 1)?);
+            }
         }
-        if let Some(v) = map.get("then") {
-            out.then_schema = Some(self.compile_node(v, depth + 1)?);
-        }
-        if let Some(v) = map.get("else") {
-            out.else_schema = Some(self.compile_node(v, depth + 1)?);
-        }
-        if self.draft != Draft::Draft07 {
+        if !self.draft.is_legacy_ref() {
             if let Some(v) = map.get("unevaluatedProperties") {
                 out.unevaluated_properties = Some(self.compile_node(v, depth + 1)?);
             }
@@ -1159,7 +1205,7 @@ impl<'a> Compiler<'a> {
         map: &'a Map<String, Value>,
         depth: usize,
     ) -> Result<(), SchemaError> {
-        let keys: &[&str] = if self.draft == Draft::Draft07 {
+        let keys: &[&str] = if self.draft.is_legacy_ref() {
             &["definitions"]
         } else {
             &["$defs", "definitions"]
@@ -1211,25 +1257,45 @@ fn validate_id(val: &Value, is_root: bool) -> Result<(), SchemaError> {
     let Some(s) = val.as_str() else {
         return Err(SchemaError("$id must be a string".to_owned()));
     };
-    if s.is_empty() || s.chars().any(char::is_whitespace) {
+    if s.is_empty()
+        || s.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`')
+        })
+    {
         return Err(SchemaError(format!("invalid $id `{s}`")));
     }
     let bytes = s.as_bytes();
     let mut i = 0;
+    let mut bracket_depth = 0i32;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || hex_nibble(bytes[i + 1]).is_none()
-                || hex_nibble(bytes[i + 2]).is_none()
-            {
-                return Err(SchemaError(format!(
-                    "invalid percent-encoding in $id `{s}`"
-                )));
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len()
+                    || hex_nibble(bytes[i + 1]).is_none()
+                    || hex_nibble(bytes[i + 2]).is_none()
+                {
+                    return Err(SchemaError(format!(
+                        "invalid percent-encoding in $id `{s}`"
+                    )));
+                }
+                i += 3;
+                continue;
             }
-            i += 3;
-            continue;
+            b'[' => bracket_depth += 1,
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth < 0 {
+                    return Err(SchemaError(format!("invalid $id `{s}`")));
+                }
+            }
+            _ => {}
         }
         i += 1;
+    }
+    if bracket_depth != 0 {
+        return Err(SchemaError(format!("invalid $id `{s}`")));
     }
     if let Some((_, frag)) = s.split_once('#')
         && !frag.is_empty()
@@ -1252,10 +1318,12 @@ fn parse_draft(uri: &str) -> Result<Draft, SchemaError> {
         | "http://json-schema.org/draft/2020-12/schema" => Ok(Draft::Draft202012),
         "https://json-schema.org/draft/2019-09/schema"
         | "http://json-schema.org/draft/2019-09/schema" => Ok(Draft::Draft201909),
-        "http://json-schema.org/draft-07/schema"
-        | "https://json-schema.org/draft-07/schema"
-        | "http://json-schema.org/draft-06/schema"
-        | "https://json-schema.org/draft-06/schema" => Ok(Draft::Draft07),
+        "http://json-schema.org/draft-07/schema" | "https://json-schema.org/draft-07/schema" => {
+            Ok(Draft::Draft07)
+        }
+        "http://json-schema.org/draft-06/schema" | "https://json-schema.org/draft-06/schema" => {
+            Ok(Draft::Draft06)
+        }
         other => Err(SchemaError(format!("unsupported $schema `{other}`"))),
     }
 }
@@ -1355,56 +1423,87 @@ fn resolve_pointer<'a>(root: &'a Value, ptr: &str) -> Result<&'a Value, SchemaEr
     Ok(cur)
 }
 
-fn peek_is_shorthand(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
-    let mut ahead = chars.clone();
-    ahead.next() == Some('\\') && matches!(ahead.next(), Some('d' | 'D' | 'w' | 'W'))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassState {
+    Start,
+    Atom,
+    RangeDash,
+    AfterRange,
 }
 
-fn peek_quantifier(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> Option<(u64, Option<u64>)> {
+fn peek_is_class_shorthand(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     let mut ahead = chars.clone();
-    let mut min_str = String::new();
-    let mut max_str = String::new();
+    ahead.next() == Some('\\')
+        && matches!(
+            ahead.next(),
+            Some('d' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P')
+        )
+}
+
+fn try_consume_quantifier(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<(u64, Option<u64>, String)> {
+    let mut ahead = chars.clone();
+    let mut raw = String::new();
+    let mut min_val: u64 = 0;
+    let mut max_val: u64 = 0;
+    let mut has_min = false;
+    let mut has_max = false;
     let mut saw_comma = false;
-    for c in ahead.by_ref() {
+    for (idx, c) in ahead.by_ref().enumerate() {
+        raw.push(c);
         if c == '}' {
-            if min_str.is_empty() {
+            if !has_min {
                 return None;
             }
-            let min = min_str.parse::<u64>().unwrap_or(u64::MAX);
+            for _ in 0..=idx {
+                let _ = chars.next();
+            }
             let max = if saw_comma {
-                if max_str.is_empty() {
-                    None
-                } else {
-                    Some(max_str.parse::<u64>().unwrap_or(u64::MAX))
-                }
+                has_max.then_some(max_val)
             } else {
-                Some(min)
+                Some(min_val)
             };
-            return Some((min, max));
+            return Some((min_val, max, raw));
         }
         if c == ',' && !saw_comma {
             saw_comma = true;
             continue;
         }
-        if c.is_ascii_digit() {
-            if saw_comma {
-                if max_str.len() < 12 {
-                    max_str.push(c);
-                }
-            } else if min_str.len() < 12 {
-                min_str.push(c);
-            }
+        let d = c.to_digit(10)?;
+        if saw_comma {
+            has_max = true;
+            max_val = max_val.saturating_mul(10).saturating_add(u64::from(d));
         } else {
-            return None;
+            has_min = true;
+            min_val = min_val.saturating_mul(10).saturating_add(u64::from(d));
         }
     }
     None
 }
 
-/// Translates ECMA-262 `\d`/`\D`/`\w`/`\W`/`\b`/`\B` shorthand classes to ASCII ranges, neutralizes
-/// Rust-only character-class syntax (`[`, `&&`, `--`, `~~`, hyphen-adjacent shorthands), and bounds
-/// pattern length and `{m,n}` quantifier expansion so matching cannot spill into slow PikeVM paths.
-fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
+fn copy_braced_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    if chars.peek() == Some(&'{') {
+        for ch in chars.by_ref() {
+            out.push(ch);
+            if ch == '}' {
+                break;
+            }
+        }
+    }
+}
+
+struct TranslatedPattern {
+    source: String,
+    complexity: u64,
+    has_unbounded_repeat: bool,
+    has_top_level_alt: bool,
+}
+
+/// Translates ECMA-262 regex constructs (`.`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\b`/`\B`, empty
+/// classes `[]`/`[^]`, character-class range hyphens, and Rust-only class operators) while
+/// rejecting Rust-only inline flag groups and bounding quantifier/pattern complexity.
+fn translate_ecma_pattern(pattern: &str) -> Result<TranslatedPattern, SchemaError> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err(SchemaError(
             "regex pattern exceeds maximum byte length".to_owned(),
@@ -1413,99 +1512,151 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
-    let mut class_start = false;
-    let mut prev_was_shorthand = false;
-    let mut prev_was_hyphen = false;
+    let mut class_state = ClassState::Start;
     let mut group_weights: Vec<u64> = Vec::new();
     let mut last_atom_weight: u64 = 1;
-    let mut total_repeat_budget: u64 = 0;
+    let mut total_complexity: u64 = 0;
+    let mut has_unbounded_repeat = false;
+    let mut has_top_level_alt = false;
+
+    let bump_atom = |total: &mut u64, groups: &mut [u64]| -> Result<(), SchemaError> {
+        *total = total.saturating_add(1);
+        if *total > MAX_REGEX_COMPLEXITY {
+            return Err(SchemaError(
+                "regex complexity exceeds safety budget".to_owned(),
+            ));
+        }
+        if let Some(top) = groups.last_mut() {
+            *top = top.saturating_add(1);
+        }
+        Ok(())
+    };
 
     while let Some(c) = chars.next() {
         if c == '\\' {
-            class_start = false;
-            prev_was_hyphen = false;
             match chars.next() {
                 Some('d') => {
                     out.push_str("[0-9]");
-                    prev_was_shorthand = in_class;
+                    class_state = ClassState::AfterRange;
                 }
                 Some('D') => {
                     out.push_str("[^0-9]");
-                    prev_was_shorthand = in_class;
+                    class_state = ClassState::AfterRange;
                 }
                 Some('w') => {
                     out.push_str("[A-Za-z0-9_]");
-                    prev_was_shorthand = in_class;
+                    class_state = ClassState::AfterRange;
                 }
                 Some('W') => {
                     out.push_str("[^A-Za-z0-9_]");
-                    prev_was_shorthand = in_class;
+                    class_state = ClassState::AfterRange;
+                }
+                Some('s') => {
+                    out.push_str(ECMA_SPACE_CLASS);
+                    class_state = ClassState::AfterRange;
+                }
+                Some('S') => {
+                    out.push_str(ECMA_NON_SPACE_CLASS);
+                    class_state = ClassState::AfterRange;
                 }
                 Some('b') => {
                     out.push_str(if in_class { r"\x08" } else { r"(?-u:\b)" });
-                    prev_was_shorthand = false;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
                 }
                 Some('B') => {
                     out.push_str(if in_class { r"\B" } else { r"(?-u:\B)" });
-                    prev_was_shorthand = false;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
+                }
+                Some(esc @ ('u' | 'p' | 'P')) => {
+                    out.push('\\');
+                    out.push(esc);
+                    copy_braced_escape(&mut chars, &mut out);
+                    class_state =
+                        if matches!(esc, 'p' | 'P') || class_state == ClassState::RangeDash {
+                            ClassState::AfterRange
+                        } else {
+                            ClassState::Atom
+                        };
                 }
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
-                    prev_was_shorthand = false;
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
                 }
                 None => {
                     out.push('\\');
-                    prev_was_shorthand = false;
+                    class_state = ClassState::Atom;
                 }
             }
             if !in_class {
                 last_atom_weight = 1;
-                if let Some(top) = group_weights.last_mut() {
-                    *top = top.saturating_add(1);
-                }
+                bump_atom(&mut total_complexity, &mut group_weights)?;
             }
             continue;
         }
 
         if in_class {
-            if c == ']' && !class_start {
+            if c == ']' {
                 in_class = false;
-                prev_was_shorthand = false;
-                prev_was_hyphen = false;
+                class_state = ClassState::Start;
                 last_atom_weight = 1;
-                if let Some(top) = group_weights.last_mut() {
-                    *top = top.saturating_add(1);
-                }
+                bump_atom(&mut total_complexity, &mut group_weights)?;
                 out.push(']');
                 continue;
             }
-            class_start = false;
             match c {
                 '[' => {
-                    prev_was_shorthand = false;
-                    prev_was_hyphen = false;
                     out.push_str(r"\[");
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
                 }
                 '&' | '~' => {
-                    prev_was_shorthand = false;
-                    prev_was_hyphen = false;
                     out.push('\\');
                     out.push(c);
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
                 }
                 '-' => {
-                    if prev_was_shorthand || prev_was_hyphen || peek_is_shorthand(&chars) {
-                        out.push_str(r"\-");
-                    } else {
+                    let can_be_range = class_state == ClassState::Atom
+                        && chars.peek().is_some_and(|&next| next != ']')
+                        && !peek_is_class_shorthand(&chars);
+                    if can_be_range {
                         out.push('-');
+                        class_state = ClassState::RangeDash;
+                    } else {
+                        out.push_str(r"\-");
+                        class_state = if class_state == ClassState::RangeDash {
+                            ClassState::AfterRange
+                        } else {
+                            ClassState::Atom
+                        };
                     }
-                    prev_was_shorthand = false;
-                    prev_was_hyphen = true;
                 }
                 _ => {
-                    prev_was_shorthand = false;
-                    prev_was_hyphen = false;
                     out.push(c);
+                    class_state = if class_state == ClassState::RangeDash {
+                        ClassState::AfterRange
+                    } else {
+                        ClassState::Atom
+                    };
                 }
             }
             continue;
@@ -1513,26 +1664,74 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
 
         match c {
             '[' => {
-                in_class = true;
-                class_start = true;
-                prev_was_shorthand = false;
-                prev_was_hyphen = false;
-                out.push('[');
-                if chars.peek() == Some(&'^') {
-                    out.push('^');
+                let negated = chars.peek() == Some(&'^');
+                if negated {
                     let _ = chars.next();
                 }
+                if chars.peek() == Some(&']') {
+                    let _ = chars.next();
+                    // Empty ECMA-262 character class: `[]` matches nothing, `[^]` matches any char.
+                    out.push_str(if negated {
+                        r"[\x00-\u{10FFFF}]"
+                    } else {
+                        r"[\x00&&\x01]"
+                    });
+                    last_atom_weight = 1;
+                    bump_atom(&mut total_complexity, &mut group_weights)?;
+                } else {
+                    in_class = true;
+                    class_state = ClassState::Start;
+                    out.push('[');
+                    if negated {
+                        out.push('^');
+                    }
+                }
+            }
+            '.' => {
+                out.push_str(ECMA_DOT_CLASS);
+                last_atom_weight = 1;
+                bump_atom(&mut total_complexity, &mut group_weights)?;
             }
             '(' => {
                 group_weights.push(0);
                 last_atom_weight = 1;
                 out.push('(');
                 if chars.peek() == Some(&'?') {
-                    out.push('?');
                     let _ = chars.next();
-                    if chars.peek() == Some(&':') {
-                        out.push(':');
-                        let _ = chars.next();
+                    match chars.peek().copied() {
+                        Some(':') => {
+                            let _ = chars.next();
+                            out.push_str("?:");
+                        }
+                        Some('<') => {
+                            let _ = chars.next();
+                            if chars
+                                .peek()
+                                .is_some_and(|ch| ch.is_ascii_alphabetic() || *ch == '_')
+                            {
+                                out.push_str("?<");
+                                for ch in chars.by_ref() {
+                                    out.push(ch);
+                                    if ch == '>' {
+                                        break;
+                                    }
+                                    if !(ch.is_ascii_alphanumeric() || ch == '_') {
+                                        return Err(SchemaError(
+                                            "unsupported regex group syntax".to_owned(),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                return Err(SchemaError(
+                                    "unsupported regex group syntax".to_owned(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(SchemaError(
+                                "unsupported regex inline flags or group syntax".to_owned(),
+                            ));
+                        }
                     }
                 }
             }
@@ -1545,7 +1744,10 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
                 out.push(')');
             }
             '{' => {
-                if let Some((min, max_opt)) = peek_quantifier(&chars) {
+                if let Some((min, max_opt, raw)) = try_consume_quantifier(&mut chars) {
+                    if max_opt.is_none() {
+                        has_unbounded_repeat = true;
+                    }
                     let upper = max_opt.unwrap_or(min);
                     if min > MAX_REGEX_REPEAT || upper > MAX_REGEX_REPEAT {
                         return Err(SchemaError(
@@ -1553,47 +1755,72 @@ fn translate_ecma_pattern(pattern: &str) -> Result<String, SchemaError> {
                         ));
                     }
                     let expanded = last_atom_weight.saturating_mul(upper.max(1));
-                    total_repeat_budget = total_repeat_budget.saturating_add(expanded);
-                    if expanded > MAX_REGEX_REPEAT_BUDGET
-                        || total_repeat_budget > MAX_REGEX_REPEAT_BUDGET
-                    {
+                    let delta = expanded.saturating_sub(last_atom_weight);
+                    total_complexity = total_complexity.saturating_add(delta);
+                    if expanded > MAX_REGEX_COMPLEXITY || total_complexity > MAX_REGEX_COMPLEXITY {
                         return Err(SchemaError(
                             "regex quantifier expansion exceeds safety budget".to_owned(),
                         ));
                     }
                     if let Some(top) = group_weights.last_mut() {
-                        *top = top.saturating_add(expanded.saturating_sub(last_atom_weight));
+                        *top = top.saturating_add(delta);
                     }
                     last_atom_weight = expanded;
+                    out.push('{');
+                    out.push_str(&raw);
+                } else {
+                    last_atom_weight = 1;
+                    bump_atom(&mut total_complexity, &mut group_weights)?;
+                    out.push('{');
                 }
-                out.push('{');
             }
-            '*' | '+' | '?' => {
+            '*' | '+' => {
+                has_unbounded_repeat = true;
+                out.push(c);
+            }
+            '?' => {
                 out.push(c);
             }
             '^' | '$' | '|' => {
+                if c == '|' && group_weights.is_empty() {
+                    has_top_level_alt = true;
+                }
                 last_atom_weight = 1;
                 out.push(c);
             }
             _ => {
                 last_atom_weight = 1;
-                if let Some(top) = group_weights.last_mut() {
-                    *top = top.saturating_add(1);
-                }
+                bump_atom(&mut total_complexity, &mut group_weights)?;
                 out.push(c);
             }
         }
     }
-    Ok(out)
+    Ok(TranslatedPattern {
+        source: out,
+        complexity: total_complexity,
+        has_unbounded_repeat,
+        has_top_level_alt,
+    })
 }
 
-fn compile_regex(pattern: &str) -> Result<Regex, SchemaError> {
+fn compile_regex(pattern: &str) -> Result<CompiledRegex, SchemaError> {
     let translated = translate_ecma_pattern(pattern)?;
-    RegexBuilder::new(&translated)
+    let regex = RegexBuilder::new(&translated.source)
         .size_limit(MAX_REGEX_NFA_BYTES)
         .dfa_size_limit(MAX_REGEX_DFA_BYTES)
         .build()
-        .map_err(|err| SchemaError(format!("invalid or oversized regex pattern: {err}")))
+        .map_err(|err| SchemaError(format!("invalid or oversized regex pattern: {err}")))?;
+    // Unanchored patterns carry an implicit `(?s:.)*?` prefix, so either an unbounded repeat or
+    // lack of a start anchor combined with large expansion can thrash the lazy DFA and spill to
+    // PikeVM; weight their per-chunk eval cost accordingly.
+    let is_start_anchored = pattern.starts_with('^') && !translated.has_top_level_alt;
+    let weight =
+        if (translated.has_unbounded_repeat || !is_start_anchored) && translated.complexity > 48 {
+            usize::try_from(translated.complexity.saturating_mul(16)).unwrap_or(usize::MAX)
+        } else {
+            usize::try_from(1 + translated.complexity / 32).unwrap_or(16)
+        };
+    Ok(CompiledRegex { regex, weight })
 }
 
 fn parse_type_bit(s: &str) -> Result<u8, SchemaError> {
@@ -1710,8 +1937,11 @@ fn parse_unique_string_array(val: &Value, name: &str) -> Result<Vec<String>, Sch
     let Some(arr) = val.as_array() else {
         return Err(SchemaError(format!("{name} must be an array of strings")));
     };
-    let mut out = Vec::with_capacity(arr.len().min(MAX_NODES));
-    let mut seen = HashSet::with_capacity(arr.len().min(MAX_NODES));
+    if arr.len() > MAX_NODES {
+        return Err(SchemaError(format!("{name} exceeds maximum entry count")));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
     for item in arr {
         let Some(s) = item.as_str() else {
             return Err(SchemaError(format!("{name} elements must be strings")));
@@ -1985,10 +2215,13 @@ mod tests {
         assert!(!v.is_valid(&json!({ "email": "a@b.co", "tags": ["a", "a"] })));
         assert!(!v.is_valid(&json!({ "email": "a@b.co", "node": { "name": "" } })));
 
-        // Reject backtracking patterns, excessive quantifiers, and remote $ref fail-closed.
+        // Reject backtracking patterns, excessive/leading-zero quantifiers, Rust inline flags, and remote $ref.
         assert!(Validator::compile(&json!({ "pattern": "(a+)+\\1" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": "[a-z]{1,4000}z" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": "a{000000000000257}" })).is_err());
         assert!(Validator::compile(&json!({ "pattern": "([a-z]{1,30}){1,30}" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": "(?x).*a[ab]{ 1 , 3000 }c" })).is_err());
+        assert!(Validator::compile(&json!({ "pattern": "(?i)abc" })).is_err());
         assert!(Validator::compile(&json!({ "$ref": "https://example.com/a.json" })).is_err());
 
         // Handle recursive root $ref without stack overflow.
@@ -2021,9 +2254,10 @@ mod tests {
             }))
             .is_err()
         );
-        // Root $id permits empty fragment per Draft 2020-12 §8.2.1 and rejects bad percent-encoding.
+        // Root $id permits empty fragment per Draft 2020-12 §8.2.1 and rejects malformed URIs.
         assert!(Validator::compile(&json!({ "$id": "https://example.org/root#" })).is_ok());
         assert!(Validator::compile(&json!({ "$id": "https://example.org/%GG" })).is_err());
+        assert!(Validator::compile(&json!({ "$id": "http://[broken" })).is_err());
         // Reject malformed trailing ### on $schema and mismatched subschema $schema.
         assert!(
             Validator::compile(&json!({ "$schema": "http://json-schema.org/draft-07/schema###" }))
@@ -2083,8 +2317,7 @@ mod tests {
                 .is_some_and(|v| v.is_valid(&json!(1e100)))
         );
 
-        // Common bounded ECMA-262 regexes compile cleanly, enforce ASCII \d/\w/\b, and preserve
-        // hyphen-adjacent shorthand classes and Rust-only class operators.
+        // Common bounded ECMA-262 regexes compile cleanly and preserve ECMAScript semantics.
         for pat in [
             r"^\w{3,20}$",
             r"^\w{1,64}$",
@@ -2092,12 +2325,62 @@ mod tests {
             r"^\S{1,128}$",
             r"^.{1,255}$",
             r"^[^[\]]+$",
+            r"^\u{3000}$",
+            r"^[a-z]{1,128}(?:\.[a-z]{1,128}){0,2}$",
+            r"^[\s-z]$",
+            r"^[a-\s]$",
         ] {
             assert!(
                 Validator::compile(&json!({ "type": "string", "pattern": pat })).is_ok(),
                 "expected pattern `{pat}` to compile"
             );
         }
+        // ECMAScript `.` and `\s`/`\S` semantics.
+        let dot_v = Validator::compile(&json!({ "type": "string", "pattern": "^.$" })).ok();
+        assert!(dot_v.as_ref().is_some_and(|v| !v.is_valid(&json!("\r"))));
+        assert!(
+            dot_v
+                .as_ref()
+                .is_some_and(|v| !v.is_valid(&json!("\u{2028}")))
+        );
+        let non_sp = Validator::compile(&json!({ "type": "string", "pattern": r"^\S+$" })).ok();
+        assert!(
+            non_sp
+                .as_ref()
+                .is_some_and(|v| !v.is_valid(&json!("\u{FEFF}")))
+        );
+        let sp_v = Validator::compile(&json!({ "type": "string", "pattern": r"^\s$" })).ok();
+        assert!(
+            sp_v.as_ref()
+                .is_some_and(|v| !v.is_valid(&json!("\u{0085}")))
+        );
+        // Hyphen ranges and empty classes match ECMAScript.
+        let hyph_range =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^[--z]$" })).ok();
+        assert!(hyph_range.as_ref().is_some_and(|v| v.is_valid(&json!("a"))));
+        assert!(hyph_range.as_ref().is_some_and(|v| v.is_valid(&json!("@"))));
+        let neg_hyph =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^[^--z]$" })).ok();
+        assert!(neg_hyph.as_ref().is_some_and(|v| !v.is_valid(&json!("a"))));
+        let az_hyph =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^[a-z--c]$" })).ok();
+        assert!(az_hyph.as_ref().is_some_and(|v| v.is_valid(&json!("0"))));
+        let empty_neg =
+            Validator::compile(&json!({ "type": "string", "pattern": r"^[^]a]$" })).ok();
+        assert!(
+            empty_neg
+                .as_ref()
+                .is_some_and(|v| v.is_valid(&json!("xa]")))
+        );
+        assert!(
+            empty_neg
+                .as_ref()
+                .is_some_and(|v| v.is_valid(&json!("\na]")))
+        );
+        assert!(empty_neg.as_ref().is_some_and(|v| !v.is_valid(&json!("x"))));
+        let empty_pos = Validator::compile(&json!({ "type": "string", "pattern": r"^[]a]$" })).ok();
+        assert!(empty_pos.as_ref().is_some_and(|v| !v.is_valid(&json!("a"))));
+
         let date_v =
             Validator::compile(&json!({ "type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$" }))
                 .ok();
@@ -2123,7 +2406,14 @@ mod tests {
         let wb_v = Validator::compile(&json!({ "type": "string", "pattern": r"\b\w+\b" })).ok();
         assert!(wb_v.as_ref().is_some_and(|v| v.is_valid(&json!("éabcé"))));
 
-        // Draft-specific keyword and annotation gating, plus dependencies compatibility in 2020-12.
+        // Draft-specific keyword and annotation gating (including Draft-06 ignoring if/then/else).
+        let d06_if = Validator::compile(&json!({
+            "$schema": "http://json-schema.org/draft-06/schema#",
+            "if": { "type": "integer" },
+            "then": { "minimum": 10 }
+        }))
+        .ok();
+        assert!(d06_if.as_ref().is_some_and(|v| v.is_valid(&json!(1))));
         let d07_contains = Validator::compile(&json!({
             "$schema": "http://json-schema.org/draft-07/schema#",
             "contains": false,
@@ -2180,7 +2470,7 @@ mod tests {
             .is_err()
         );
 
-        // Large valid payloads (180-value enum x 3,000 rows and 130,000-element array) pass cleanly.
+        // Large valid payloads: 180-enum x 3k, 130k array, and 20-variant oneOf x 2k rows.
         let currencies: Vec<Value> = (0..180).map(|i| json!(format!("C{i:03}"))).collect();
         let enum_schema = Validator::compile(&json!({
             "type": "array",
@@ -2206,6 +2496,32 @@ mod tests {
                 .as_ref()
                 .is_some_and(|v| v.is_valid(&Value::Array(big_nums)))
         );
+        let variants: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "type": "object",
+                    "properties": { "kind": { "const": format!("v{i}") }, "val": { "type": "integer" } },
+                    "required": ["kind", "val"]
+                })
+            })
+            .collect();
+        let union_arr_v = Validator::compile(&json!({
+            "type": "array",
+            "items": { "oneOf": variants }
+        }))
+        .ok();
+        let union_rows: Vec<Value> = (0..2_000)
+            .map(|i| json!({ "kind": format!("v{}", i % 20), "val": i }))
+            .collect();
+        assert!(
+            union_arr_v
+                .as_ref()
+                .is_some_and(|v| v.is_valid(&Value::Array(union_rows)))
+        );
+
+        // Oversized enum fails closed at compile time to prevent memory amplification.
+        let huge_enum: Vec<Value> = (0..=MAX_NODES).map(|i| json!(i)).collect();
+        assert!(Validator::compile(&json!({ "enum": huge_enum })).is_err());
 
         // Acyclic 97-hop alias chains in allOf flatten cleanly instead of failing at eval time.
         let mut alias_chain = vec![json!(true)];

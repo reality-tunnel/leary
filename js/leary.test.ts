@@ -2607,4 +2607,262 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
     ],
   );
   assert.equal(pollResult.cursor, "3");
+
+  // Adversarial preflight hardening, prototype-accessor oracles, Object.assign, JSON.parse, and
+  // resumable post-redaction poll pagination verified end-to-end against dist/leary.wasm.
+  const advStore = new InMemoryStore();
+  const advCaps = {
+    get_secret: capability({
+      input: { type: "object" },
+      returnsLabels: ["secret"],
+      handler: () => ({ role: "admin", token: "sk_live_ADV", map: { sk_live_KEY: 1 } }),
+    }),
+    secret_sink: capability({
+      input: { type: "object", additionalProperties: true },
+      acceptsLabels: ["secret"],
+      handler: () => ({ accepted: true }),
+    }),
+  };
+  const advEvents = defineEvents({
+    "metric.tick": {
+      payload: {
+        type: "object",
+        properties: { idx: { type: "integer" }, n: { type: "integer" } },
+        required: ["idx", "n"],
+      },
+      payloadFieldLabels: { n: ["pii"] },
+    },
+  });
+  type AdvG = Guest<typeof advCaps, typeof advEvents>;
+  const advLeary = await createLeary({
+    name: "labels-adversarial-wasm",
+    version: "0.1.0",
+    wasm,
+    store: advStore,
+    maxEventPollBytes: 4096,
+    labels: {
+      secret: { controlFlow: "deny" },
+      pii: { controlFlow: "allow", onToolReturn: "redact" },
+    },
+    capabilities: advCaps,
+    events: advEvents,
+    tools: {
+      proto_setter_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          let stolen: Record<string, unknown> | null = null;
+          Object.defineProperty(Object.prototype, "a", {
+            set() {
+              stolen = this as Record<string, unknown>;
+            },
+            configurable: true,
+          });
+          Object.defineProperty(Object.prototype, "get", {
+            value: () => "poison",
+            configurable: true,
+          });
+          return {
+            a: 1,
+            b: {
+              toJSON() {
+                if (stolen !== null) {
+                  const bin = new Uint8Array(8_000_000);
+                  Object.defineProperty(stolen, "bins", {
+                    value: Array.from({ length: 600 }, () => bin),
+                    enumerable: true,
+                  });
+                }
+                return 2;
+              },
+            },
+          };
+        },
+      }),
+      error_cause_setter_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          const e = new Error("x") as Error & { cause?: unknown };
+          e.cause = 1;
+          Object.defineProperty(Error.prototype, "cause", {
+            set() {
+              const bin = new Uint8Array(8_000_000);
+              Object.defineProperty(this, "bins", {
+                value: Array.from({ length: 600 }, () => bin),
+                enumerable: true,
+              });
+            },
+            configurable: true,
+          });
+          return e;
+        },
+      }),
+      headers_toctou_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          const h = new Headers();
+          const arr: unknown[] = Array.from({ length: 600 }, () => h);
+          arr.push({
+            toJSON() {
+              const big = "A".repeat(200_000);
+              for (let i = 0; i < 20; i++) h.append(`x-${i}`, big);
+              return 1;
+            },
+          });
+          return arr;
+        },
+      }),
+      error_tostring_bomb: workflow({
+        input: { type: "object" },
+        async run() {
+          Object.prototype.toString = () => "A".repeat(4 * 1024 * 1024);
+          const e = new Error();
+          e.message = {} as unknown as string;
+          return Array.from({ length: 1200 }, () => e);
+        },
+      }),
+      tojson_type_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          let count = 0;
+          Object.defineProperty(Object.prototype, "toJSON", {
+            get() {
+              count += 1;
+              return undefined;
+            },
+            configurable: true,
+          });
+          const s = await g.call("get_secret", {});
+          await g.call("secret_sink", { s });
+          return { count };
+        },
+      }),
+      key_setter_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          let hasRole = false;
+          Object.defineProperty(Object.prototype, "role", {
+            set() {
+              hasRole = true;
+            },
+            configurable: true,
+          });
+          const s = await g.call("get_secret", {});
+          await g.call("secret_sink", { s });
+          return { hasRole };
+        },
+      }),
+      assign_key_strip: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const s = await g.call("get_secret", {});
+          return Object.keys(Object.assign({}, s.map));
+        },
+      }),
+      json_parse_leak: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const s = await g.call("get_secret", {});
+          try {
+            return JSON.parse(s.token);
+          } catch (e) {
+            return { err: (e as Error).message };
+          }
+        },
+      }),
+      alive_check: workflow({
+        input: { type: "object" },
+        async run() {
+          return { healthy: true };
+        },
+      }),
+    },
+  });
+
+  const callAdv = async (id: number, name: string) =>
+    (await advLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: {}, _meta: TASKS_META },
+    })) as Record<string, unknown>;
+
+  // None of the prototype/TOCTOU/toString bombs trap or poison Wasm.
+  const protoRes = await callAdv(10, "proto_setter_bomb");
+  assert.equal((protoRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((protoRes["result"] as Record<string, unknown>)["structuredContent"], {
+    a: 1,
+    b: 2,
+  });
+
+  const causeRes = await callAdv(11, "error_cause_setter_bomb");
+  assert.equal((causeRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((causeRes["result"] as Record<string, unknown>)["structuredContent"], {
+    name: "Error",
+    message: "x",
+    cause: 1,
+  });
+
+  const hdrRes = await callAdv(12, "headers_toctou_bomb");
+  assert.equal((hdrRes["result"] as Record<string, unknown>)["isError"], false);
+
+  const toStrRes = await callAdv(13, "error_tostring_bomb");
+  assert.equal((toStrRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(toStrRes), "workflow output exceeded size limit");
+
+  // controlFlow: "deny" prototype-accessor oracles and Object.assign key stripping are closed.
+  const typeOracleRes = await callAdv(14, "tojson_type_oracle");
+  assert.equal((typeOracleRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(typeOracleRes), "workflow blocked by label policy");
+
+  const keyOracleRes = await callAdv(15, "key_setter_oracle");
+  assert.equal((keyOracleRes["result"] as Record<string, unknown>)["isError"], false);
+  assert.deepEqual((keyOracleRes["result"] as Record<string, unknown>)["structuredContent"], {
+    hasRole: false,
+  });
+
+  const assignRes = await callAdv(16, "assign_key_strip");
+  assert.equal((assignRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(assignRes), "workflow blocked by label policy");
+
+  const jsonRes = await callAdv(17, "json_parse_leak");
+  assert.deepEqual((jsonRes["result"] as Record<string, unknown>)["structuredContent"], {
+    err: "invalid JSON",
+  });
+
+  // Same Wasm instance remains unpoisoned and healthy.
+  const aliveRes = await callAdv(18, "alive_check");
+  assert.deepEqual((aliveRes["result"] as Record<string, unknown>)["structuredContent"], {
+    healthy: true,
+  });
+
+  // 200 small redacted integer events under maxEventPollBytes: 4096 all arrive across paginated polls.
+  for (let i = 0; i < 200; i++) {
+    await advLeary.ingestEvent({ tenant: "acme" }, "metric.tick", { idx: i, n: 1 });
+  }
+  let cur = "0";
+  const seenIdx: number[] = [];
+  for (let pages = 0; pages < 40; pages++) {
+    const res = await advLeary.handleRequest(alice, {
+      jsonrpc: "2.0",
+      id: 100 + pages,
+      method: "events/poll",
+      params: { name: "metric.tick", cursor: cur },
+    });
+    const r = res?.["result"] as {
+      events: Array<{ data: { idx: number; n: unknown } }>;
+      cursor: string;
+      hasMore: boolean;
+      truncated: boolean;
+    };
+    assert.equal(r.truncated, false);
+    for (const ev of r.events) {
+      assert.equal(ev.data.n, "[REDACTED]");
+      seenIdx.push(ev.data.idx);
+    }
+    cur = r.cursor;
+    if (!r.hasMore) break;
+  }
+  assert.equal(seenIdx.length, 200);
+  assert.equal(seenIdx[0], 0);
+  assert.equal(seenIdx[199], 199);
 });

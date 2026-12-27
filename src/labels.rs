@@ -14,7 +14,7 @@ pub(crate) const LABEL_OUTPUT_VIOLATION_KIND: &str = "LabelOutputViolation";
 const MAX_LABEL_NAME_BYTES: usize = 64;
 const MAX_FIELD_PATH_SEGMENTS: usize = 32;
 const MAX_WALK_DEPTH: usize = 256;
-const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
+const MAX_INT_F64: f64 = 9.2e18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -276,9 +276,14 @@ impl LabelPolicy {
         let Some(cap) = self.capabilities.get(capability) else {
             return false;
         };
-        !cap.returns.is_empty()
-            && self.action_for_labels(&cap.returns, SinkMode::ToolReturn)
-                != OutputLabelAction::Allow
+        let restricts = |labels: &Labels| {
+            labels.iter().any(|l| {
+                self.labels
+                    .get(l.as_str())
+                    .is_none_or(|cfg| !cfg.allows_all_sinks())
+            })
+        };
+        restricts(&cap.returns) || cap.return_fields.iter().any(|r| restricts(&r.labels))
     }
 
     pub(crate) fn allows_control_flow(&self, labels: &Labels) -> bool {
@@ -362,9 +367,9 @@ impl LabelPolicy {
             }
             DecisionKind::Key | DecisionKind::Builtin | _ => {
                 let unrestricted = decision.labels.iter().all(|label| {
-                    self.labels
-                        .get(label.as_str())
-                        .is_some_and(LabelConfig::allows_all_sinks)
+                    self.labels.get(label.as_str()).is_some_and(|cfg| {
+                        cfg.control_flow == ControlFlowPolicy::Allow && cfg.allows_all_sinks()
+                    })
                 });
                 if unrestricted {
                     Ok(Verdict::Allow)
@@ -728,16 +733,31 @@ impl LabelPolicy {
                 {
                     return Err(EnforceError::Denied);
                 }
-                for (_, v) in &e.fields {
-                    budget.charge(4)?;
-                    if !self.allows_emit_labels(&v.all_labels(), accepts, &covered) {
-                        return Err(EnforceError::Denied);
-                    }
-                }
                 let name = e.name.to_string_lossy().into_owned();
                 let message = e.message.to_string_lossy().into_owned();
                 budget.charge(name.len() + message.len() + 24)?;
-                Ok(Some(json!({ "name": name, "message": message })))
+                let mut out = Map::new();
+                out.insert("name".to_owned(), Value::String(name));
+                out.insert("message".to_owned(), Value::String(message));
+                for (k, v) in &e.fields {
+                    let key = k.to_string_lossy().into_owned();
+                    if matches!(key.as_str(), "name" | "message" | "stack" | "__proto__") {
+                        budget.charge(4)?;
+                        if !self.allows_emit_labels(&v.all_labels(), accepts, &covered) {
+                            return Err(EnforceError::Denied);
+                        }
+                        continue;
+                    }
+                    let next = advance_object_rules(active, &key);
+                    match self.convert_emit_node(v, accepts, &next, &covered, depth + 1, budget)? {
+                        Some(json_v) => {
+                            budget.charge(key.len() + 3)?;
+                            out.insert(key, json_v);
+                        }
+                        None => budget.charge(4)?,
+                    }
+                }
+                Ok(Some(Value::Object(out)))
             }
             other => {
                 if !self.allows_emit_labels(&other.all_labels(), accepts, &covered) {
@@ -943,7 +963,7 @@ fn convert_unlabeled_leaf(
         }
         HostValue::Number(n) => {
             budget.charge(1)?;
-            let v = if n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE_INT_F64 {
+            let v = if n.is_finite() && n.fract() == 0.0 && n.abs() < MAX_INT_F64 {
                 Value::from(*n as i64)
             } else {
                 serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)
@@ -964,13 +984,17 @@ fn convert_unlabeled_leaf(
             for (k, v) in entries {
                 let lower = k.to_ascii_lowercase();
                 budget.charge(lower.len() + v.len() + 4)?;
-                match map.get_mut(&lower) {
-                    Some(Value::String(existing)) => {
-                        existing.push_str(", ");
-                        existing.push_str(v);
-                    }
-                    _ => {
-                        map.insert(lower, Value::String(v.clone()));
+                if lower == "set-cookie" {
+                    map.insert(lower, Value::String(v.clone()));
+                } else {
+                    match map.get_mut(&lower) {
+                        Some(Value::String(existing)) => {
+                            existing.push_str(", ");
+                            existing.push_str(v);
+                        }
+                        _ => {
+                            map.insert(lower, Value::String(v.clone()));
+                        }
                     }
                 }
             }
@@ -1005,7 +1029,7 @@ fn convert_unlabeled_leaf(
     }
 }
 
-fn form_urlencode(out: &mut String, input: &str) {
+pub(crate) fn form_urlencode(out: &mut String, input: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in input.bytes() {
         match b {

@@ -291,6 +291,7 @@ pub struct EventPollQuery<'a> {
 
 pub struct PollPage {
     pub events: Vec<EventRecord>,
+    pub event_cursors: Vec<String>,
     pub cursor: String,
     pub truncated: bool,
     pub has_more: bool,
@@ -464,6 +465,7 @@ impl Store for InMemoryStore {
         let guard = self.lock();
         let invalid = PollPage {
             events: Vec::new(),
+            event_cursors: Vec::new(),
             cursor: String::new(),
             truncated: false,
             has_more: false,
@@ -472,6 +474,7 @@ impl Store for InMemoryStore {
         let Some(raw_cursor) = query.after_cursor else {
             return PollPage {
                 events: Vec::new(),
+                event_cursors: Vec::new(),
                 cursor: guard.next_seq.to_string(),
                 truncated: false,
                 has_more: false,
@@ -487,6 +490,7 @@ impl Store for InMemoryStore {
         let min_ts = query.max_age_ms.map(|age| query.now_ms.saturating_sub(age));
 
         let mut matched = Vec::new();
+        let mut event_cursors = Vec::new();
         let mut total_bytes = 0usize;
         let mut last_seq = after_seq;
         let mut truncated = false;
@@ -525,6 +529,7 @@ impl Store for InMemoryStore {
             }
             total_bytes = total_bytes.saturating_add(item_bytes);
             last_seq = stored.seq;
+            event_cursors.push(stored.seq.to_string());
             matched.push(stored.record.clone());
         }
 
@@ -536,6 +541,7 @@ impl Store for InMemoryStore {
 
         PollPage {
             events: matched,
+            event_cursors,
             cursor,
             truncated,
             has_more,

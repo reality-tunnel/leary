@@ -140,6 +140,8 @@ export interface EventPollQuery {
 
 export interface EventPollResult {
   events: EventRecord[];
+  /** Optional per-event cursors matching `events` so post-redaction pagination can resume without skipping events. */
+  eventCursors?: string[];
   cursor: string;
   truncated?: boolean;
   hasMore?: boolean;
@@ -191,9 +193,10 @@ export type SinkLabelAction = "deny" | "allow";
 /**
  * Confidentiality policy for a declared data label (defaults fail closed to `"deny"`).
  *
- * Designed for developer-authored workflows to block accidental exfiltration and explicit flows
- * (full protection against adversarial built-in/operator exception oracles tracks upstream
- * `psychoscript` error-labeling support).
+ * Designed for developer-authored workflows to block accidental exfiltration and explicit flows.
+ * Remaining upstream `psychoscript` gaps (tracked in `psychoscript#528`): primitive property-write
+ * error messages (e.g. `secret.x = 1`) and catchable built-in throw oracles (observing whether a
+ * pure built-in threw) are not yet labeled by `psychoscript 0.10.3`.
  */
 export interface LabelConfig {
   readonly controlFlow?: ControlFlowPolicy;
@@ -209,7 +212,12 @@ export interface CapabilityCallContext {
   signal?: AbortSignal;
 }
 
-/** A host capability; build one with `capability(...)` so handler args are inferred from `input`. */
+/**
+ * A host capability; build one with `capability(...)` so handler args are inferred from `input`.
+ *
+ * Capabilities declaring `returnsLabels` or `returnFieldLabels` with any restricted sink redact
+ * public `LearyError` messages to `"capability failed"` so error text cannot bypass field labels.
+ */
 export interface CapabilityDefinition {
   readonly input?: Schema;
   readonly workflowCallable?: boolean;
@@ -570,6 +578,7 @@ export class InMemoryStore implements LearyStore {
       input.maxAgeMs !== null && input.maxAgeMs !== undefined ? input.nowMs - input.maxAgeMs : null;
 
     const out: EventRecord[] = [];
+    const eventCursors: string[] = [];
     let totalBytes = 0;
     let lastSeq = parsedCursor;
     let truncated = false;
@@ -599,11 +608,12 @@ export class InMemoryStore implements LearyStore {
       }
       totalBytes += itemBytes;
       lastSeq = stored.seq;
+      eventCursors.push(String(stored.seq));
       out.push(structuredClone(stored.record));
     }
 
     const cursor = hasMore ? String(lastSeq) : String(Math.max(this.nextSeq, lastSeq));
-    return { events: out, cursor, truncated, hasMore, invalidCursor: false };
+    return { events: out, eventCursors, cursor, truncated, hasMore, invalidCursor: false };
   }
 }
 
@@ -1137,6 +1147,7 @@ async function executeEffect(
       return {
         kind: "events_polled",
         events: polled.events,
+        ...(polled.eventCursors !== undefined ? { eventCursors: polled.eventCursors } : {}),
         cursor: polled.cursor,
         truncated: polled.truncated ?? false,
         hasMore: polled.hasMore ?? false,

@@ -232,8 +232,14 @@ const HARNESS_PRELUDE_LABELED: &str = "const __leary_boot = (function() { \
 const $Object = Object; \
 const $create = $Object.create; \
 const $freeze = $Object.freeze; \
+const $defineProp = $Object.defineProperty; \
 const $getProto = $Object.getPrototypeOf; \
+const $getOwnDesc = $Object.getOwnPropertyDescriptor; \
+const $keys = $Object.keys; \
+const $getOwnSymbols = $Object.getOwnPropertySymbols; \
+const $assign = $Object.assign; \
 const $ObjProto = $Object.prototype; \
+const $propEnum = $ObjProto.propertyIsEnumerable; \
 const $Promise = Promise; \
 const $PromiseProto = $Promise.prototype; \
 const $resolve = $Promise.resolve.bind($Promise); \
@@ -242,7 +248,11 @@ const $then = $PromiseProto.then; \
 const $call = Function.prototype.call; \
 const $Error = Error; \
 const $ErrorProto = $Error.prototype; \
+const $SyntaxError = SyntaxError; \
+const $RangeError = RangeError; \
 const $String = String; \
+const $normalize = $String.prototype.normalize; \
+const $jsonParse = JSON.parse; \
 const $Map = Map; \
 const $MapGet = $Map.prototype.get; \
 const $MapSet = $Map.prototype.set; \
@@ -258,12 +268,38 @@ const $URLSearchParams = URLSearchParams; \
 const $ParamsHas = $URLSearchParams.prototype.has; \
 const $ParamsForEach = $URLSearchParams.prototype.forEach; \
 const $RegExpProto = RegExp.prototype; \
-const $ArrayPush = Array.prototype.push; \
 const $LIMIT = $create(null); \
+const $desc = $create(null); \
+$desc.writable = true; \
+$desc.enumerable = true; \
+$desc.configurable = true; \
+function $def(o, k, v) { $desc.value = v; $defineProp(o, k, $desc); $desc.value = undefined; } \
+function $push(a, v) { $def(a, a.length, v); } \
 const $takeIn = __leary_take_in; \
 const $prepareTurn = __leary_prepare_turn; \
 const $emitTurn = __leary_emit_turn; \
 $freeze($PromiseProto); \
+$Object.assign = function assign(target) { \
+if (target === null || target === undefined) { return $assign(target); } \
+const to = $Object(target); \
+for (let i = 1; i < arguments.length; i++) { \
+const src = arguments[i]; \
+if (src === null || src === undefined) { continue; } \
+const ks = $keys(src); \
+for (let j = 0; j < ks.length; j++) { const k = ks[j]; to[k] = src[k]; } \
+const syms = $getOwnSymbols(src); \
+for (let j = 0; j < syms.length; j++) { const s = syms[j]; if ($call.call($propEnum, src, s)) { to[s] = src[s]; } } \
+} \
+return to; \
+}; \
+JSON.parse = function parse(text, reviver) { \
+try { return arguments.length > 1 ? $jsonParse(text, reviver) : $jsonParse(text); } \
+catch { throw arguments.length > 1 ? new $Error(\"JSON.parse failed\") : new $SyntaxError(\"invalid JSON\"); } \
+}; \
+$String.prototype.normalize = function normalize(form) { \
+try { return arguments.length > 0 ? $call.call($normalize, this, form) : $call.call($normalize, this); } \
+catch { throw new $RangeError(\"invalid normalization form\"); } \
+}; \
 function errVal(err) { try { return err !== null && (typeof err === \"object\" || typeof err === \"function\") && \"message\" in err ? err.message : err; } catch { return \"workflow error\"; } } \
 function classify(u) { \
 const p = $getProto(u); \
@@ -279,30 +315,44 @@ if (q === $RegExpProto) { return 7; } \
 } \
 return 0; \
 } \
+function findProp(u, k) { \
+for (let cur = u; cur !== null; cur = $getProto(cur)) { \
+const d = $getOwnDesc(cur, k); \
+if (d !== undefined) { \
+if ($getOwnDesc(d, \"get\") !== undefined) { return [1, d.get]; } \
+return [2, d.value]; \
+} \
+} \
+return null; \
+} \
 const $helpers = $create(null); \
 $helpers.getProto = $getProto; \
 $helpers.objProto = $ObjProto; \
+$helpers.create = $create; \
+$helpers.toStr = $String; \
 $helpers.classify = classify; \
-$helpers.setValues = function(v, max) { const out = []; try { $call.call($SetForEach, v, (x) => { if (out.length >= max) { throw $LIMIT; } $call.call($ArrayPush, out, x); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
-$helpers.mapEntries = function(v, max) { const out = []; try { $call.call($MapForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $call.call($ArrayPush, out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.findProp = findProp; \
+$helpers.setValues = function(v, max) { const out = []; try { $call.call($SetForEach, v, (x) => { if (out.length >= max) { throw $LIMIT; } $push(out, x); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.mapEntries = function(v, max) { const out = []; try { $call.call($MapForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
 $helpers.newMap = function(pairs) { const m = new $Map(); for (let i = 0; i < pairs.length; i++) { $call.call($MapSet, m, pairs[i][0], pairs[i][1]); } return m; }; \
-$helpers.newError = function() { return new $Error(); }; \
-$helpers.headersEntries = function(v, max) { const out = []; try { $call.call($HeadersForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $call.call($ArrayPush, out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
-$helpers.paramsEntries = function(v, max) { const out = []; try { $call.call($ParamsForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $call.call($ArrayPush, out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.headersEntries = function(v, max) { const out = []; try { $call.call($HeadersForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
+$helpers.paramsEntries = function(v, max) { const out = []; try { $call.call($ParamsForEach, v, (val, key) => { if (out.length >= max) { throw $LIMIT; } $push(out, [key, val]); }); } catch (e) { if (e === $LIMIT) { return null; } throw e; } return out; }; \
 $helpers.mapHas = function(m, k) { return $call.call($MapHas, m, k); }; \
 $helpers.mapGet = function(m, k) { return $call.call($MapGet, m, k); }; \
 $freeze($helpers); \
 async function prepare(v) { \
 const resolved = new $Map(); \
+let cur = v; \
 for (let round = 0; round < 16; round++) { \
 const batch = []; \
-const out = $prepareTurn(v, $helpers, resolved, batch); \
+const out = $prepareTurn(cur, $helpers, resolved, batch); \
 if (batch.length === 0) { return out; } \
 for (let i = 0; i < batch.length; i++) { \
 const p = batch[i]; \
 const val = await $call.call($then, p, (x) => x); \
 $call.call($MapSet, resolved, p, val); \
 } \
+cur = out; \
 } \
 throw new $Error(\"too many nested promises\"); \
 } \
@@ -1619,11 +1669,13 @@ struct PrepareState<'p, 'a> {
     bridge: &'p Arc<Mutex<LabelBridge>>,
     get_proto: Val<'a>,
     obj_proto_id: Option<u64>,
+    object_create: Val<'a>,
     classify: Val<'a>,
+    find_prop: Val<'a>,
+    to_str: Val<'a>,
     set_values: Val<'a>,
     map_entries: Val<'a>,
     new_map: Val<'a>,
-    new_error: Val<'a>,
     headers_entries: Val<'a>,
     params_entries: Val<'a>,
     map_has: Val<'a>,
@@ -1685,10 +1737,106 @@ impl<'p, 'a> PrepareState<'p, 'a> {
         Ok(())
     }
 
+    fn make_null_obj(&self, ctx: &mut HostCtx<'a>) -> Result<Val<'a>, Val<'a>> {
+        ctx.call(self.object_create, Val::undefined(), &[Val::null()])
+    }
+
+    fn define_prop(
+        &self,
+        ctx: &mut HostCtx<'a>,
+        obj: Val<'a>,
+        key: &str,
+        val: Val<'a>,
+    ) -> Result<(), Val<'a>> {
+        // `obj` is created via `Object.create(null)`, so it has no prototype chain and cannot
+        // invoke any inherited prototype setters.
+        ctx.set(obj, key, val)
+    }
+
+    fn read_error_text(
+        &mut self,
+        ctx: &mut HostCtx<'a>,
+        v: Val<'a>,
+        plain: Val<'a>,
+        own_labels: Option<&psychoscript::Labels>,
+        prop: &str,
+        default_text: &str,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let deny_cf = own_labels.is_some_and(|l| !self.policy.allows_control_flow(l));
+        let prop_val = ctx.string(prop);
+        let desc = ctx.call(self.find_prop, Val::undefined(), &[plain, prop_val])?;
+        let raw = if desc.is_null() {
+            Val::undefined()
+        } else {
+            let tag = ctx.get_index(desc, 0)?.as_f64().unwrap_or(0.0) as u8;
+            if tag == 1 && deny_cf {
+                return Err(self.fail_preflight(
+                    ctx,
+                    VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
+                ));
+            }
+            let got = ctx.get(v, prop)?;
+            if tag == 1 {
+                self.kind_cache.clear();
+            }
+            got
+        };
+
+        if raw.is_undefined() {
+            self.charge_bytes(
+                ctx,
+                default_text.len().saturating_add(2),
+                own_labels.is_none() && ctx.labels(raw).is_none(),
+            )?;
+            let s = ctx.string(default_text);
+            return Ok(match ctx.labels(raw) {
+                Some(lbls) => ctx.label(s, &lbls),
+                None => s,
+            });
+        }
+
+        if let Some(len) = ctx.with_str(raw, str::len) {
+            self.charge_bytes(
+                ctx,
+                len.saturating_add(2),
+                own_labels.is_none() && ctx.labels(raw).is_none(),
+            )?;
+            return Ok(raw);
+        }
+
+        let mut combined = own_labels.cloned().unwrap_or_default();
+        if let Some(rl) = ctx.labels(raw) {
+            combined = combined.union(&rl);
+        }
+        if ctx.object_id(raw).is_some()
+            && !combined.is_empty()
+            && !self.policy.allows_control_flow(&combined)
+        {
+            return Err(self.fail_preflight(
+                ctx,
+                VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
+            ));
+        }
+        let coerced = ctx.call(self.to_str, Val::undefined(), &[raw])?;
+        if ctx.object_id(raw).is_some() {
+            self.kind_cache.clear();
+        }
+        let len = ctx.with_str(coerced, str::len).unwrap_or(0);
+        self.charge_bytes(ctx, len.saturating_add(2), combined.is_empty())?;
+        Ok(if combined.is_empty() {
+            coerced
+        } else {
+            ctx.label(coerced, &combined)
+        })
+    }
+
     fn prepare(
         &mut self,
         ctx: &mut HostCtx<'a>,
         v: Val<'a>,
+        key: &str,
+        allow_promise: bool,
+        allow_to_json: bool,
         depth: usize,
     ) -> Result<Val<'a>, Val<'a>> {
         if ctx.is_fatal() {
@@ -1727,7 +1875,8 @@ impl<'p, 'a> PrepareState<'p, 'a> {
         }
 
         let plain = ctx.unlabel(v);
-        let kind = if ctx.is_array(v) {
+        let is_arr = ctx.is_array(v);
+        let kind = if is_arr {
             0
         } else if let Some(&cached) = self.kind_cache.get(&id) {
             cached
@@ -1744,8 +1893,16 @@ impl<'p, 'a> PrepareState<'p, 'a> {
             k
         };
 
-        // Resolve nested Promises before checking toJSON (matches plain psychoscript).
+        // Resolve nested Promises before checking toJSON (matches plain psychoscript); a Promise
+        // returned by toJSON is not awaited and serializes as `{}`.
         if kind == 3 {
+            if !allow_promise {
+                let empty = self.make_null_obj(ctx)?;
+                return Ok(match own_labels {
+                    Some(lbls) => ctx.label(empty, &lbls),
+                    None => empty,
+                });
+            }
             let has = ctx.call(self.map_has, Val::undefined(), &[self.resolved, plain])?;
             if has.as_bool() == Some(true) {
                 let mut resolved_val =
@@ -1754,7 +1911,7 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                     resolved_val = ctx.label(resolved_val, &lbls);
                 }
                 self.ancestors.push(id);
-                let res = self.prepare(ctx, resolved_val, depth + 1);
+                let res = self.prepare(ctx, resolved_val, key, true, true, depth + 1);
                 self.ancestors.pop();
                 return res;
             }
@@ -1767,34 +1924,65 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                 }
                 ctx.array_push(self.batch, plain)?;
             }
-            return Ok(Val::undefined());
+            // Keep the unresolved Promise in place so the next round traverses detached output.
+            return Ok(v);
         }
 
-        let to_json = ctx.get(v, "toJSON")?;
-        if ctx.type_of(to_json) == "function" {
-            let mut combined = own_labels.unwrap_or_default();
-            if let Some(fn_labels) = ctx.labels(to_json) {
-                combined = combined.union(&fn_labels);
+        if allow_to_json {
+            let deny_cf = own_labels
+                .as_ref()
+                .is_some_and(|l| !self.policy.allows_control_flow(l));
+            let to_json = if deny_cf {
+                let prop_k = ctx.string("toJSON");
+                let desc = ctx.call(self.find_prop, Val::undefined(), &[plain, prop_k])?;
+                if desc.is_null() {
+                    Val::undefined()
+                } else {
+                    let tag = ctx.get_index(desc, 0)?.as_f64().unwrap_or(0.0) as u8;
+                    let val = ctx.get_index(desc, 1)?;
+                    if tag == 1 || ctx.type_of(val) == "function" {
+                        return Err(self.fail_preflight(
+                            ctx,
+                            VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
+                        ));
+                    }
+                    Val::undefined()
+                }
+            } else {
+                ctx.get(v, "toJSON")?
+            };
+            if ctx.type_of(to_json) == "function" {
+                let mut combined = own_labels.unwrap_or_default();
+                if let Some(fn_labels) = ctx.labels(to_json) {
+                    combined = combined.union(&fn_labels);
+                }
+                if !combined.is_empty() && !self.policy.allows_control_flow(&combined) {
+                    return Err(self.fail_preflight(
+                        ctx,
+                        VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
+                    ));
+                }
+                let key_val = ctx.string(key);
+                let mut replaced = ctx.call(to_json, v, &[key_val])?;
+                self.kind_cache.clear();
+                if !combined.is_empty() {
+                    replaced = ctx.label(replaced, &combined);
+                }
+                if ctx.object_id(replaced) == Some(id) {
+                    return self.prepare(ctx, replaced, key, false, false, depth);
+                }
+                self.ancestors.push(id);
+                let res = self.prepare(ctx, replaced, key, false, false, depth + 1);
+                self.ancestors.pop();
+                return res;
             }
-            if !combined.is_empty() && !self.policy.allows_control_flow(&combined) {
-                return Err(self.fail_preflight(
-                    ctx,
-                    VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
-                ));
-            }
-            let mut replaced = ctx.call(to_json, v, &[])?;
-            self.kind_cache.clear();
-            if !combined.is_empty() {
-                replaced = ctx.label(replaced, &combined);
-            }
-            self.ancestors.push(id);
-            let res = self.prepare(ctx, replaced, depth + 1);
-            self.ancestors.pop();
-            return res;
         }
 
-        if ctx.is_array(v) {
-            let len = ctx.array_len(v).unwrap_or(0);
+        if is_arr {
+            let len = match ctx.array_len(v) {
+                Some(n) => n,
+                None => ctx.get(v, "length")?.as_f64().unwrap_or(0.0) as usize,
+            };
             if len > self.nodes_left {
                 return Err(self.fail_preflight(
                     ctx,
@@ -1807,7 +1995,7 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                 own_labels.is_none(),
             )?;
             self.ancestors.push(id);
-            let out = ctx.array_with_capacity(len);
+            let mut items = Vec::with_capacity(len.min(4096));
             for i in 0..len {
                 let elem = match ctx.get_index(v, i as u32) {
                     Ok(e) => e,
@@ -1816,19 +2004,18 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                         return Err(err);
                     }
                 };
-                let prepared = match self.prepare(ctx, elem, depth + 1) {
+                let idx_key = i.to_string();
+                let prepared = match self.prepare(ctx, elem, &idx_key, true, true, depth + 1) {
                     Ok(p) => p,
                     Err(err) => {
                         self.ancestors.pop();
                         return Err(err);
                     }
                 };
-                if let Err(err) = ctx.set_index(out, i as u32, prepared) {
-                    self.ancestors.pop();
-                    return Err(err);
-                }
+                items.push(prepared);
             }
             self.ancestors.pop();
+            let out = ctx.array(&items);
             return Ok(match own_labels {
                 Some(lbls) => ctx.label(out, &lbls),
                 None => out,
@@ -1855,8 +2042,13 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                     ));
                 }
                 let len = ctx.array_len(items).unwrap_or(0);
+                self.charge_bytes(
+                    ctx,
+                    2usize.saturating_add(len.saturating_sub(1)),
+                    own_labels.is_none(),
+                )?;
                 self.ancestors.push(id);
-                let out = ctx.array_with_capacity(len);
+                let mut out_items = Vec::with_capacity(len.min(4096));
                 for i in 0..len {
                     let elem = match ctx.get_index(items, i as u32) {
                         Ok(e) => e,
@@ -1865,19 +2057,18 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                             return Err(err);
                         }
                     };
-                    let prepared = match self.prepare(ctx, elem, depth + 1) {
+                    let idx_key = i.to_string();
+                    let prepared = match self.prepare(ctx, elem, &idx_key, true, true, depth + 1) {
                         Ok(p) => p,
                         Err(err) => {
                             self.ancestors.pop();
                             return Err(err);
                         }
                     };
-                    if let Err(err) = ctx.set_index(out, i as u32, prepared) {
-                        self.ancestors.pop();
-                        return Err(err);
-                    }
+                    out_items.push(prepared);
                 }
                 self.ancestors.pop();
+                let out = ctx.array(&out_items);
                 Ok(match own_labels {
                     Some(lbls) => ctx.label(out, &lbls),
                     None => out,
@@ -1902,7 +2093,7 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                     ));
                 }
                 let len = ctx.array_len(entries).unwrap_or(0);
-                let prepared_pairs = ctx.array_with_capacity(len);
+                let mut pair_vals = Vec::with_capacity(len.min(4096));
                 self.ancestors.push(id);
                 for i in 0..len {
                     let pair = match ctx.get_index(entries, i as u32) {
@@ -1926,51 +2117,44 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                             return Err(err);
                         }
                     };
-                    let pk = match self.prepare(ctx, k, depth + 1) {
+                    let pk = match self.prepare(ctx, k, "", true, true, depth + 1) {
                         Ok(p) => p,
                         Err(err) => {
                             self.ancestors.pop();
                             return Err(err);
                         }
                     };
-                    let pv = match self.prepare(ctx, val, depth + 1) {
+                    let pv = match self.prepare(ctx, val, "", true, true, depth + 1) {
                         Ok(p) => p,
                         Err(err) => {
                             self.ancestors.pop();
                             return Err(err);
                         }
                     };
-                    let clean_pair = ctx.array_with_capacity(2);
-                    if let Err(err) = ctx
-                        .set_index(clean_pair, 0, pk)
-                        .and_then(|()| ctx.set_index(clean_pair, 1, pv))
-                        .and_then(|()| ctx.set_index(prepared_pairs, i as u32, clean_pair))
-                    {
-                        self.ancestors.pop();
-                        return Err(err);
-                    }
+                    pair_vals.push(ctx.array(&[pk, pv]));
                 }
                 self.ancestors.pop();
+                let prepared_pairs = ctx.array(&pair_vals);
                 let clean = ctx.call(self.new_map, Val::undefined(), &[prepared_pairs])?;
                 Ok(match own_labels {
                     Some(lbls) => ctx.label(clean, &lbls),
                     None => clean,
                 })
             }
-            // Error -> rebuild clean Error from prepared name/message/cause/own fields
+            // Error -> materialize detached null-proto object with stringified name/message and own
+            // enumerable properties (prevents Error.prototype setters and to_host toString() traps).
             4 => {
+                self.charge_bytes(ctx, 2, own_labels.is_none())?;
                 self.ancestors.push(id);
                 let build_res = (|| -> Result<Val<'a>, Val<'a>> {
-                    let raw_name = ctx.get(v, "name")?;
-                    let raw_msg = ctx.get(v, "message")?;
-                    let raw_cause = ctx.get(v, "cause")?;
-                    let pname = self.prepare(ctx, raw_name, depth + 1)?;
-                    let pmsg = self.prepare(ctx, raw_msg, depth + 1)?;
-                    let pcause = self.prepare(ctx, raw_cause, depth + 1)?;
+                    let pname =
+                        self.read_error_text(ctx, v, plain, own_labels.as_ref(), "name", "Error")?;
+                    let pmsg =
+                        self.read_error_text(ctx, v, plain, own_labels.as_ref(), "message", "")?;
                     let mut own_entries: Vec<(String, Val<'a>)> = Vec::new();
                     let mut overflow = false;
                     ctx.for_each_own(v, |k, val| {
-                        if matches!(k, "name" | "message" | "cause" | "stack") {
+                        if matches!(k, "name" | "message" | "stack" | "__proto__") {
                             return Ok(());
                         }
                         if self.nodes_left == 0 {
@@ -1987,39 +2171,34 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                             VmError::Limit("workflow output exceeded size limit".to_owned()),
                         ));
                     }
-                    let clean = ctx.call(self.new_error, Val::undefined(), &[])?;
-                    if !pname.is_undefined() {
-                        ctx.set(clean, "name", pname)?;
-                    }
-                    if !pmsg.is_undefined() {
-                        ctx.set(clean, "message", pmsg)?;
-                    }
-                    if !pcause.is_undefined() {
-                        ctx.set(clean, "cause", pcause)?;
-                    }
+                    let out = self.make_null_obj(ctx)?;
+                    self.define_prop(ctx, out, "name", pname)?;
+                    self.define_prop(ctx, out, "message", pmsg)?;
                     for (k, val) in own_entries {
-                        self.charge_bytes(ctx, k.len(), own_labels.is_none())?;
-                        let pval = self.prepare(ctx, val, depth + 1)?;
-                        ctx.set(clean, &k, pval)?;
+                        if ctx.labels(val).is_none()
+                            && (val.is_undefined() || ctx.type_of(val) == "function")
+                        {
+                            continue;
+                        }
+                        self.charge_bytes(ctx, k.len().saturating_add(4), own_labels.is_none())?;
+                        let pval = self.prepare(ctx, val, &k, true, true, depth + 1)?;
+                        self.define_prop(ctx, out, &k, pval)?;
                     }
-                    Ok(clean)
+                    Ok(out)
                 })();
                 self.ancestors.pop();
-                let clean = build_res?;
+                let out = build_res?;
                 Ok(match own_labels {
-                    Some(lbls) => ctx.label(clean, &lbls),
-                    None => clean,
+                    Some(lbls) => ctx.label(out, &lbls),
+                    None => out,
                 })
             }
-            // Headers / URLSearchParams -> bound entry count and byte size before to_host
-            5 | 6 => {
-                let entries_fn = if kind == 5 {
-                    self.headers_entries
-                } else {
-                    self.params_entries
-                };
+            // Headers -> materialize detached null-proto object matching plain psychoscript
+            // (including Set-Cookie last-write-wins via Headers.prototype.forEach).
+            5 => {
                 let max_items = Val::num(self.nodes_left as f64);
-                let entries = ctx.call(entries_fn, Val::undefined(), &[plain, max_items])?;
+                let entries =
+                    ctx.call(self.headers_entries, Val::undefined(), &[plain, max_items])?;
                 if entries.is_null() {
                     return Err(self.fail_preflight(
                         ctx,
@@ -2029,31 +2208,89 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                 let len = ctx.array_len(entries).unwrap_or(0);
                 self.nodes_left = self.nodes_left.saturating_sub(len);
                 let charge_unlabeled = own_labels.is_none();
+                self.charge_bytes(ctx, 2, charge_unlabeled)?;
+                let out = self.make_null_obj(ctx)?;
                 for i in 0..len {
                     let pair = ctx.get_index(entries, i as u32)?;
                     let k = ctx.get_index(pair, 0)?;
                     let val = ctx.get_index(pair, 1)?;
-                    let klen = ctx.with_str(k, str::len).unwrap_or(0);
+                    let k_str = ctx
+                        .text(k)
+                        .map(std::borrow::Cow::into_owned)
+                        .unwrap_or_default();
                     let vlen = ctx.with_str(val, str::len).unwrap_or(0);
-                    self.charge_bytes(ctx, klen.saturating_add(vlen), charge_unlabeled)?;
+                    self.charge_bytes(
+                        ctx,
+                        k_str.len().saturating_add(vlen).saturating_add(6),
+                        charge_unlabeled,
+                    )?;
+                    self.define_prop(ctx, out, &k_str, val)?;
                 }
-                Ok(v)
-            }
-            // RegExp serializes as `{}` in plain mode and convert_unlabeled_leaf; avoid copying huge source.
-            7 => {
-                let out = ctx.object_with_capacity(0);
                 Ok(match own_labels {
                     Some(lbls) => ctx.label(out, &lbls),
                     None => out,
                 })
             }
-            // Plain object / class instance
+            // URLSearchParams -> materialize detached form-urlencoded string matching plain mode.
+            6 => {
+                let max_items = Val::num(self.nodes_left as f64);
+                let entries =
+                    ctx.call(self.params_entries, Val::undefined(), &[plain, max_items])?;
+                if entries.is_null() {
+                    return Err(self.fail_preflight(
+                        ctx,
+                        VmError::Limit("workflow output exceeded size limit".to_owned()),
+                    ));
+                }
+                let len = ctx.array_len(entries).unwrap_or(0);
+                self.nodes_left = self.nodes_left.saturating_sub(len);
+                let charge_unlabeled = own_labels.is_none();
+                let mut encoded = String::new();
+                for i in 0..len {
+                    let pair = ctx.get_index(entries, i as u32)?;
+                    let k = ctx.get_index(pair, 0)?;
+                    let val = ctx.get_index(pair, 1)?;
+                    if i > 0 {
+                        encoded.push('&');
+                    }
+                    let k_str = ctx.text(k).unwrap_or_default();
+                    let v_str = ctx.text(val).unwrap_or_default();
+                    crate::labels::form_urlencode(&mut encoded, &k_str);
+                    encoded.push('=');
+                    crate::labels::form_urlencode(&mut encoded, &v_str);
+                    if encoded.len() > self.raw_bytes_left {
+                        return Err(self.fail_preflight(
+                            ctx,
+                            VmError::Limit("workflow output exceeded size limit".to_owned()),
+                        ));
+                    }
+                }
+                self.charge_bytes(ctx, encoded.len().saturating_add(2), charge_unlabeled)?;
+                let out = ctx.string(&encoded);
+                Ok(match own_labels {
+                    Some(lbls) => ctx.label(out, &lbls),
+                    None => out,
+                })
+            }
+            // RegExp serializes as `{}` in plain mode and convert_unlabeled_leaf; avoid copying huge source.
+            7 => {
+                self.charge_bytes(ctx, 2, own_labels.is_none())?;
+                let out = self.make_null_obj(ctx)?;
+                Ok(match own_labels {
+                    Some(lbls) => ctx.label(out, &lbls),
+                    None => out,
+                })
+            }
+            // Plain object / class instance -> materialize detached null-proto object via $defProp.
             _ => {
                 self.charge_bytes(ctx, 2, own_labels.is_none())?;
                 self.ancestors.push(id);
                 let mut entries: Vec<(String, Val<'a>)> = Vec::new();
                 let mut overflow = false;
                 let collect_res = ctx.for_each_own(v, |k, val| {
+                    if k == "__proto__" {
+                        return Ok(());
+                    }
                     if self.nodes_left == 0 {
                         overflow = true;
                         return Ok(());
@@ -2073,7 +2310,13 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                         VmError::Limit("workflow output exceeded size limit".to_owned()),
                     ));
                 }
-                let out = ctx.object_with_capacity(entries.len());
+                let out = match self.make_null_obj(ctx) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        self.ancestors.pop();
+                        return Err(err);
+                    }
+                };
                 for (i, (k, val)) in entries.into_iter().enumerate() {
                     if ctx.labels(val).is_none()
                         && (val.is_undefined() || ctx.type_of(val) == "function")
@@ -2085,14 +2328,14 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                         self.ancestors.pop();
                         return Err(err);
                     }
-                    let prepared = match self.prepare(ctx, val, depth + 1) {
+                    let prepared = match self.prepare(ctx, val, &k, true, true, depth + 1) {
                         Ok(p) => p,
                         Err(err) => {
                             self.ancestors.pop();
                             return Err(err);
                         }
                     };
-                    if let Err(err) = ctx.set(out, &k, prepared) {
+                    if let Err(err) = self.define_prop(ctx, out, &k, prepared) {
                         self.ancestors.pop();
                         return Err(err);
                     }
@@ -2126,17 +2369,19 @@ fn prepare_turn_direct<'a>(
     let get_proto = ctx.get(helpers, "getProto")?;
     let obj_proto = ctx.get(helpers, "objProto")?;
     let obj_proto_id = ctx.object_id(obj_proto);
+    let object_create = ctx.get(helpers, "create")?;
     let classify = ctx.get(helpers, "classify")?;
+    let find_prop = ctx.get(helpers, "findProp")?;
+    let to_str = ctx.get(helpers, "toStr")?;
     let set_values = ctx.get(helpers, "setValues")?;
     let map_entries = ctx.get(helpers, "mapEntries")?;
     let new_map = ctx.get(helpers, "newMap")?;
-    let new_error = ctx.get(helpers, "newError")?;
     let headers_entries = ctx.get(helpers, "headersEntries")?;
     let params_entries = ctx.get(helpers, "paramsEntries")?;
     let map_has = ctx.get(helpers, "mapHas")?;
     let map_get = ctx.get(helpers, "mapGet")?;
 
-    let nodes_left = (max_output_bytes / 2).clamp(256, 32_768);
+    let nodes_left = max_output_bytes.clamp(512, 1_000_000);
     let raw_bytes_left = max_output_bytes
         .saturating_mul(8)
         .max(512 * 1024)
@@ -2147,11 +2392,13 @@ fn prepare_turn_direct<'a>(
         bridge,
         get_proto,
         obj_proto_id,
+        object_create,
         classify,
+        find_prop,
+        to_str,
         set_values,
         map_entries,
         new_map,
-        new_error,
         headers_entries,
         params_entries,
         map_has,
@@ -2165,7 +2412,7 @@ fn prepare_turn_direct<'a>(
         unlabeled_bytes_left: max_output_bytes,
         raw_bytes_left,
     };
-    state.prepare(ctx, val, 0)
+    state.prepare(ctx, val, "", true, true, 0)
 }
 
 impl WorkflowSession {
@@ -2515,11 +2762,17 @@ fn verify_and_harden_snapshot(
         if !valid_format {
             return Err(VmError::Snapshot("snapshot format is invalid".to_owned()));
         }
-        if let Some(sets) = labels_state
-            .and_then(Value::as_object)
-            .and_then(|l| l.get("sets"))
-            .and_then(Value::as_array)
-        {
+        if let Some(labels_val) = labels_state {
+            let Some(labels_obj) = labels_val.as_object() else {
+                return Err(VmError::Snapshot(
+                    "snapshot labels state must be an object".to_owned(),
+                ));
+            };
+            let Some(sets) = labels_obj.get("sets").and_then(Value::as_array) else {
+                return Err(VmError::Snapshot(
+                    "snapshot labels sets must be an array".to_owned(),
+                ));
+            };
             for entry in sets {
                 let Some(arr) = entry.as_array() else {
                     return Err(VmError::Snapshot(
@@ -3997,7 +4250,7 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             assert_eq!(sess.resume_host(true, hv), Err(expected), "{secret_src}");
         }
 
-        // Snapshot with an undeclared label injected into state.labels.sets is rejected on restore.
+        // Snapshot with an undeclared label or malformed labels state is rejected on restore.
         let snap_src = r#"async (_i, leary) => {
             const c = await leary.call("get_customer", {});
             await leary.elicit("ok", { type: "object", properties: { ok: { type: "boolean" } } });
@@ -4017,6 +4270,225 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
         }
         assert!(
             WorkflowSession::restore(&to_bytes(&tampered), &snap_prep, &limits, &policy).is_err()
+        );
+        let mut bad_labels_obj =
+            from_bytes(&snap_bytes).map_err(|e| VmError::Snapshot(e.message))?;
+        bad_labels_obj.0["state"]["labels"] = json!(123);
+        assert!(
+            WorkflowSession::restore(&to_bytes(&bad_labels_obj), &snap_prep, &limits, &policy)
+                .is_err()
+        );
+        let mut bad_sets = from_bytes(&snap_bytes).map_err(|e| VmError::Snapshot(e.message))?;
+        bad_sets.0["state"]["labels"]["sets"] = json!("not-an-array");
+        assert!(
+            WorkflowSession::restore(&to_bytes(&bad_sets), &snap_prep, &limits, &policy).is_err()
+        );
+
+        // Object.assign blocks key stripping under both deny and allow controlFlow while keeping
+        // value labels intact on ordinary unlabeled-key merges.
+        {
+            let prep_sec = prepare_workflow(
+                "assign_sec",
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); return Object.keys(Object.assign({}, s.map)); }"#,
+                false,
+                &limits,
+                &policy,
+            )
+            .map_err(VmError::Compile)?;
+            let (mut sess, _) = WorkflowSession::start(&prep_sec, &json!({}), &limits, &policy)?;
+            let hv = policy
+                .label_capability_return("get_secret", &json!({ "map": { "sk_live_key": 1 } }))
+                .map_err(VmError::Runtime)?;
+            assert_eq!(
+                sess.resume_host(true, hv),
+                Err(VmError::LabelPolicy(
+                    "workflow blocked by label policy".to_owned()
+                ))
+            );
+
+            let prep_pii = prepare_workflow(
+                "assign_pii",
+                r#"async (_i, leary) => { const c = await leary.call("get_customer", {}); return Object.keys(Object.assign({}, c.email)); }"#,
+                false,
+                &limits,
+                &policy,
+            )
+            .map_err(VmError::Compile)?;
+            let (mut sess, _) = WorkflowSession::start(&prep_pii, &json!({}), &limits, &policy)?;
+            let hv = policy
+                .label_capability_return(
+                    "get_customer",
+                    &json!({ "email": { "alice@example.com": 1 } }),
+                )
+                .map_err(VmError::Runtime)?;
+            assert_eq!(
+                sess.resume_host(true, hv),
+                Err(VmError::LabelPolicy(
+                    "workflow blocked by label policy".to_owned()
+                ))
+            );
+        }
+        assert_eq!(
+            run_with_customer(
+                r#"async (_i, leary) => {
+                    const c = await leary.call("get_customer", {});
+                    return Object.assign({}, { email: c.email, plain: 1 });
+                }"#
+            )?,
+            VmTurn::Done {
+                value: json!({ "email": "[REDACTED]", "plain": 1 }),
+            }
+        );
+
+        // JSON.parse and String.prototype.normalize sanitize thrown error messages without quoting secrets.
+        for (src, expected_msg) in [
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { JSON.parse(s.token); } catch (e) { return e.message; } }"#,
+                "invalid JSON",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { "a".normalize(s.token); } catch (e) { return e.message; } }"#,
+                "invalid normalization form",
+            ),
+        ] {
+            let prep =
+                prepare_workflow("san", src, false, &limits, &policy).map_err(VmError::Compile)?;
+            let (mut sess, _) = WorkflowSession::start(&prep, &json!({}), &limits, &policy)?;
+            let hv = policy
+                .label_capability_return("get_secret", &json!({ "token": "sk_live_CANARY" }))
+                .map_err(VmError::Runtime)?;
+            assert_eq!(
+                sess.resume_host(true, hv)?,
+                VmTurn::Done {
+                    value: json!(expected_msg),
+                }
+            );
+        }
+
+        // controlFlow: "deny" with all sinks "allow" still blocks Key/Builtin stripping.
+        let mut cf_labels = BTreeMap::new();
+        cf_labels.insert(
+            "cf_only".to_owned(),
+            LabelConfig {
+                control_flow: ControlFlowPolicy::Deny,
+                on_tool_return: OutputLabelAction::Allow,
+                on_elicit: OutputLabelAction::Allow,
+                on_emit_event: SinkLabelAction::Allow,
+                on_capability_call: SinkLabelAction::Allow,
+            },
+        );
+        let cf_caps = vec![CapabilityConfig {
+            name: "get_cf".to_owned(),
+            input_schema: None,
+            workflow_callable: true,
+            returns_labels: vec!["cf_only".to_owned()],
+            return_field_labels: BTreeMap::new(),
+            accepts_labels: Vec::new(),
+        }];
+        let cf_policy =
+            Arc::new(LabelPolicy::compile(&cf_labels, &cf_caps, &[]).map_err(VmError::Compile)?);
+        let cf_prep = prepare_workflow(
+            "cf",
+            r#"async (_i, leary) => { const s = await leary.call("get_cf", {}); return Object.keys({ [s.k]: 1 })[0] === "x"; }"#,
+            false,
+            &limits,
+            &cf_policy,
+        )
+        .map_err(VmError::Compile)?;
+        let (mut cf_sess, _) = WorkflowSession::start(&cf_prep, &json!({}), &limits, &cf_policy)?;
+        let cf_hv = cf_policy
+            .label_capability_return("get_cf", &json!({ "k": "x" }))
+            .map_err(VmError::Runtime)?;
+        assert_eq!(
+            cf_sess.resume_host(true, cf_hv),
+            Err(VmError::LabelPolicy(
+                "workflow blocked by label policy".to_owned()
+            ))
+        );
+
+        // Promise rounds do not re-run toJSON/getters; toJSON receives key, handles `return this` and
+        // returned Promises; Set-Cookie uses last-write-wins; Error custom fields/cause survive; 2^53 is int.
+        assert_eq!(
+            run_with_customer(
+                r#"async (_i, leary) => {
+                    await leary.call("get_customer", {});
+                    let calls = 0;
+                    let seenKey = "";
+                    const getterObj = { get g() { return Promise.resolve(9); } };
+                    const selfToJson = { a: 1, toJSON() { return this; } };
+                    const promToJson = { toJSON() { return Promise.resolve(1); } };
+                    const cookies = new Headers([["Set-Cookie", "a=1"], ["Set-Cookie", "b=2"]]);
+                    const err = new Error("bad");
+                    err.code = 400;
+                    err.cause = "why";
+                    return {
+                        counted: { toJSON(k) { calls += 1; seenKey = k; return calls; } },
+                        p: Promise.resolve(7),
+                        getterObj,
+                        selfToJson,
+                        promToJson,
+                        cookies,
+                        err,
+                        two53: 9007199254740992,
+                        keyCheck: { toJSON() { return seenKey; } },
+                    };
+                }"#
+            )?,
+            VmTurn::Done {
+                value: json!({
+                    "counted": 1,
+                    "p": 7,
+                    "getterObj": { "g": 9 },
+                    "selfToJson": { "a": 1 },
+                    "promToJson": {},
+                    "cookies": { "set-cookie": "b=2" },
+                    "err": { "name": "Error", "message": "bad", "code": 400, "cause": "why" },
+                    "two53": 9_007_199_254_740_992_i64,
+                    "keyCheck": "counted",
+                }),
+            }
+        );
+
+        // Error custom fields survive emitEvent in labeled mode.
+        assert_eq!(
+            run_with_customer(
+                r#"async (_i, leary) => {
+                    await leary.call("get_customer", {});
+                    const e = new Error("oops");
+                    e.ticketId = "T-9";
+                    e.actorEmail = "plain@example.com";
+                    await leary.emitEvent("ticket.updated", e);
+                }"#
+            )?,
+            VmTurn::EmitEvent {
+                event_name: "ticket.updated".to_owned(),
+                payload: json!({
+                    "name": "Error",
+                    "message": "oops",
+                    "ticketId": "T-9",
+                    "actorEmail": "plain@example.com",
+                }),
+            }
+        );
+
+        // Scaled node budget handles 2,200 rows x 8 fields (~127 KB) within default 256 KB maxOutputBytes.
+        let wide_prep = prepare_workflow(
+            "wide",
+            r#"async () => {
+                const rows = [];
+                for (let i = 0; i < 2200; i++) {
+                    rows.push({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: i });
+                }
+                return rows;
+            }"#,
+            false,
+            &limits,
+            &policy,
+        )
+        .map_err(VmError::Compile)?;
+        let (_, wide_turn) = WorkflowSession::start(&wide_prep, &json!({}), &limits, &policy)?;
+        assert!(
+            matches!(wide_turn, VmTurn::Done { value: Value::Array(ref a) } if a.len() == 2200)
         );
         Ok(())
     }

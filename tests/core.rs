@@ -635,6 +635,7 @@ fn workflow_task_elicit_event_wakeup_and_sep3415_poll() -> Result<(), Box<dyn st
         step_id,
         EffectResult::EventsPolled {
             events: Vec::new(),
+            event_cursors: Vec::new(),
             cursor: "opaque-tok-2".to_owned(),
             truncated: false,
             has_more: false,
@@ -2925,9 +2926,11 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
                     source: r#"async (_i, leary) => {
                         let secErr = "";
                         let custErr = "";
+                        let plainErr = "";
                         try { await leary.call("get_secret", {}); } catch (e) { secErr = e.message; }
                         try { await leary.call("get_customer", { fail: true }); } catch (e) { custErr = e.message; }
-                        return { secErr, custErr };
+                        try { await leary.call("plain_cap", {}); } catch (e) { plainErr = e.message; }
+                        return { secErr, custErr, plainErr };
                     }"#
                     .to_owned(),
                     typescript: false,
@@ -2964,6 +2967,14 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
                 input_schema: None,
                 workflow_callable: true,
                 returns_labels: vec!["secret".to_owned()],
+                return_field_labels: BTreeMap::new(),
+                accepts_labels: Vec::new(),
+            },
+            CapabilityConfig {
+                name: "plain_cap".to_owned(),
+                input_schema: None,
+                workflow_callable: true,
+                returns_labels: Vec::new(),
                 return_field_labels: BTreeMap::new(),
                 accepts_labels: Vec::new(),
             },
@@ -3010,6 +3021,7 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         "get_secret" => Err(CapabilityError::Public(
             "secret leak sk_live_CANARY".to_owned(),
         )),
+        "plain_cap" => Err(CapabilityError::Public("plain public error".to_owned())),
         _ => Err(CapabilityError::Internal),
     };
 
@@ -3056,7 +3068,11 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
     let wf_err = run_in_memory(&mut engine, step, &store, &mut run_cap);
     assert_eq!(
         wf_err["result"]["structuredContent"],
-        json!({ "secErr": "capability failed", "custErr": "customer not found" })
+        json!({
+            "secErr": "capability failed",
+            "custErr": "capability failed",
+            "plainErr": "plain public error",
+        })
     );
 
     // Validation errors for unknown capabilities/events never echo the requested name.
@@ -3084,9 +3100,10 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         "waitEvent filter does not match event inputSchema"
     );
 
-    // Post-redaction expansion past maxEventPollBytes truncates rather than exceeding the byte cap:
+    // Post-redaction cumulative overflow paginates cleanly with a resumable cursor (zero lost events):
     // two raw events with 1-char notes fit in 230 bytes (~218 bytes raw), but "[REDACTED]" expands
-    // them to ~236 bytes, so the second is truncated while cursor advances.
+    // them to ~236 bytes, so page 1 returns e1 with hasMore=true, cursor="1", truncated=false, and
+    // page 2 delivers e2.
     let exp_store = InMemoryStore::new();
     for (i, payload) in [
         json!({ "id": "e1", "note": "a" }),
@@ -3115,14 +3132,35 @@ fn confidentiality_labels_boundary_and_event_guarantees() -> Result<(), Box<dyn 
         }),
         t0 + 20,
     );
-    let polled = run_in_memory(&mut engine, step, &exp_store, &mut run_cap);
-    let evs = polled["result"]["events"]
+    let page1 = run_in_memory(&mut engine, step, &exp_store, &mut run_cap);
+    let evs1 = page1["result"]["events"]
         .as_array()
         .ok_or("missing events")?;
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0]["data"], json!({ "id": "e1", "note": "[REDACTED]" }));
-    assert_eq!(polled["result"]["truncated"], true);
-    assert_eq!(polled["result"]["cursor"], "2");
+    assert_eq!(evs1.len(), 1);
+    assert_eq!(evs1[0]["data"], json!({ "id": "e1", "note": "[REDACTED]" }));
+    assert_eq!(page1["result"]["hasMore"], true);
+    assert_eq!(page1["result"]["truncated"], false);
+    assert_eq!(page1["result"]["cursor"], "1");
+
+    let step = engine.start_request(
+        alice(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "events/poll",
+            "params": { "name": "audit.log", "cursor": "1" }
+        }),
+        t0 + 21,
+    );
+    let page2 = run_in_memory(&mut engine, step, &exp_store, &mut run_cap);
+    let evs2 = page2["result"]["events"]
+        .as_array()
+        .ok_or("missing page2 events")?;
+    assert_eq!(evs2.len(), 1);
+    assert_eq!(evs2[0]["data"], json!({ "id": "e2", "note": "[REDACTED]" }));
+    assert_eq!(page2["result"]["hasMore"], false);
+    assert_eq!(page2["result"]["truncated"], false);
+    assert_eq!(page2["result"]["cursor"], "2");
 
     // events/poll omits deny-labeled events without wedging cursor so later allowed events still deliver.
     for (i, payload) in [

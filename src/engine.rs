@@ -270,6 +270,12 @@ pub enum EffectResult {
     },
     EventsPolled {
         events: Vec<EventRecord>,
+        #[serde(
+            rename = "eventCursors",
+            default,
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        event_cursors: Vec<String>,
         cursor: String,
         #[serde(default)]
         truncated: bool,
@@ -1057,9 +1063,10 @@ impl Engine {
             PendingStep::EventPoll { rpc_id, event_name } => match result {
                 EffectResult::EventsPolled {
                     mut events,
-                    cursor,
+                    event_cursors,
+                    mut cursor,
                     mut truncated,
-                    has_more,
+                    mut has_more,
                     invalid_cursor,
                 } => {
                     if invalid_cursor {
@@ -1073,9 +1080,15 @@ impl Engine {
                         && ev_labels.has_payload_labels()
                     {
                         let empty = psychoscript::Labels::default();
+                        let per_event_cursors = (event_cursors.len() == events.len())
+                            .then_some(event_cursors.as_slice());
                         let mut filtered = Vec::with_capacity(events.len());
                         let mut total_bytes = 0usize;
-                        for mut ev in events {
+                        let mut last_consumed_cursor: Option<&str> = None;
+                        for (idx, mut ev) in events.into_iter().enumerate() {
+                            let ev_cursor = per_event_cursors
+                                .and_then(|cs| cs.get(idx))
+                                .map(String::as_str);
                             match self.label_policy.enforce_json_tool_return(
                                 &ev.data,
                                 &empty,
@@ -1086,22 +1099,36 @@ impl Engine {
                                     let item_bytes = serde_json::to_vec(&ev)
                                         .map(|b| b.len())
                                         .unwrap_or(usize::MAX);
+                                    if item_bytes > self.max_event_poll_bytes {
+                                        truncated = true;
+                                        last_consumed_cursor = ev_cursor;
+                                        continue;
+                                    }
                                     if total_bytes.saturating_add(item_bytes)
                                         > self.max_event_poll_bytes
                                     {
-                                        truncated = true;
-                                        continue;
+                                        if let Some(resume_cursor) = last_consumed_cursor {
+                                            cursor = resume_cursor.to_owned();
+                                            has_more = true;
+                                        } else {
+                                            truncated = true;
+                                        }
+                                        break;
                                     }
                                     total_bytes = total_bytes.saturating_add(item_bytes);
+                                    last_consumed_cursor = ev_cursor;
                                     filtered.push(ev);
                                 }
-                                Err(EnforceError::Denied) => {}
+                                Err(EnforceError::Denied) => {
+                                    last_consumed_cursor = ev_cursor;
+                                }
                                 Err(
                                     EnforceError::SizeLimit
                                     | EnforceError::DepthLimit
                                     | EnforceError::InvalidValue,
                                 ) => {
                                     truncated = true;
+                                    last_consumed_cursor = ev_cursor;
                                 }
                             }
                         }
@@ -2873,6 +2900,7 @@ pub fn execute_store_effect(
             });
             EffectResult::EventsPolled {
                 events: page.events,
+                event_cursors: page.event_cursors,
                 cursor: page.cursor,
                 truncated: page.truncated,
                 has_more: page.has_more,

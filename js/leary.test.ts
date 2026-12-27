@@ -2615,7 +2615,19 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
     get_secret: capability({
       input: { type: "object" },
       returnsLabels: ["secret"],
-      handler: () => ({ role: "admin", token: "sk_live_ADV", map: { sk_live_KEY: 1 } }),
+      handler: () => ({
+        role: "admin",
+        token: "sk_live_ADV",
+        map: { sk_live_KEY: 1 },
+        arr: [10, 20, 30],
+      }),
+    }),
+    failing_cf_only: capability({
+      input: { type: "object" },
+      returnsLabels: ["cf_only"],
+      handler: () => {
+        throw new LearyError("CF_ONLY_ERR_CANARY");
+      },
     }),
     secret_sink: capability({
       input: { type: "object", additionalProperties: true },
@@ -2643,10 +2655,18 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
     labels: {
       secret: { controlFlow: "deny" },
       pii: { controlFlow: "allow", onToolReturn: "redact" },
+      cf_only: {
+        controlFlow: "deny",
+        onToolReturn: "allow",
+        onElicit: "allow",
+        onEmitEvent: "allow",
+        onCapabilityCall: "allow",
+      },
     },
     capabilities: advCaps,
     events: advEvents,
     tools: {
+      failing_cf_only: { capability: "failing_cf_only" },
       proto_setter_bomb: workflow({
         input: { type: "object" },
         async run() {
@@ -2769,6 +2789,45 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
           }
         },
       }),
+      match_and_pop_leaks: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const s = await g.call("get_secret", {});
+          let matchErr = "";
+          let popErr = "";
+          try {
+            "x".match(`(${s.token}`);
+          } catch (e) {
+            matchErr = (e as Error).message;
+          }
+          Object.freeze(s.arr);
+          try {
+            s.arr.pop();
+          } catch (e) {
+            popErr = (e as Error).message;
+          }
+          return { matchErr, popErr };
+        },
+      }),
+      sparse_hole_oracle: workflow({
+        input: { type: "object" },
+        async run(_i, g: AdvG) {
+          const holes: number[] = [];
+          for (let i = 0; i < 6; i++) {
+            Object.defineProperty(Object.prototype, String(i), {
+              get() {
+                holes.push(i);
+                return undefined;
+              },
+              configurable: true,
+            });
+          }
+          const s = await g.call("get_secret", {});
+          s.arr.length = 6;
+          await g.call("secret_sink", { a: s.arr });
+          return { holes };
+        },
+      }),
       alive_check: workflow({
         input: { type: "object" },
         async run() {
@@ -2828,6 +2887,20 @@ test("confidentiality labels block stripping, provenance bypass, filter oracles,
   assert.deepEqual((jsonRes["result"] as Record<string, unknown>)["structuredContent"], {
     err: "invalid JSON",
   });
+
+  const matchPopRes = await callAdv(19, "match_and_pop_leaks");
+  assert.deepEqual((matchPopRes["result"] as Record<string, unknown>)["structuredContent"], {
+    matchErr: "invalid regular expression",
+    popErr: "cannot modify array",
+  });
+
+  const holeOracleRes = await callAdv(20, "sparse_hole_oracle");
+  assert.equal((holeOracleRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(holeOracleRes), "workflow blocked by label policy");
+
+  const cfErrRes = await callAdv(21, "failing_cf_only");
+  assert.equal((cfErrRes["result"] as Record<string, unknown>)["isError"], true);
+  assert.equal(resultText(cfErrRes), "capability failed");
 
   // Same Wasm instance remains unpoisoned and healthy.
   const aliveRes = await callAdv(18, "alive_check");

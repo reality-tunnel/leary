@@ -140,7 +140,11 @@ export interface EventPollQuery {
 
 export interface EventPollResult {
   events: EventRecord[];
-  /** Optional per-event cursors matching `events` so post-redaction pagination can resume without skipping events. */
+  /**
+   * Optional per-event cursors matching `events` so post-redaction pagination can resume without
+   * dropping events. Custom stores that omit `eventCursors` drop overflowing tail events on
+   * post-redaction expansion with `truncated: true`.
+   */
   eventCursors?: string[];
   cursor: string;
   truncated?: boolean;
@@ -195,8 +199,9 @@ export type SinkLabelAction = "deny" | "allow";
  *
  * Designed for developer-authored workflows to block accidental exfiltration and explicit flows.
  * Remaining upstream `psychoscript` gaps (tracked in `psychoscript#528`): primitive property-write
- * error messages (e.g. `secret.x = 1`) and catchable built-in throw oracles (observing whether a
- * pure built-in threw) are not yet labeled by `psychoscript 0.10.3`.
+ * error messages (e.g. `secret.x = 1`, which can reach clients if uncaught), direct user-code
+ * prototype accessor reads on missing keys of labeled objects, and catchable throw-existence
+ * oracles are not yet labeled by `psychoscript 0.10.3`.
  */
 export interface LabelConfig {
   readonly controlFlow?: ControlFlowPolicy;

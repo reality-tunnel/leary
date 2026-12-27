@@ -250,8 +250,17 @@ const $Error = Error; \
 const $ErrorProto = $Error.prototype; \
 const $SyntaxError = SyntaxError; \
 const $RangeError = RangeError; \
+const $TypeError = TypeError; \
 const $String = String; \
-const $normalize = $String.prototype.normalize; \
+const $StringProto = $String.prototype; \
+const $normalize = $StringProto.normalize; \
+const $strMatch = $StringProto.match; \
+const $strSearch = $StringProto.search; \
+const $strMatchAll = $StringProto.matchAll; \
+const $ArrayProto = Array.prototype; \
+const $arrPop = $ArrayProto.pop; \
+const $arrShift = $ArrayProto.shift; \
+const $arrReverse = $ArrayProto.reverse; \
 const $jsonParse = JSON.parse; \
 const $Map = Map; \
 const $MapGet = $Map.prototype.get; \
@@ -296,9 +305,33 @@ JSON.parse = function parse(text, reviver) { \
 try { return arguments.length > 1 ? $jsonParse(text, reviver) : $jsonParse(text); } \
 catch { throw arguments.length > 1 ? new $Error(\"JSON.parse failed\") : new $SyntaxError(\"invalid JSON\"); } \
 }; \
-$String.prototype.normalize = function normalize(form) { \
+$StringProto.normalize = function normalize(form) { \
 try { return arguments.length > 0 ? $call.call($normalize, this, form) : $call.call($normalize, this); } \
 catch { throw new $RangeError(\"invalid normalization form\"); } \
+}; \
+$StringProto.match = function match(re) { \
+try { return arguments.length > 0 ? $call.call($strMatch, this, re) : $call.call($strMatch, this); } \
+catch { throw new $SyntaxError(\"invalid regular expression\"); } \
+}; \
+$StringProto.search = function search(re) { \
+try { return arguments.length > 0 ? $call.call($strSearch, this, re) : $call.call($strSearch, this); } \
+catch { throw new $SyntaxError(\"invalid regular expression\"); } \
+}; \
+$StringProto.matchAll = function matchAll(re) { \
+try { return arguments.length > 0 ? $call.call($strMatchAll, this, re) : $call.call($strMatchAll, this); } \
+catch { throw new $TypeError(\"invalid regular expression\"); } \
+}; \
+$ArrayProto.pop = function pop() { \
+try { return $call.call($arrPop, this); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
+}; \
+$ArrayProto.shift = function shift() { \
+try { return $call.call($arrShift, this); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
+}; \
+$ArrayProto.reverse = function reverse() { \
+try { return $call.call($arrReverse, this); } \
+catch { throw new $TypeError(\"cannot modify array\"); } \
 }; \
 function errVal(err) { try { return err !== null && (typeof err === \"object\" || typeof err === \"function\") && \"message\" in err ? err.message : err; } catch { return \"workflow error\"; } } \
 function classify(u) { \
@@ -1994,9 +2027,37 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                 2usize.saturating_add(len.saturating_sub(1)),
                 own_labels.is_none(),
             )?;
+            let deny_cf = own_labels
+                .as_ref()
+                .is_some_and(|l| !self.policy.allows_control_flow(l));
             self.ancestors.push(id);
             let mut items = Vec::with_capacity(len.min(4096));
             for i in 0..len {
+                let idx_key = i.to_string();
+                if deny_cf {
+                    let k_val = ctx.string(&idx_key);
+                    let desc = match ctx.call(self.find_prop, Val::undefined(), &[plain, k_val]) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            self.ancestors.pop();
+                            return Err(err);
+                        }
+                    };
+                    if !desc.is_null() {
+                        let tag = ctx
+                            .get_index(desc, 0)
+                            .ok()
+                            .and_then(Val::as_f64)
+                            .unwrap_or(0.0) as u8;
+                        if tag == 1 {
+                            self.ancestors.pop();
+                            return Err(self.fail_preflight(
+                                ctx,
+                                VmError::LabelPolicy("workflow blocked by label policy".to_owned()),
+                            ));
+                        }
+                    }
+                }
                 let elem = match ctx.get_index(v, i as u32) {
                     Ok(e) => e,
                     Err(err) => {
@@ -2004,7 +2065,6 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                         return Err(err);
                     }
                 };
-                let idx_key = i.to_string();
                 let prepared = match self.prepare(ctx, elem, &idx_key, true, true, depth + 1) {
                     Ok(p) => p,
                     Err(err) => {
@@ -2153,24 +2213,25 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                         self.read_error_text(ctx, v, plain, own_labels.as_ref(), "message", "")?;
                     let mut own_entries: Vec<(String, Val<'a>)> = Vec::new();
                     let mut overflow = false;
-                    ctx.for_each_own(v, |k, val| {
+                    let collect_res = ctx.for_each_own(v, |k, val| {
                         if matches!(k, "name" | "message" | "stack" | "__proto__") {
                             return Ok(());
                         }
                         if self.nodes_left == 0 {
                             overflow = true;
-                            return Ok(());
+                            return Err(Val::undefined());
                         }
                         self.nodes_left -= 1;
                         own_entries.push((k.to_owned(), val));
                         Ok(())
-                    })?;
+                    });
                     if overflow {
                         return Err(self.fail_preflight(
                             ctx,
                             VmError::Limit("workflow output exceeded size limit".to_owned()),
                         ));
                     }
+                    collect_res?;
                     let out = self.make_null_obj(ctx)?;
                     self.define_prop(ctx, out, "name", pname)?;
                     self.define_prop(ctx, out, "message", pmsg)?;
@@ -2293,22 +2354,22 @@ impl<'p, 'a> PrepareState<'p, 'a> {
                     }
                     if self.nodes_left == 0 {
                         overflow = true;
-                        return Ok(());
+                        return Err(Val::undefined());
                     }
                     self.nodes_left -= 1;
                     entries.push((k.to_owned(), val));
                     Ok(())
                 });
-                if let Err(err) = collect_res {
-                    self.ancestors.pop();
-                    return Err(err);
-                }
                 if overflow {
                     self.ancestors.pop();
                     return Err(self.fail_preflight(
                         ctx,
                         VmError::Limit("workflow output exceeded size limit".to_owned()),
                     ));
+                }
+                if let Err(err) = collect_res {
+                    self.ancestors.pop();
+                    return Err(err);
                 }
                 let out = match self.make_null_obj(ctx) {
                     Ok(o) => o,
@@ -4340,7 +4401,8 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             }
         );
 
-        // JSON.parse and String.prototype.normalize sanitize thrown error messages without quoting secrets.
+        // JSON.parse, String.prototype.{normalize,match,search,matchAll}, and frozen
+        // Array.prototype.{pop,shift,reverse} sanitize thrown error messages without quoting secrets.
         for (src, expected_msg) in [
             (
                 r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { JSON.parse(s.token); } catch (e) { return e.message; } }"#,
@@ -4349,6 +4411,30 @@ export default async function run(input: { n: number }, leary: Guest<Thing, Thin
             (
                 r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { "a".normalize(s.token); } catch (e) { return e.message; } }"#,
                 "invalid normalization form",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { "x".match("(" + s.token); } catch (e) { return e.message; } }"#,
+                "invalid regular expression",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { "x".search("(" + s.token); } catch (e) { return e.message; } }"#,
+                "invalid regular expression",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); try { "x".matchAll("(" + s.token); } catch (e) { return e.message; } }"#,
+                "invalid regular expression",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.pop(); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.shift(); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
+            ),
+            (
+                r#"async (_i, leary) => { const s = await leary.call("get_secret", {}); const a = Object.freeze(new Array(s.token.charCodeAt(0) + 1)); try { a.reverse(); } catch (e) { return e.message; } }"#,
+                "cannot modify array",
             ),
         ] {
             let prep =

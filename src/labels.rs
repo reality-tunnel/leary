@@ -278,9 +278,9 @@ impl LabelPolicy {
         };
         let restricts = |labels: &Labels| {
             labels.iter().any(|l| {
-                self.labels
-                    .get(l.as_str())
-                    .is_none_or(|cfg| !cfg.allows_all_sinks())
+                self.labels.get(l.as_str()).is_none_or(|cfg| {
+                    cfg.control_flow != ControlFlowPolicy::Allow || !cfg.allows_all_sinks()
+                })
             })
         };
         restricts(&cap.returns) || cap.return_fields.iter().any(|r| restricts(&r.labels))

@@ -21,12 +21,15 @@ use serde_json::{Value, json};
 
 use crate::labels::{EnforceError, LabelPolicy};
 use crate::mcp::{
-    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, EventWire,
-    IncomingMessage, TaskStatus, ToolWire, call_tool_result, discover_result, json_rpc_error,
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_UNSUPPORTED,
+    EventWire, IncomingMessage, TaskStatus, ToolWire, call_tool_result, discover_result,
+    event_active_notification, event_heartbeat_notification, event_occurrence_notification,
+    event_stream_result, event_terminated_notification, json_rpc_error, json_rpc_error_with_data,
     json_rpc_result, parse_incoming_message, task_ack_result,
 };
 use crate::store::{
-    Caller, EventAppended, StoredEvent, TaskRecord, WaitCondition, WaiterPage, matches_filter,
+    Caller, EventAppended, EventRecord, StoredEvent, TaskRecord, WaitCondition, WaiterPage,
+    matches_filter,
 };
 use crate::time::format_iso8601;
 use crate::vm::VmLimits;
@@ -50,6 +53,9 @@ pub struct Engine {
     max_step_turns: u32,
     max_wake_batch: usize,
     max_active_steps: usize,
+    default_stream_heartbeat_ms: u64,
+    min_stream_heartbeat_ms: u64,
+    max_stream_heartbeat_ms: u64,
     tools: BTreeMap<String, CompiledTool>,
     capabilities: HashMap<String, CompiledCapability>,
     events: BTreeMap<String, CompiledEvent>,
@@ -153,6 +159,21 @@ impl Engine {
                     ));
                 }
                 self.start_event_poll(rpc_id, caller, params, now_ms)
+            }
+            "events/stream" => {
+                if self.events.is_empty() {
+                    return StepOutput::done(json_rpc_error(
+                        rpc_id,
+                        ERR_METHOD_NOT_FOUND,
+                        "method not found",
+                    ));
+                }
+                StepOutput::done(json_rpc_error_with_data(
+                    rpc_id,
+                    ERR_UNSUPPORTED,
+                    "Unsupported",
+                    json!({ "feature": "deliveryMode", "value": "push" }),
+                ))
             }
             _ => StepOutput::done(json_rpc_error(
                 rpc_id,
@@ -339,11 +360,11 @@ impl Engine {
 
             PendingStep::EventPoll { rpc_id, event_name } => match result {
                 EffectResult::EventsPolled {
-                    mut events,
+                    events,
                     event_cursors,
-                    mut cursor,
-                    mut truncated,
-                    mut has_more,
+                    cursor,
+                    truncated,
+                    has_more,
                     invalid_cursor,
                 } => {
                     if invalid_cursor {
@@ -353,72 +374,22 @@ impl Engine {
                             "invalid poll cursor",
                         ));
                     }
-                    if let Some(ev_labels) = self.label_policy.event(&event_name)
-                        && ev_labels.has_payload_labels()
-                    {
-                        let empty = psychoscript::Labels::default();
-                        let per_event_cursors = (event_cursors.len() == events.len())
-                            .then_some(event_cursors.as_slice());
-                        let mut filtered = Vec::with_capacity(events.len());
-                        let mut total_bytes = 0usize;
-                        let mut last_consumed_cursor: Option<&str> = None;
-                        for (idx, mut ev) in events.into_iter().enumerate() {
-                            let ev_cursor = per_event_cursors
-                                .and_then(|cs| cs.get(idx))
-                                .map(String::as_str);
-                            match self.label_policy.enforce_json_tool_return(
-                                &ev.data,
-                                &empty,
-                                &ev_labels.payload_fields,
-                            ) {
-                                Ok(sanitized) => {
-                                    ev.data = sanitized;
-                                    let item_bytes = serde_json::to_vec(&ev)
-                                        .map(|b| b.len())
-                                        .unwrap_or(usize::MAX);
-                                    if item_bytes > self.max_event_poll_bytes {
-                                        truncated = true;
-                                        last_consumed_cursor = ev_cursor;
-                                        continue;
-                                    }
-                                    if total_bytes.saturating_add(item_bytes)
-                                        > self.max_event_poll_bytes
-                                    {
-                                        if let Some(resume_cursor) = last_consumed_cursor {
-                                            cursor = resume_cursor.to_owned();
-                                            has_more = true;
-                                        } else {
-                                            truncated = true;
-                                        }
-                                        break;
-                                    }
-                                    total_bytes = total_bytes.saturating_add(item_bytes);
-                                    last_consumed_cursor = ev_cursor;
-                                    filtered.push(ev);
-                                }
-                                Err(EnforceError::Denied) => {
-                                    last_consumed_cursor = ev_cursor;
-                                }
-                                Err(
-                                    EnforceError::SizeLimit
-                                    | EnforceError::DepthLimit
-                                    | EnforceError::InvalidValue,
-                                ) => {
-                                    truncated = true;
-                                    last_consumed_cursor = ev_cursor;
-                                }
-                            }
-                        }
-                        events = filtered;
-                    }
+                    let filtered = self.filter_polled_events(
+                        &event_name,
+                        events,
+                        event_cursors,
+                        cursor,
+                        truncated,
+                        has_more,
+                    );
                     StepOutput::done(json_rpc_result(
                         rpc_id,
                         json!({
                             "resultType": "complete",
-                            "events": events,
-                            "cursor": cursor,
-                            "truncated": truncated,
-                            "hasMore": has_more,
+                            "events": filtered.events,
+                            "cursor": filtered.cursor,
+                            "truncated": filtered.truncated,
+                            "hasMore": filtered.has_more,
                             "nextPollMs": self.poll_interval_ms.unwrap_or(1_000),
                         }),
                     ))
@@ -428,6 +399,150 @@ impl Engine {
                     ERR_INTERNAL,
                     "unexpected effect result",
                 )),
+            },
+
+            PendingStep::EventStreamOpen {
+                rpc_id,
+                scope,
+                event_name,
+                arguments,
+                after_cursor,
+                heartbeat_ms,
+            } => match result {
+                EffectResult::EventsPolled {
+                    events,
+                    event_cursors,
+                    cursor,
+                    truncated,
+                    has_more,
+                    invalid_cursor,
+                } => {
+                    if invalid_cursor {
+                        return StepOutput::done(json!({
+                            "ok": false,
+                            "error": json_rpc_error(
+                                rpc_id,
+                                ERR_INVALID_PARAMS,
+                                "invalid stream cursor",
+                            ),
+                        }));
+                    }
+                    let filtered = self.filter_polled_events(
+                        &event_name,
+                        events,
+                        event_cursors,
+                        cursor,
+                        truncated,
+                        has_more,
+                    );
+                    let active_cursor = compute_active_cursor(after_cursor.as_deref(), &filtered);
+                    let mut frames = Vec::with_capacity(filtered.events.len().saturating_add(1));
+                    frames.push(event_active_notification(
+                        &rpc_id,
+                        Some(&active_cursor),
+                        filtered.truncated,
+                        heartbeat_ms,
+                    ));
+                    push_stream_event_frames(
+                        &mut frames,
+                        &rpc_id,
+                        after_cursor.as_deref(),
+                        &filtered,
+                    );
+                    StepOutput::done(json!({
+                        "ok": true,
+                        "subscriptionId": rpc_id,
+                        "scope": scope,
+                        "name": event_name,
+                        "arguments": arguments,
+                        "heartbeatMs": heartbeat_ms,
+                        "cursor": filtered.cursor,
+                        "hasMore": filtered.has_more,
+                        "frames": frames,
+                    }))
+                }
+                _ => StepOutput::done(json!({
+                    "ok": false,
+                    "error": json_rpc_error(rpc_id, ERR_INTERNAL, "unexpected effect result"),
+                })),
+            },
+
+            PendingStep::EventStreamPoll {
+                subscription_id,
+                event_name,
+                after_cursor,
+                heartbeat_ms,
+                emit_heartbeat_if_empty,
+            } => match result {
+                EffectResult::EventsPolled {
+                    events,
+                    event_cursors,
+                    cursor,
+                    truncated,
+                    has_more,
+                    invalid_cursor,
+                } => {
+                    if invalid_cursor {
+                        let frames = vec![
+                            event_terminated_notification(
+                                &subscription_id,
+                                ERR_INVALID_PARAMS,
+                                "InvalidParams",
+                                None,
+                            ),
+                            event_stream_result(&subscription_id),
+                        ];
+                        return StepOutput::done(json!({
+                            "ok": true,
+                            "cursor": after_cursor,
+                            "hasMore": false,
+                            "closed": true,
+                            "frames": frames,
+                        }));
+                    }
+                    let filtered = self.filter_polled_events(
+                        &event_name,
+                        events,
+                        event_cursors,
+                        cursor,
+                        truncated,
+                        has_more,
+                    );
+                    let mut frames = Vec::with_capacity(filtered.events.len().saturating_add(1));
+                    if filtered.truncated {
+                        let active_cursor = compute_active_cursor(Some(&after_cursor), &filtered);
+                        frames.push(event_active_notification(
+                            &subscription_id,
+                            Some(&active_cursor),
+                            true,
+                            heartbeat_ms,
+                        ));
+                    }
+                    push_stream_event_frames(
+                        &mut frames,
+                        &subscription_id,
+                        Some(&after_cursor),
+                        &filtered,
+                    );
+                    if frames.is_empty() && emit_heartbeat_if_empty {
+                        frames.push(event_heartbeat_notification(
+                            &subscription_id,
+                            Some(&filtered.cursor),
+                        ));
+                    }
+                    StepOutput::done(json!({
+                        "ok": true,
+                        "cursor": filtered.cursor,
+                        "hasMore": filtered.has_more,
+                        "closed": false,
+                        "frames": frames,
+                    }))
+                }
+                _ => StepOutput::done(json!({
+                    "ok": false,
+                    "code": "store_error",
+                    "error": "unexpected effect result",
+                })),
             },
 
             PendingStep::WorkflowFence { state, pending } => {
@@ -607,16 +722,153 @@ impl Engine {
 
     fn park(&mut self, step: PendingStep, effect: Effect) -> StepOutput {
         if self.pending.len() >= self.max_active_steps {
-            return match step.rpc_id() {
-                Some(id) => {
-                    StepOutput::done(json_rpc_error(id, ERR_INTERNAL, "too many active steps"))
-                }
-                None => rejected("busy", "too many active steps"),
-            };
+            return StepOutput::done(step.busy_response());
         }
         self.next_step_id = self.next_step_id.saturating_add(1);
         let step_id = self.next_step_id;
         self.pending.insert(step_id, step);
         StepOutput::NeedEffect { step_id, effect }
+    }
+
+    fn filter_polled_events(
+        &self,
+        event_name: &str,
+        events: Vec<EventRecord>,
+        event_cursors: Vec<String>,
+        mut cursor: String,
+        mut truncated: bool,
+        mut has_more: bool,
+    ) -> FilteredEvents {
+        let Some(ev_labels) = self.label_policy.event(event_name) else {
+            return FilteredEvents {
+                events,
+                event_cursors,
+                cursor,
+                truncated,
+                has_more,
+            };
+        };
+        if !ev_labels.has_payload_labels() {
+            return FilteredEvents {
+                events,
+                event_cursors,
+                cursor,
+                truncated,
+                has_more,
+            };
+        }
+        let empty = psychoscript::Labels::default();
+        let has_per_event_cursors = event_cursors.len() == events.len();
+        let mut filtered = Vec::with_capacity(events.len());
+        let mut filtered_cursors = Vec::with_capacity(if has_per_event_cursors {
+            events.len()
+        } else {
+            0
+        });
+        let mut total_bytes = 0usize;
+        let mut last_consumed_cursor: Option<&str> = None;
+        for (idx, mut ev) in events.into_iter().enumerate() {
+            let ev_cursor = has_per_event_cursors
+                .then(|| event_cursors.get(idx).map(String::as_str))
+                .flatten();
+            match self.label_policy.enforce_json_tool_return(
+                &ev.data,
+                &empty,
+                &ev_labels.payload_fields,
+            ) {
+                Ok(sanitized) => {
+                    ev.data = sanitized;
+                    let item_bytes = serde_json::to_vec(&ev)
+                        .map(|b| b.len())
+                        .unwrap_or(usize::MAX);
+                    if item_bytes > self.max_event_poll_bytes {
+                        truncated = true;
+                        last_consumed_cursor = ev_cursor;
+                        continue;
+                    }
+                    if total_bytes.saturating_add(item_bytes) > self.max_event_poll_bytes {
+                        if let Some(resume_cursor) = last_consumed_cursor {
+                            cursor = resume_cursor.to_owned();
+                            has_more = true;
+                        } else {
+                            truncated = true;
+                        }
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(item_bytes);
+                    last_consumed_cursor = ev_cursor;
+                    if let Some(c) = ev_cursor {
+                        filtered_cursors.push(c.to_owned());
+                    }
+                    filtered.push(ev);
+                }
+                Err(EnforceError::Denied) => {
+                    last_consumed_cursor = ev_cursor;
+                }
+                Err(
+                    EnforceError::SizeLimit | EnforceError::DepthLimit | EnforceError::InvalidValue,
+                ) => {
+                    truncated = true;
+                    last_consumed_cursor = ev_cursor;
+                }
+            }
+        }
+        FilteredEvents {
+            events: filtered,
+            event_cursors: filtered_cursors,
+            cursor,
+            truncated,
+            has_more,
+        }
+    }
+}
+
+struct FilteredEvents {
+    events: Vec<EventRecord>,
+    event_cursors: Vec<String>,
+    cursor: String,
+    truncated: bool,
+    has_more: bool,
+}
+
+fn compute_active_cursor(after_cursor: Option<&str>, filtered: &FilteredEvents) -> String {
+    let Some(req_cursor) = after_cursor else {
+        return filtered.cursor.clone();
+    };
+    if filtered.events.is_empty() {
+        return filtered.cursor.clone();
+    }
+    if filtered.truncated
+        && let Some(first_c) = filtered.event_cursors.first()
+        && let (Ok(first_seq), Ok(req_seq)) = (first_c.parse::<u64>(), req_cursor.parse::<u64>())
+        && first_seq > 0
+        && first_seq - 1 > req_seq
+    {
+        return (first_seq - 1).to_string();
+    }
+    req_cursor.to_owned()
+}
+
+fn push_stream_event_frames(
+    frames: &mut Vec<Value>,
+    subscription_id: &Value,
+    after_cursor: Option<&str>,
+    filtered: &FilteredEvents,
+) {
+    let has_per_event = filtered.event_cursors.len() == filtered.events.len();
+    let last_idx = filtered.events.len().saturating_sub(1);
+    for (idx, ev) in filtered.events.iter().enumerate() {
+        let ev_cursor = if has_per_event {
+            filtered.event_cursors.get(idx).map(String::as_str)
+        } else if idx == last_idx {
+            Some(filtered.cursor.as_str())
+        } else {
+            after_cursor
+        };
+        frames.push(event_occurrence_notification(
+            subscription_id,
+            ev,
+            ev_cursor,
+        ));
     }
 }

@@ -9,7 +9,11 @@ pub(crate) const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
 pub(crate) const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
 pub(crate) const CLIENT_CAPABILITIES_META_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 
+pub(crate) const SUBSCRIPTION_ID_META_KEY: &str = "io.modelcontextprotocol/subscriptionId";
+
 pub(crate) const ERR_MISSING_CLIENT_CAPABILITY: i64 = -32021;
+pub(crate) const ERR_NOT_FOUND: i64 = -32023;
+pub(crate) const ERR_UNSUPPORTED: i64 = -32026;
 pub(crate) const ERR_INVALID_REQUEST: i64 = -32600;
 pub(crate) const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const ERR_INVALID_PARAMS: i64 = -32602;
@@ -157,13 +161,21 @@ pub(crate) struct ToolWire {
     pub(crate) input_schema: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventDeliveryMode {
+    Poll,
+    Push,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EventWire {
     pub(crate) name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) description: Option<String>,
-    pub(crate) delivery: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+    pub(crate) description: String,
+    pub(crate) delivery: Vec<EventDeliveryMode>,
     pub(crate) input_schema: Value,
     pub(crate) payload_schema: Value,
 }
@@ -195,18 +207,38 @@ pub(crate) struct CancelTaskParams {
     pub(crate) task_id: String,
 }
 
+fn de_some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PollEventsParams {
     pub(crate) name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_some")]
     pub(crate) arguments: Option<Value>,
     #[serde(default)]
     pub(crate) cursor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_some")]
     pub(crate) max_age_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_some")]
     pub(crate) max_events: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StreamEventsParams {
+    pub(crate) name: String,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) arguments: Option<Value>,
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) max_age_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_some")]
+    pub(crate) heartbeat_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +315,97 @@ pub(crate) fn call_tool_result(value: Value, is_error: bool) -> Value {
 
 pub(crate) fn task_ack_result() -> Value {
     json!({ "resultType": "complete" })
+}
+
+pub(crate) fn event_active_notification(
+    subscription_id: &Value,
+    cursor: Option<&str>,
+    truncated: bool,
+    heartbeat_ms: u64,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/events/active",
+        "params": {
+            "cursor": cursor,
+            "truncated": truncated,
+            "heartbeatMs": heartbeat_ms,
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: subscription_id,
+            },
+        },
+    })
+}
+
+pub(crate) fn event_occurrence_notification(
+    subscription_id: &Value,
+    event: &crate::store::EventRecord,
+    cursor: Option<&str>,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/events/event",
+        "params": {
+            "eventId": event.event_id,
+            "name": event.name,
+            "timestamp": event.timestamp,
+            "data": event.data,
+            "cursor": cursor,
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: subscription_id,
+            },
+        },
+    })
+}
+
+pub(crate) fn event_heartbeat_notification(subscription_id: &Value, cursor: Option<&str>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/events/heartbeat",
+        "params": {
+            "cursor": cursor,
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: subscription_id,
+            },
+        },
+    })
+}
+
+pub(crate) fn event_terminated_notification(
+    subscription_id: &Value,
+    code: i64,
+    message: &str,
+    data: Option<Value>,
+) -> Value {
+    let mut err = Map::new();
+    err.insert("code".to_owned(), json!(code));
+    err.insert("message".to_owned(), json!(message));
+    if let Some(d) = data {
+        err.insert("data".to_owned(), d);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/events/terminated",
+        "params": {
+            "error": Value::Object(err),
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: subscription_id,
+            },
+        },
+    })
+}
+
+pub(crate) fn event_stream_result(subscription_id: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": subscription_id,
+        "result": {
+            "resultType": "complete",
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: subscription_id,
+            },
+        },
+    })
 }
 
 pub(crate) fn elicit_input_request(message: &str, requested_schema: &Value) -> Value {

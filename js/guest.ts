@@ -85,13 +85,18 @@ export interface GuestCapability {
   readonly handler: (args: never, ctx: never) => unknown;
 }
 
+export type EventDeliveryMode = "poll" | "push";
+
 export interface EventDefinition {
+  readonly title?: string;
   readonly description?: string;
+  /** Supported delivery modes advertised by `events/list` (default: `["poll"]`). */
+  readonly delivery?: readonly EventDeliveryMode[];
   readonly payload?: Schema;
   /**
-   * Payload properties usable in `events/poll` arguments and `waitEvent` filters (default: all
-   * properties not restricted by `payloadFieldLabels`; `events/poll` omits fields whose label
-   * disallows tool return and `waitEvent` omits fields with `controlFlow: "deny"`).
+   * Payload properties usable in event subscription arguments and `waitEvent` filters (default: all
+   * properties not restricted by `payloadFieldLabels`; `events/poll` and `events/stream` omit fields
+   * whose label disallows tool return and `waitEvent` omits fields with `controlFlow: "deny"`).
    */
   readonly filterable?: readonly string[];
   /** Dot/wildcard field paths on incoming event payloads to label (e.g. `{ actorEmail: ["pii"] }`). */

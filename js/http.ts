@@ -3,6 +3,7 @@ import type { Caller, LearyInstance } from "./index.js";
 const SUPPORTED_PROTOCOL_VERSION = "2026-07-28";
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const JSON_CONTENT_TYPE = "application/json";
+const EVENT_STREAM_CONTENT_TYPE = "text/event-stream";
 const CORS_ALLOW_HEADERS =
   "Content-Type, Accept, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name";
 const CORS_EXPOSE_HEADERS = "WWW-Authenticate";
@@ -10,6 +11,7 @@ const BASE64_HEADER_PREFIX = "=?base64?";
 const BASE64_HEADER_SUFFIX = "?=";
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Encoder = new TextEncoder();
 
 /** Options for the Web-standard Fetch (`Request -> Response`) MCP HTTP handler. */
 export interface HttpHandlerOptions {
@@ -132,7 +134,11 @@ export function createHttpHandler(
       }
 
       const accept = request.headers.get("accept");
-      if (accept !== null && !acceptsJson(accept)) {
+      if (
+        accept !== null &&
+        !acceptsMediaType(accept, JSON_CONTENT_TYPE) &&
+        !acceptsMediaType(accept, EVENT_STREAM_CONTENT_TYPE)
+      ) {
         return textResponse(406, "Accept must allow application/json", corsHeaders(corsOrigin));
       }
 
@@ -182,15 +188,83 @@ export function createHttpHandler(
         return jsonRpcHttpError(400, -32600, "invalid JSON-RPC request", corsOrigin);
       }
 
-      const headerMismatch = validateMcpRoutingHeaders(
-        request.headers,
-        parsed as Record<string, unknown>,
-      );
+      const bodyObj = parsed as Record<string, unknown>;
+      const headerMismatch = validateMcpRoutingHeaders(request.headers, bodyObj);
       if (headerMismatch !== null) {
-        return textResponse(400, headerMismatch, corsHeaders(corsOrigin));
+        return headerMismatchResponse(bodyObj, headerMismatch, corsOrigin);
       }
 
-      const reply = await leary.handleRequest(caller, parsed, { signal: request.signal });
+      if (bodyObj["method"] === "events/stream") {
+        if (accept !== null && !acceptsMediaType(accept, EVENT_STREAM_CONTENT_TYPE)) {
+          return textResponse(406, "Accept must allow text/event-stream", corsHeaders(corsOrigin));
+        }
+        const streamController = new AbortController();
+        const onReqAbort = () => {
+          streamController.abort(request.signal.reason);
+        };
+        if (request.signal.aborted) {
+          streamController.abort(request.signal.reason);
+        } else {
+          request.signal.addEventListener("abort", onReqAbort, { once: true });
+        }
+        let opened;
+        try {
+          opened = await leary.openEventStream(caller, bodyObj, {
+            signal: streamController.signal,
+          });
+        } catch (err) {
+          request.signal.removeEventListener("abort", onReqAbort);
+          throw err;
+        }
+        if (!opened.ok) {
+          request.signal.removeEventListener("abort", onReqAbort);
+          const status = opened.response["id"] === null && "error" in opened.response ? 400 : 200;
+          return new Response(JSON.stringify(opened.response), {
+            status,
+            headers: {
+              "Content-Type": JSON_CONTENT_TYPE,
+              "Cache-Control": "no-store",
+              ...corsHeaders(corsOrigin),
+            },
+          });
+        }
+        const iterator = opened.events[Symbol.asyncIterator]();
+        const sse = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const next = await iterator.next();
+              if (next.done) {
+                request.signal.removeEventListener("abort", onReqAbort);
+                controller.close();
+                return;
+              }
+              controller.enqueue(utf8Encoder.encode(`data: ${JSON.stringify(next.value)}\n\n`));
+            } catch {
+              request.signal.removeEventListener("abort", onReqAbort);
+              controller.close();
+            }
+          },
+          async cancel() {
+            streamController.abort(new Error("stream cancelled"));
+            request.signal.removeEventListener("abort", onReqAbort);
+            await iterator.return?.().catch(() => {});
+          },
+        });
+        return new Response(sse, {
+          status: 200,
+          headers: {
+            "Content-Type": EVENT_STREAM_CONTENT_TYPE,
+            "Cache-Control": "no-store",
+            ...corsHeaders(corsOrigin),
+          },
+        });
+      }
+
+      if (accept !== null && !acceptsMediaType(accept, JSON_CONTENT_TYPE)) {
+        return textResponse(406, "Accept must allow application/json", corsHeaders(corsOrigin));
+      }
+
+      const reply = await leary.handleRequest(caller, bodyObj, { signal: request.signal });
       if (reply === null) {
         return new Response(null, {
           status: 202,
@@ -268,7 +342,7 @@ function validateMcpRoutingHeaders(headers: Headers, body: Record<string, unknow
         ? (body["params"] as Record<string, unknown>)
         : null;
     const expectedName =
-      bodyMethod === "tools/call" || bodyMethod === "events/poll"
+      bodyMethod === "tools/call" || bodyMethod === "events/poll" || bodyMethod === "events/stream"
         ? typeof params?.["name"] === "string"
           ? params["name"]
           : null
@@ -319,10 +393,12 @@ function isJsonContentType(header: string | null): boolean {
   return essence === JSON_CONTENT_TYPE;
 }
 
-function acceptsJson(header: string): boolean {
+function acceptsMediaType(header: string, target: string): boolean {
   if (header.trim().length === 0) {
     return true;
   }
+  const slash = target.indexOf("/");
+  const typeWildcard = slash === -1 ? "" : `${target.slice(0, slash)}/*`;
   let exactQ: number | null = null;
   let typeWildcardQ: number | null = null;
   let anyWildcardQ: number | null = null;
@@ -349,9 +425,9 @@ function acceptsJson(header: string): boolean {
         q = parsedQ;
       }
     }
-    if (essence === JSON_CONTENT_TYPE) {
+    if (essence === target) {
       exactQ = exactQ === null ? q : Math.max(exactQ, q);
-    } else if (essence === "application/*") {
+    } else if (essence === typeWildcard) {
       typeWildcardQ = typeWildcardQ === null ? q : Math.max(typeWildcardQ, q);
     } else if (essence === "*/*") {
       anyWildcardQ = anyWildcardQ === null ? q : Math.max(anyWildcardQ, q);
@@ -503,6 +579,30 @@ function textResponse(
       ...extraHeaders,
     },
   });
+}
+
+function headerMismatchResponse(
+  body: Record<string, unknown>,
+  reason: string,
+  corsOrigin: string | null,
+): Response {
+  const rawId = body["id"];
+  const id = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32020, message: "HeaderMismatch", data: { reason } },
+    }),
+    {
+      status: 400,
+      headers: {
+        "Content-Type": JSON_CONTENT_TYPE,
+        "Cache-Control": "no-store",
+        ...corsHeaders(corsOrigin),
+      },
+    },
+  );
 }
 
 function jsonRpcHttpError(

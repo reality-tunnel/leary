@@ -777,7 +777,9 @@ fn labels_track_redact_block_and_survive_snapshots() -> Result<(), VmError> {
     ev_fields.insert("actorEmail".to_owned(), vec!["pii".to_owned()]);
     let events = vec![EventConfig {
         name: "ticket.updated".to_owned(),
+        title: None,
         description: None,
+        delivery: None,
         payload_schema: json!({ "type": "object", "properties": {} }),
         filterable: None,
         payload_field_labels: ev_fields,
@@ -1150,7 +1152,9 @@ fn labels_block_stripping_preflight_bombs_and_preserve_parity() -> Result<(), Vm
     ev_fields.insert("actorEmail".to_owned(), vec!["pii".to_owned()]);
     let events = vec![EventConfig {
         name: "ticket.updated".to_owned(),
+        title: None,
         description: None,
+        delivery: None,
         payload_schema: json!({
             "type": "object",
             "properties": {

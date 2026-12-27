@@ -104,7 +104,9 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
         ],
         events: vec![EventConfig {
             name: "deploy.finished".to_owned(),
+            title: None,
             description: Some("Deploy completion event".to_owned()),
+            delivery: None,
             filterable: None,
             payload_field_labels: Default::default(),
             accepts_labels: Vec::new(),
@@ -126,6 +128,9 @@ fn make_engine() -> Result<Engine, leary::ConfigError> {
         max_step_turns: 64,
         max_wake_batch: 16,
         max_active_steps: 64,
+        default_stream_heartbeat_ms: 30_000,
+        min_stream_heartbeat_ms: 1_000,
+        max_stream_heartbeat_ms: 60_000,
     })
 }
 

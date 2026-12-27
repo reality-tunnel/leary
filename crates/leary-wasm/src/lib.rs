@@ -89,6 +89,18 @@ struct RawCommand {
     step_id: Option<u64>,
     #[serde(default)]
     result: Option<EffectResult>,
+    #[serde(default, deserialize_with = "de_some")]
+    subscription_id: Option<Value>,
+    #[serde(default)]
+    arguments: Option<Value>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    max_age_ms: Option<u64>,
+    #[serde(default)]
+    heartbeat_ms: Option<u64>,
+    #[serde(default)]
+    emit_heartbeat_if_empty: Option<bool>,
 }
 
 fn req_field<T>(opt: Option<T>, key: &str) -> Result<T, String> {
@@ -233,6 +245,61 @@ fn dispatch_bytes(bytes: &[u8]) -> DispatchReply {
                 Err(e) => return parse_err(e),
             };
             with_engine_step(|engine| engine.start_request(caller, request, now_ms))
+        }
+        "start_event_stream" => {
+            let caller = match req_field(raw.caller, "caller") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let request = match req_field(raw.request, "request") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            with_engine_step(|engine| engine.start_event_stream(caller, request, now_ms))
+        }
+        "start_event_stream_poll" => {
+            let caller = match req_field(raw.caller, "caller") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let subscription_id = match req_field(raw.subscription_id, "subscriptionId") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let name = match req_field(raw.name, "name") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let cursor = match req_field(raw.cursor, "cursor") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let heartbeat_ms = match req_field(raw.heartbeat_ms, "heartbeatMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let now_ms = match req_field(raw.now_ms, "nowMs") {
+                Ok(v) => v,
+                Err(e) => return parse_err(e),
+            };
+            let emit_heartbeat_if_empty = raw.emit_heartbeat_if_empty.unwrap_or(false);
+            with_engine_step(|engine| {
+                engine.start_event_stream_poll(
+                    caller,
+                    subscription_id,
+                    name,
+                    raw.arguments,
+                    cursor,
+                    raw.max_age_ms,
+                    heartbeat_ms,
+                    emit_heartbeat_if_empty,
+                    now_ms,
+                )
+            })
         }
         "start_ingest_event" => {
             let scope = match req_field(raw.scope, "scope") {

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::labels::LabelConfig;
+use crate::mcp::EventDeliveryMode;
 use crate::vm::VmLimits;
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,10 +110,15 @@ fn default_true() -> bool {
 pub struct EventConfig {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Supported delivery modes (default: `["poll"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Vec<EventDeliveryMode>>,
     #[serde(default = "default_object_schema")]
     pub payload_schema: Value,
-    /// Payload properties usable in `events/poll` arguments and `waitEvent` filters (default: all).
+    /// Payload properties usable in event subscription arguments and `waitEvent` filters (default: all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filterable: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -154,6 +160,12 @@ pub struct ServerConfig {
     pub max_wake_batch: usize,
     #[serde(default = "default_max_active_steps")]
     pub max_active_steps: usize,
+    #[serde(default = "default_stream_heartbeat_ms")]
+    pub default_stream_heartbeat_ms: u64,
+    #[serde(default = "default_min_stream_heartbeat_ms")]
+    pub min_stream_heartbeat_ms: u64,
+    #[serde(default = "default_max_stream_heartbeat_ms")]
+    pub max_stream_heartbeat_ms: u64,
 }
 
 pub(super) fn default_object_schema() -> Value {
@@ -190,6 +202,18 @@ fn default_max_wake_batch() -> usize {
 
 fn default_max_active_steps() -> usize {
     64
+}
+
+fn default_stream_heartbeat_ms() -> u64 {
+    30_000
+}
+
+fn default_min_stream_heartbeat_ms() -> u64 {
+    1_000
+}
+
+fn default_max_stream_heartbeat_ms() -> u64 {
+    60_000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

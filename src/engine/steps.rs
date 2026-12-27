@@ -48,6 +48,21 @@ pub(super) enum PendingStep {
         rpc_id: Value,
         event_name: String,
     },
+    EventStreamOpen {
+        rpc_id: Value,
+        scope: EventScope,
+        event_name: String,
+        arguments: Option<Value>,
+        after_cursor: Option<String>,
+        heartbeat_ms: u64,
+    },
+    EventStreamPoll {
+        subscription_id: Value,
+        event_name: String,
+        after_cursor: String,
+        heartbeat_ms: u64,
+        emit_heartbeat_if_empty: bool,
+    },
     WorkflowFence {
         state: Box<WorkflowState>,
         pending: FencedAction,
@@ -97,30 +112,74 @@ pub(super) enum PendingStep {
 }
 
 impl PendingStep {
-    pub(super) fn rpc_id(&self) -> Option<Value> {
+    pub(super) fn busy_response(&self) -> Value {
         match self {
             Self::DirectTool { rpc_id, .. }
             | Self::TaskGet { rpc_id, .. }
             | Self::TaskUpdateLoad { rpc_id, .. }
             | Self::TaskCancelLoad { rpc_id, .. }
             | Self::TaskCancelPersist { rpc_id }
-            | Self::EventPoll { rpc_id, .. } => Some(rpc_id.clone()),
-            Self::TaskUpdateClaim(c) => Some(c.rpc_id.clone()),
+            | Self::EventPoll { rpc_id, .. } => crate::mcp::json_rpc_error(
+                rpc_id.clone(),
+                crate::mcp::ERR_INTERNAL,
+                "too many active steps",
+            ),
+            Self::EventStreamOpen { rpc_id, .. } => serde_json::json!({
+                "ok": false,
+                "error": crate::mcp::json_rpc_error(
+                    rpc_id.clone(),
+                    crate::mcp::ERR_INTERNAL,
+                    "too many active steps",
+                ),
+            }),
+            Self::EventStreamPoll { .. } => serde_json::json!({
+                "ok": false,
+                "code": "busy",
+                "error": "too many active steps",
+            }),
+            Self::TaskUpdateClaim(c) => crate::mcp::json_rpc_error(
+                c.rpc_id.clone(),
+                crate::mcp::ERR_INTERNAL,
+                "too many active steps",
+            ),
             Self::WorkflowFence { state, .. }
             | Self::WorkflowEffect { state, .. }
-            | Self::WorkflowHead { state, .. } => state.rpc_id(),
+            | Self::WorkflowHead { state, .. } => match state.rpc_id() {
+                Some(id) => crate::mcp::json_rpc_error(
+                    id,
+                    crate::mcp::ERR_INTERNAL,
+                    "too many active steps",
+                ),
+                None => serde_json::json!({
+                    "ok": false,
+                    "code": "busy",
+                    "error": "too many active steps",
+                }),
+            },
             Self::WorkflowPersist { finish, .. } => match finish {
                 PersistFinish::CreateTask { rpc_id } | PersistFinish::TaskAck { rpc_id } => {
-                    Some(rpc_id.clone())
+                    crate::mcp::json_rpc_error(
+                        rpc_id.clone(),
+                        crate::mcp::ERR_INTERNAL,
+                        "too many active steps",
+                    )
                 }
-                PersistFinish::WakeContinue { .. } => None,
+                PersistFinish::WakeContinue { .. } => serde_json::json!({
+                    "ok": false,
+                    "code": "busy",
+                    "error": "too many active steps",
+                }),
             },
             Self::AbortVerifyClaim { .. }
             | Self::AbortPersist { .. }
             | Self::IngestAppend { .. }
             | Self::ContinueGet { .. }
             | Self::IngestFindWaiters { .. }
-            | Self::IngestClaimWaiter { .. } => None,
+            | Self::IngestClaimWaiter { .. } => serde_json::json!({
+                "ok": false,
+                "code": "busy",
+                "error": "too many active steps",
+            }),
         }
     }
 }
